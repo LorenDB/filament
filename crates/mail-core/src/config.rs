@@ -1,6 +1,8 @@
 use crate::model::ProviderKind;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -34,9 +36,37 @@ pub struct AccountConfig {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub auth: AuthConfig,
+    /// Human name shown to recipients in the From header ("Name <addr>").
+    /// `None` (or blank) sends from the bare address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 impl AccountConfig {
+    /// The trimmed display name, or `None` when unset or blank.
+    pub fn sender_name(&self) -> Option<&str> {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    }
+
+    /// Human-readable From value: `Name <addr>` when a display name is set,
+    /// otherwise the bare address. (The SMTP path builds a properly encoded
+    /// lettre `Mailbox` from the same parts; this is for UI and local copies.)
+    pub fn from_display(&self) -> String {
+        match self.sender_name() {
+            Some(name) => format!("{name} <{}>", self.email),
+            None => self.email.clone(),
+        }
+    }
+
+    /// Whether the provider files a copy of SMTP-submitted mail into Sent by
+    /// itself. When false, the client must IMAP APPEND its own Sent copy.
+    pub fn server_saves_sent_copy(&self) -> bool {
+        matches!(self.provider, ProviderKind::Gmail | ProviderKind::Outlook)
+    }
+
     pub fn purelymail_preset(id: impl Into<String>, email: impl Into<String>) -> Self {
         let email = email.into();
         Self {
@@ -49,6 +79,7 @@ impl AccountConfig {
             smtp_host: "smtp.purelymail.com".to_string(),
             smtp_port: 465,
             auth: AuthConfig::Password { username: email },
+            display_name: None,
         }
     }
 
@@ -71,6 +102,7 @@ impl AccountConfig {
                 client_secret: None,
                 redirect_port: 0,
             },
+            display_name: None,
         }
     }
 
@@ -93,6 +125,7 @@ impl AccountConfig {
                 client_secret: None,
                 redirect_port: 0,
             },
+            display_name: None,
         }
     }
 }
@@ -115,6 +148,10 @@ pub struct AppConfig {
     pub initial_sync_limit: usize,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+    /// Set when the on-disk config could not be loaded. A read-only config
+    /// refuses to save, so a broken file is never overwritten by defaults.
+    #[serde(skip)]
+    read_only_reason: Option<String>,
 }
 
 fn default_theme() -> String {
@@ -144,6 +181,7 @@ impl Default for AppConfig {
             block_remote_images: true,
             initial_sync_limit: default_sync_limit(),
             accounts: Vec::new(),
+            read_only_reason: None,
         }
     }
 }
@@ -163,22 +201,239 @@ impl AppConfig {
         PathBuf::from("filamentmail.toml")
     }
 
+    /// Loads the config from the default path. A missing file yields the
+    /// defaults; an unreadable or unparsable file is an error naming the file.
     pub fn load_or_default() -> anyhow::Result<Self> {
-        let path = Self::config_path();
+        Self::load_from(&Self::config_path())
+    }
+
+    /// Loads the config at `path`. A missing file yields the defaults; an
+    /// unreadable or unparsable file is an error naming the file.
+    pub fn load_from(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = std::fs::read_to_string(&path)?;
-        Ok(toml::from_str(&raw)?)
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
     }
 
+    /// Loads the config at `path`, falling back to read-only defaults when
+    /// the file exists but cannot be loaded. The second value is the
+    /// user-facing error message in that case.
+    pub fn load_or_read_only_default(path: &Path) -> (Self, Option<String>) {
+        match Self::load_from(path) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                (Self::read_only_default(msg.clone()), Some(msg))
+            }
+        }
+    }
+
+    /// Default settings that refuse to be saved (see [`AppConfig::save`]).
+    pub fn read_only_default(reason: impl Into<String>) -> Self {
+        Self {
+            read_only_reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_reason.is_some()
+    }
+
+    pub fn read_only_reason(&self) -> Option<&str> {
+        self.read_only_reason.as_deref()
+    }
+
+    /// Saves to the default config path. See [`AppConfig::save_to`].
     pub fn save(&self) -> anyhow::Result<PathBuf> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    /// Atomically writes the config to `path`: the TOML goes to a temp file
+    /// in the same directory, is fsynced, and is renamed over the target.
+    /// The previous file (if any) is kept as `<name>.bak`. Fails without
+    /// touching the disk when this config is read-only.
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(reason) = &self.read_only_reason {
+            anyhow::bail!(
+                "settings not saved: {} could not be loaded ({reason})",
+                path.display()
+            );
         }
         let raw = toml::to_string_pretty(self)?;
-        std::fs::write(&path, raw)?;
-        Ok(path)
+        atomic_write_with_backup(path, raw.as_bytes())
+    }
+}
+
+fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "config.toml".into());
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let tmp = sibling_path(path, &format!(".tmp-{}", std::process::id()));
+    let write_tmp = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    if let Err(err) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", tmp.display()));
+    }
+
+    // Best effort: a stale or unwritable .bak must not block saving settings.
+    if path.exists() {
+        let _ = std::fs::copy(path, sibling_path(path, ".bak"));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    // Persist the rename itself (directory entry) where the platform allows.
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch_dir() -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "filamentmail-cfg-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        let mut acc = AccountConfig::purelymail_preset("me", "me@example.com");
+        acc.display_name = Some("Ada Lovelace".to_string());
+        cfg.accounts.push(acc);
+        cfg
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let dir = scratch_dir();
+        let cfg = AppConfig::load_from(&dir.join("config.toml")).unwrap();
+        assert_eq!(cfg, AppConfig::default());
+        assert!(!cfg.is_read_only());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let dir = scratch_dir();
+        let path = dir.join("sub/config.toml");
+        let cfg = sample();
+        cfg.save_to(&path).unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.accounts[0].display_name.as_deref(), Some("Ada Lovelace"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_error_is_reported_with_path() {
+        let dir = scratch_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "theme = \"dark\"\naccounts = 7\n").unwrap();
+        let err = AppConfig::load_from(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("config.toml"), "{err:#}");
+
+        let (cfg, msg) = AppConfig::load_or_read_only_default(&path);
+        assert!(cfg.is_read_only());
+        assert!(msg.unwrap().contains("config.toml"));
+        assert!(cfg.accounts.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_only_config_refuses_to_save_and_leaves_file_alone() {
+        let dir = scratch_dir();
+        let path = dir.join("config.toml");
+        let broken = "this is [not toml";
+        std::fs::write(&path, broken).unwrap();
+        let (mut cfg, _) = AppConfig::load_or_read_only_default(&path);
+        cfg.theme = "light".to_string();
+        assert!(cfg.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert!(!sibling_path(&path, ".bak").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_keeps_backup_of_previous_file_and_no_temp_left() {
+        let dir = scratch_dir();
+        let path = dir.join("config.toml");
+        let mut cfg = sample();
+        cfg.save_to(&path).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+
+        cfg.theme = "light".to_string();
+        cfg.save_to(&path).unwrap();
+
+        let bak = std::fs::read_to_string(sibling_path(&path, ".bak")).unwrap();
+        assert_eq!(bak, first);
+        assert_eq!(AppConfig::load_from(&path).unwrap().theme, "light");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn display_name_defaults_and_formats() {
+        let raw = r#"
+            id = "a"
+            label = "Purelymail"
+            email = "me@example.com"
+            provider = "purelymail"
+            imap_host = "imap.example.com"
+            imap_port = 993
+            smtp_host = "smtp.example.com"
+            smtp_port = 465
+            auth = { method = "password", username = "me@example.com" }
+        "#;
+        let mut acc: AccountConfig = toml::from_str(raw).unwrap();
+        assert_eq!(acc.display_name, None);
+        assert_eq!(acc.from_display(), "me@example.com");
+        acc.display_name = Some("   ".to_string());
+        assert_eq!(acc.from_display(), "me@example.com");
+        acc.display_name = Some(" Ada Lovelace ".to_string());
+        assert_eq!(acc.from_display(), "Ada Lovelace <me@example.com>");
+        assert!(!acc.server_saves_sent_copy());
+        acc.provider = ProviderKind::Gmail;
+        assert!(acc.server_saves_sent_copy());
     }
 }
