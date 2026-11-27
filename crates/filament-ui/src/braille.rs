@@ -877,6 +877,26 @@ mod tests {
         }
     }
 
+    /// CPU cost of one animated frame's lit-dot pass (the paint-quad submission itself is
+    /// GPU-side). Run with `cargo test -p filament-ui --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_lit_dot_pass() {
+        for (w, h, scale) in [(1280.0_f32, 800.0_f32, 1.0_f32), (1920.0, 1080.0, 2.0)] {
+            let g = DeviceGeometry::for_scale(scale);
+            let (bw, bh) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+            let frame = frame_with_lens(w * 0.5, h * 0.5);
+            let mut dots = Vec::new();
+            let n = 200;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                frame.lit_dots(w, h, scale, g, bw, bh, &mut dots);
+            }
+            let per = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("{w}x{h} @{scale}x: {per:.3} ms/frame, {} lit dots", dots.len());
+        }
+    }
+
     #[test]
     fn lit_alpha_composites_to_the_spec_levels() {
         for a in ALPHA_LIT {
