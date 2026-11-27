@@ -83,7 +83,7 @@ Defaults:
 | `j` / `Down` | Next conversation |
 | `k` / `Up` | Previous conversation |
 | `e` | Archive conversation |
-| `#` / `Delete` | Move to Trash (or delete if in Trash) |
+| `#` / `Delete` | Move to Trash (in Trash, asks before deleting permanently) |
 | `s` | Toggle Flagged |
 | `u` | Toggle Unread |
 | `r` | Focus quick reply composer |
@@ -100,7 +100,7 @@ Defaults:
 | `Ctrl+T` | Toggle Dark / Light theme |
 | `Ctrl+W` | Close dialog or conversation |
 | `Ctrl+Enter` | Send active reply or compose draft |
-| `Esc` | Close overlay / exit input / deselect conversation |
+| `Esc` | Close overlay / exit input / deselect conversation (an edited draft asks before it is discarded) |
 
 Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or removed in **Settings → Shortcuts**. List shortcuts only fire with no dialog open and no text field focused. Turning off **Single-key shortcuts** stops letter, digit and symbol keys from doing anything; `Ctrl` combinations, arrows and `Delete` keep working. The changes are saved in `config.toml`:
 

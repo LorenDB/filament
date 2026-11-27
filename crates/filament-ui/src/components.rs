@@ -116,7 +116,7 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
         .whitespace_nowrap();
 
     if live {
-        chip = chip.child(div().w(px(6.0)).h(px(6.0)).bg(theme.ink));
+        chip = chip.child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).bg(theme.ink));
     }
 
     chip.child(label.into())
@@ -190,6 +190,9 @@ fn button_variant_colors(variant: ButtonVariant, theme: &FilamentTheme) -> (Hsla
     }
 }
 
+/// Widest a tooltip's text runs before it wraps.
+const TOOLTIP_MAX_W: f32 = 420.0;
+
 struct FlTooltip {
     label: SharedString,
     kbd: Option<SharedString>,
@@ -211,8 +214,9 @@ impl Render for FlTooltip {
             .text_color(self.theme.ink)
             .text_size(px(12.0))
             .line_height(px(16.0))
-            .whitespace_nowrap()
-            .child(self.label.clone());
+            // Short labels stay on one line; a long message wraps instead of
+            // running off the window.
+            .child(div().max_w(px(TOOLTIP_MAX_W)).child(self.label.clone()));
 
         if let Some(kbd) = self.kbd.clone() {
             tip = tip.child(fl_kbd(kbd, &self.theme));
@@ -290,24 +294,36 @@ pub fn fl_icon_button_untipped(
     icon_color: Option<Hsla>,
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
-    let (bg, fg, border, hover_bg, hover_border) = button_variant_colors(variant, theme);
+    let (_, fg, _, _, _) = button_variant_colors(variant, theme);
     let color = icon_color.unwrap_or(fg);
+    fl_square_button(id, fl_icon(icon, ICON_SIZE, color), variant, theme).text_color(color)
+}
 
+/// 32px square button around any glyph (an icon, or a spinner while busy), without
+/// a tooltip.
+pub fn fl_square_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: impl IntoElement,
+    variant: ButtonVariant,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    let (bg, fg, border, hover_bg, hover_border) = button_variant_colors(variant, theme);
     div()
         .id(id)
         .flex()
         .flex_row()
+        .flex_shrink_0()
         .items_center()
         .justify_center()
         .w(px(32.0))
         .h(px(32.0))
         .bg(bg)
-        .text_color(color)
+        .text_color(fg)
         .border_1()
         .border_color(border)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-        .child(fl_icon(icon, ICON_SIZE, color))
+        .child(glyph)
 }
 
 /// `fl_button` with an optional leading element (an icon or `fl_spinner`) drawn in its own

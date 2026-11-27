@@ -13,7 +13,8 @@ pub use braille::{
 pub use components::{
     BUTTON_LINE_HEIGHT, ButtonVariant, NoticeKind, SPINNER_BOX_WIDTH, StatusKind, fl_button,
     fl_button_with_icon, fl_button_with_leading, fl_chip, fl_divider_h, fl_divider_v,
-    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_notice, fl_panel, fl_spinner, fl_status_square, fl_tooltip,
+    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_notice, fl_panel, fl_spinner,
+    fl_square_button, fl_status_square, fl_tooltip,
     with_crop_brackets,
 };
 pub use icons::{ICON_SIZE, Icon, fl_icon};

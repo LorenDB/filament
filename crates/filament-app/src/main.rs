@@ -20,6 +20,10 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(app::initial_window_bounds(cx)),
+                window_min_size: Some(gpui::size(
+                    gpui::px(app::MIN_WINDOW_SIZE.0),
+                    gpui::px(app::MIN_WINDOW_SIZE.1),
+                )),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Filament Mail".into()),
                     ..Default::default()

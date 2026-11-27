@@ -1380,6 +1380,17 @@ pub fn generate_message_id(sender_email: &str) -> String {
 
 /// The From mailbox: `Name <addr>` when the account has a display name,
 /// otherwise the bare address.
+/// The entries of a comma-separated recipient field that sending would reject,
+/// trimmed, in the order typed.
+pub fn invalid_recipients(field: &str) -> Vec<String> {
+    field
+        .split(',')
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty() && addr.parse::<Mailbox>().is_err())
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn sender_mailbox(cfg: &AccountConfig) -> anyhow::Result<Mailbox> {
     let address = cfg
         .email
@@ -1584,6 +1595,16 @@ pub fn send_smtp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_recipients_lists_only_what_smtp_would_reject() {
+        assert!(invalid_recipients("").is_empty());
+        assert!(invalid_recipients("a@example.com, Sam <sam@example.com>").is_empty());
+        assert_eq!(
+            invalid_recipients("a@example.com, nope ,  , also nope"),
+            vec!["nope".to_string(), "also nope".to_string()]
+        );
+    }
 
     fn account(display_name: Option<&str>) -> AccountConfig {
         let mut cfg = AccountConfig::purelymail_preset("me", "me@example.com");

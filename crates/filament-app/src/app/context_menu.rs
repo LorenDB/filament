@@ -204,11 +204,11 @@ impl MailApp {
         let lower = url.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             match xdg_open(url) {
-                Ok(()) => self.status_toast = "Opened link in browser".to_string(),
-                Err(err) => self.status_toast = format!("Could not open link: {err}"),
+                Ok(()) => self.set_status("Opened link in browser"),
+                Err(err) => self.set_error(format!("Could not open link: {err}")),
             }
         } else {
-            self.status_toast = "Blocked link with an unsupported scheme".to_string();
+            self.set_error("Blocked link with an unsupported scheme");
         }
         cx.notify();
     }
@@ -226,6 +226,7 @@ impl MailApp {
         self.compose_attachments.clear();
         self.compose_in_reply_to = None;
         self.compose_references.clear();
+        self.mark_compose_baseline();
         self.active_input = if self.compose_to.is_empty() {
             ActiveInput::ComposeTo
         } else if self.compose_subject.is_empty() {
@@ -677,7 +678,7 @@ impl MailApp {
                 };
                 if let Some(text) = text {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.status_toast = "Copied selection".to_string();
+                    self.set_status("Copied selection");
                 }
             }
             A::SelectAllBody => {
@@ -702,7 +703,7 @@ impl MailApp {
                 if let Some(msg) = id.and_then(|id| self.find_message(id)) {
                     let text = Self::plain_text_of_message(msg);
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.status_toast = "Copied message text".to_string();
+                    self.set_status("Copied message text");
                 }
             }
             A::ToggleHtml => self.toggle_prefer_html(cx),
@@ -761,7 +762,7 @@ impl MailApp {
                         _ => link.clone(),
                     };
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.status_toast = "Copied link".to_string();
+                    self.set_status("Copied link");
                 }
             }
         }
@@ -770,38 +771,36 @@ impl MailApp {
 
     pub(super) fn save_attachment(&mut self, message_id: &str, filename: &str) {
         if self.demo_mode {
-            self.status_toast =
-                format!("Sample attachment: {filename} (connect an account to download)");
+            self.set_status(format!("Sample attachment: {filename} (connect an account to download)"));
             return;
         }
         let Some(db) = &self.db else {
-            self.status_toast = "Mail database unavailable".to_string();
+            self.set_error("Mail database unavailable");
             return;
         };
-        self.status_toast = match db.save_attachment_to_downloads(message_id, filename) {
-            Ok(path) => format!("Saved attachment: {}", path.display()),
-            Err(err) => format!("Attachment save failed: {err}"),
-        };
+        match db.save_attachment_to_downloads(message_id, filename) {
+            Ok(path) => self.set_status(format!("Saved attachment: {}", path.display())),
+            Err(err) => self.set_error(format!("Attachment save failed: {err}")),
+        }
     }
 
     fn open_attachment(&mut self, message_id: &str, filename: &str) {
         if self.demo_mode {
-            self.status_toast =
-                format!("Sample attachment: {filename} (connect an account to open it)");
+            self.set_status(format!("Sample attachment: {filename} (connect an account to open it)"));
             return;
         }
         let Some(db) = &self.db else {
-            self.status_toast = "Mail database unavailable".to_string();
+            self.set_error("Mail database unavailable");
             return;
         };
         let bytes = match db.load_attachment_bytes(message_id, filename) {
             Ok(Some((_mime, bytes))) => bytes,
             Ok(None) => {
-                self.status_toast = format!("{filename} is not stored locally yet");
+                self.set_status(format!("{filename} is not stored locally yet"));
                 return;
             }
             Err(err) => {
-                self.status_toast = format!("Could not read {filename}: {err}");
+                self.set_error(format!("Could not read {filename}: {err}"));
                 return;
             }
         };
@@ -810,10 +809,10 @@ impl MailApp {
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&path, bytes))
             .and_then(|()| restrict_to_owner(&path));
-        self.status_toast = match written.and_then(|()| xdg_open(&path.to_string_lossy())) {
-            Ok(()) => format!("Opened {}", path.display()),
-            Err(err) => format!("Could not open {filename}: {err}"),
-        };
+        match written.and_then(|()| xdg_open(&path.to_string_lossy())) {
+            Ok(()) => self.set_status(format!("Opened {}", path.display())),
+            Err(err) => self.set_error(format!("Could not open {filename}: {err}")),
+        }
     }
 }
 

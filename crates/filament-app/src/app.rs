@@ -12,7 +12,8 @@ use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
     FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE, SPINNER_FRAMES,
     SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
-    fl_button_with_leading, fl_chip, fl_divider_h, fl_icon, fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_notice,
+    fl_button_with_leading, fl_chip, fl_divider_h, fl_icon, fl_icon_button, fl_icon_button_untipped,
+    fl_kbd, fl_notice, fl_square_button,
     clamped_scroll_offset, fl_panel, fl_scrollbar, fl_spinner, fl_status_square, fl_tooltip,
     fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
@@ -36,7 +37,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Recently displayed HTML message views kept alive (besides the displayed
 /// thread's), so going back and forth between threads is instant.
@@ -238,7 +239,7 @@ enum ListFooter {
 /// Left-rail status line: two 15px lines plus padding, so wrapping toasts never resize
 /// the rail.
 const RAIL_STATUS_LINES: usize = 2;
-const RAIL_STATUS_LINE_HEIGHT: f32 = 15.0;
+const RAIL_STATUS_LINE_HEIGHT: f32 = 18.0;
 
 /// Close-button hover and pressed fills: the red window managers use.
 const CLOSE_HOVER_BG: u32 = 0xe81123;
@@ -248,6 +249,130 @@ const CLOSE_PRESSED_BG: u32 = 0xf1707a;
 const TITLEBAR_HEIGHT: f32 = 44.0;
 /// Window size on first launch, before any size has been saved.
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1360.0, 860.0);
+/// Smallest window the three panes fit in: the narrow rail and list leave the
+/// reading pane about 380px.
+pub const MIN_WINDOW_SIZE: (f32, f32) = (860.0, 560.0);
+
+/// Top edge of a modal dialog. Dialogs hang from a fixed line instead of being
+/// centered, so a dialog that grows (a provider notice, Cc fields, another
+/// settings tab) extends downward and its tabs and buttons stay put.
+fn dialog_top(viewport_h: Pixels) -> Pixels {
+    (viewport_h * 0.1).clamp(px(TITLEBAR_HEIGHT + 12.0), px(96.0))
+}
+
+/// Tallest scrolling body a dialog can have when its header, footer and other
+/// fixed rows (`chrome`) take the rest, keeping a margin under the dialog.
+fn dialog_body_max(viewport_h: Pixels, chrome: f32, min: f32) -> Pixels {
+    (viewport_h - dialog_top(viewport_h) - px(chrome + 24.0)).max(px(min))
+}
+
+/// How the rail footer shows a message and how long it stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusLevel {
+    /// Confirmations and progress. They clear themselves after a few seconds.
+    Info,
+    /// Something failed or needs the person. Stays until dismissed or replaced.
+    Error,
+}
+
+/// How long an info message stays in the rail footer. Progress ("Syncing…")
+/// stays longer, since its result usually replaces it.
+fn status_ttl(text: &str) -> Duration {
+    if text.ends_with('…') {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(6)
+    }
+}
+
+/// A composer field a send error points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposeField {
+    To,
+    Cc,
+    Bcc,
+    Body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposeError {
+    /// The field to fix, or `None` for a failure that belongs to the whole message
+    /// (the server refused it).
+    field: Option<ComposeField>,
+    message: String,
+}
+
+impl ComposeError {
+    fn field(field: ComposeField, message: impl Into<String>) -> Self {
+        Self {
+            field: Some(field),
+            message: message.into(),
+        }
+    }
+}
+
+/// Checks a message before it goes to SMTP: someone to send to, addresses that
+/// parse, and a body.
+fn validate_compose(to: &str, cc: &str, bcc: &str, body: &str) -> Result<(), ComposeError> {
+    if to.trim().is_empty() {
+        return Err(ComposeError::field(ComposeField::To, "Add at least one recipient."));
+    }
+    for (field, raw) in [
+        (ComposeField::To, to),
+        (ComposeField::Cc, cc),
+        (ComposeField::Bcc, bcc),
+    ] {
+        let bad = imap_smtp::invalid_recipients(raw);
+        match bad.as_slice() {
+            [] => {}
+            [one] => {
+                return Err(ComposeError::field(
+                    field,
+                    format!("\u{201c}{one}\u{201d} is not an email address."),
+                ));
+            }
+            [first, rest @ ..] => {
+                return Err(ComposeError::field(
+                    field,
+                    format!(
+                        "\u{201c}{first}\u{201d} and {} more are not email addresses.",
+                        rest.len()
+                    ),
+                ));
+            }
+        }
+    }
+    if body.trim().is_empty() {
+        return Err(ComposeError::field(ComposeField::Body, "Write a message before sending."));
+    }
+    Ok(())
+}
+
+/// "1 thread", "6 threads".
+fn thread_count_label(count: usize) -> String {
+    format!("{count} thread{}", if count == 1 { "" } else { "s" })
+}
+
+/// Pane widths and top-bar mode for one window width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaneLayout {
+    rail_w: f32,
+    list_w: f32,
+    /// Top-bar Sync, Commands and Settings show icons only.
+    compact_top_bar: bool,
+}
+
+impl PaneLayout {
+    fn for_width(width: f32) -> Self {
+        let rail_w = if width >= 1100.0 { 240.0 } else { 200.0 };
+        let list_w = ((width - rail_w) * 0.36).clamp(280.0, 370.0);
+        Self {
+            rail_w,
+            list_w,
+            compact_top_bar: width < 1040.0,
+        }
+    }
+}
 /// Resized windows are saved this long after the last change.
 const WINDOW_STATE_SAVE_DELAY: Duration = Duration::from_millis(800);
 
@@ -256,6 +381,8 @@ const WINDOW_STATE_SAVE_DELAY: Duration = Duration::from_millis(800);
 pub fn initial_window_bounds(cx: &gpui::App) -> WindowBounds {
     let saved = WindowState::load();
     let (mut w, mut h) = saved.map_or(DEFAULT_WINDOW_SIZE, |s| (s.width, s.height));
+    w = w.max(MIN_WINDOW_SIZE.0);
+    h = h.max(MIN_WINDOW_SIZE.1);
     if let Some(display) = cx.primary_display() {
         let screen = display.bounds().size;
         w = w.min(f32::from(screen.width));
@@ -316,6 +443,16 @@ pub struct MailApp {
     compose_attachments: Vec<PathBuf>,
     compose_in_reply_to: Option<String>,
     compose_references: Vec<String>,
+    /// Fingerprint of the composer as it opened. Closing asks before discarding
+    /// only when the fields differ from it.
+    compose_baseline: Option<u64>,
+    /// The composer's footer asks "Discard this message?".
+    compose_discard_prompt: bool,
+    /// A conversation in Trash waiting for "Delete permanently?" to be confirmed,
+    /// and the folder it is deleted from.
+    pending_permanent_delete: Option<(String, FolderSelection)>,
+    /// Why the last send attempt stopped, shown in the composer.
+    compose_error: Option<ComposeError>,
     add_account_open: bool,
     add_preset: ProviderKind,
     add_email: TextBuffer,
@@ -331,7 +468,17 @@ pub struct MailApp {
     settings_open: bool,
     settings_tab: SettingsTab,
     allow_remote_images_once: bool,
+    /// The rail footer's message. Set it with `set_status` or `set_error`.
     status_toast: String,
+    status_level: StatusLevel,
+    status_set_at: Instant,
+    /// Bumped by every new message, so an expiry timer can tell it is stale.
+    status_gen: u64,
+    /// The generation an expiry repaint is already scheduled for.
+    status_expiry_scheduled: u64,
+    /// The error arrived while a dialog was open, so it also floats above the
+    /// dialog instead of hiding under its scrim.
+    status_over_dialog: bool,
     is_syncing: bool,
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
@@ -523,6 +670,11 @@ impl MailApp {
             (st, toast)
         };
         let (keymap, keymap_problems) = Keymap::from_config(&config);
+        let status_level = if config_error.is_some() || !keymap_problems.is_empty() {
+            StatusLevel::Error
+        } else {
+            StatusLevel::Info
+        };
         let status_toast = match &config_error {
             Some(err) => format!(
                 "Settings could not be loaded ({err}). Running with defaults; changes will NOT be saved until the file is fixed."
@@ -614,6 +766,10 @@ impl MailApp {
             compose_attachments: Vec::new(),
             compose_in_reply_to: None,
             compose_references: Vec::new(),
+            compose_baseline: None,
+            compose_discard_prompt: false,
+            compose_error: None,
+            pending_permanent_delete: None,
             add_account_open: false,
             add_preset: ProviderKind::Purelymail,
             add_email: TextBuffer::new(),
@@ -629,6 +785,11 @@ impl MailApp {
             settings_tab: SettingsTab::Accounts,
             allow_remote_images_once: false,
             status_toast,
+            status_level,
+            status_set_at: Instant::now(),
+            status_gen: 0,
+            status_expiry_scheduled: 0,
+            status_over_dialog: false,
             is_syncing: false,
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
@@ -997,7 +1158,7 @@ impl MailApp {
                     search.loading = false;
                     search.error = error.clone();
                     if let Some(err) = error {
-                        app.status_toast = format!("Server search failed: {err}");
+                        app.set_error(format!("Server search failed: {err}"));
                     }
                 }
                 app.finish_search_job(fetched, cx);
@@ -1072,9 +1233,10 @@ impl MailApp {
                     search.loading = false;
                     match error {
                         Some(err) => {
-                            app.status_toast = format!("Could not load more matches: {err}");
+                            let msg = format!("Could not load more matches: {err}");
                             search.error = Some(err);
                             search.more_failed = true;
+                            app.set_error(msg);
                         }
                         None => {
                             for mb in &mut search.mailboxes {
@@ -1438,7 +1600,7 @@ impl MailApp {
         self.refresh_html_views(cx);
         self.plain_views.clear();
         self.sync_braille_state(cx);
-        self.status_toast = format!("Switched to {} theme", mode.label());
+        self.set_status(format!("Switched to {} theme", mode.label()));
         cx.notify();
     }
 
@@ -1531,12 +1693,11 @@ impl MailApp {
                 detail,
             } => {
                 let label = label_of(self, &account_id);
-                self.status_toast =
-                    format!("Server update failed ({label}) · {action}: {detail}");
+                self.set_error(format!("Server update failed ({label}) · {action}: {detail}"));
             }
             WorkerEvent::Warning { account_id, detail } => {
                 let label = label_of(self, &account_id);
-                self.status_toast = format!("{label}: {detail}");
+                self.set_error(format!("{label}: {detail}"));
             }
             WorkerEvent::CacheChanged { .. } => self.reload_store_from_db(cx),
             WorkerEvent::InboxChanged { account_id } => {
@@ -1637,7 +1798,7 @@ impl MailApp {
         if self.demo_mode {
             if visible && !self.is_syncing {
                 self.is_syncing = true;
-                self.status_toast = "Demo sync · add an account for live IMAP".to_string();
+                self.set_status("Demo sync · add an account for live IMAP");
                 self.ensure_spinner(cx);
                 cx.notify();
                 cx.spawn(async move |this, cx| {
@@ -1646,9 +1807,7 @@ impl MailApp {
                         .await;
                     let _ = this.update(cx, |app, cx| {
                         app.is_syncing = false;
-                        app.status_toast =
-                            "Sample inbox ready · open Settings to connect your account"
-                                .to_string();
+                        app.set_status("Sample inbox ready · open Settings to connect your account");
                         cx.notify();
                     });
                 })
@@ -1662,7 +1821,7 @@ impl MailApp {
         }
         if visible {
             self.is_syncing = true;
-            self.status_toast = "Syncing accounts & upstream folders…".to_string();
+            self.set_status("Syncing accounts & upstream folders…");
             self.ensure_spinner(cx);
             cx.notify();
         }
@@ -1807,25 +1966,30 @@ impl MailApp {
                             report.uidvalidity_resets
                         ));
                     }
-                    self.status_toast = match first_err {
-                        Some(err) => format!("Sync finished with error: {err} · {summary}"),
-                        None => format!(
-                            "Synced · {summary} · {} thread(s), {} folder(s)",
-                            self.store.threads.len(),
-                            self.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
-                        ),
-                    };
+                    match first_err {
+                        Some(err) => {
+                            self.set_error(format!("Sync finished with error: {err} · {summary}"))
+                        }
+                        None => {
+                            let msg = format!(
+                                "Synced · {summary} · {} thread(s), {} folder(s)",
+                                self.store.threads.len(),
+                                self.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
+                            );
+                            self.set_status(msg);
+                        }
+                    }
                 } else if report.fetched > 0 {
-                    self.status_toast = format!(
+                    self.set_status(format!(
                         "{} new message{}",
                         report.fetched,
                         if report.fetched == 1 { "" } else { "s" }
-                    );
+                    ));
                 }
             }
             Err(err) => {
                 if visible {
-                    self.status_toast = format!("Sync failed: {err}");
+                    self.set_error(format!("Sync failed: {err}"));
                 }
             }
         }
@@ -1994,18 +2158,18 @@ impl MailApp {
                         }
                         if fetched > 0 {
                             app.reload_store_from_db(cx);
-                            app.status_toast = format!(
+                            app.set_status(format!(
                                 "Loaded {fetched} older message{}",
                                 if fetched == 1 { "" } else { "s" }
-                            );
+                            ));
                         }
                         if let Some(err) = first_err {
-                            app.status_toast = format!("Could not load older messages: {err}");
+                            app.set_error(format!("Could not load older messages: {err}"));
                             app.older_error = Some((selection, err));
                         }
                     }
                     Err(err) => {
-                        app.status_toast = format!("Could not load older messages: {err}");
+                        app.set_error(format!("Could not load older messages: {err}"));
                         app.older_error = Some((selection, err));
                     }
                 }
@@ -2042,7 +2206,7 @@ impl MailApp {
                 .cloned()
         {
             let limit = self.config.initial_sync_limit.min(35);
-            self.status_toast = format!("Syncing folder {mailbox_name}…");
+            self.set_status(format!("Syncing folder {mailbox_name}…"));
             cx.notify();
             let job = run_blocking("folder-sync", move || {
                 match (oauth::load_session_secret(&cfg), MailDb::open_default()) {
@@ -2065,11 +2229,10 @@ impl MailApp {
                     match res {
                         Ok(report) => {
                             app.reload_store_from_db(cx);
-                            app.status_toast =
-                                format!("Folder synced ({} message(s))", report.fetched);
+                            app.set_status(format!("Folder synced ({} message(s))", report.fetched));
                         }
                         Err(err) => {
-                            app.status_toast = format!("Folder sync failed: {err}");
+                            app.set_error(format!("Folder sync failed: {err}"));
                         }
                     }
                     cx.notify();
@@ -2113,7 +2276,7 @@ impl MailApp {
             return;
         }
         let limit = self.config.initial_sync_limit.min(40);
-        self.status_toast = format!("Syncing {}…", role.display_name());
+        self.set_status(format!("Syncing {}…", role.display_name()));
         cx.notify();
         let job = run_blocking("role-sync", move || {
             let mut fetched = 0usize;
@@ -2155,17 +2318,18 @@ impl MailApp {
                 match res {
                     Ok((fetched, err)) => {
                         app.reload_store_from_db(cx);
-                        app.status_toast = match err {
-                            Some(err) => format!("Synced {fetched} message(s); {err}"),
-                            None => format!(
+                        match err {
+                            Some(err) => {
+                                app.set_error(format!("Synced {fetched} message(s); {err}"))
+                            }
+                            None => app.set_status(format!(
                                 "Synced {fetched} message{}",
                                 if fetched == 1 { "" } else { "s" }
-                            ),
-                        };
+                            )),
+                        }
                     }
                     Err(err) => {
-                        app.status_toast =
-                            format!("Could not sync {}: {err}", role.display_name());
+                        app.set_error(format!("Could not sync {}: {err}", role.display_name()));
                     }
                 }
                 cx.notify();
@@ -2182,29 +2346,126 @@ impl MailApp {
             if !self.demo_mode {
                 self.persist_and_push_move(&id, &source, FolderRole::Archive, false);
             }
-            self.status_toast = "Archived conversation".to_string();
+            self.set_status("Archived conversation");
             self.ensure_valid_selection(cx);
             cx.notify();
         }
     }
 
+    /// Moves the selected conversation to Trash. In Trash, where deleting removes
+    /// it from the server for good, asks first.
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_thread_id.clone() {
-            let source = self.folder_selection.clone();
-            let was_trash = source == FolderSelection::Role(FolderRole::Trash);
-            if self.store.delete_thread(&id, &source) {
-                if !self.demo_mode {
-                    self.persist_and_push_move(&id, &source, FolderRole::Trash, was_trash);
-                }
-                self.status_toast = if was_trash {
-                    "Deleted conversation".to_string()
-                } else {
-                    "Moved conversation to Trash".to_string()
-                };
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
+        let Some(id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let source = self.folder_selection.clone();
+        if source == FolderSelection::Role(FolderRole::Trash) {
+            self.pending_permanent_delete = Some((id, source));
+            self.active_input = ActiveInput::None;
+            cx.notify();
+            return;
         }
+        self.delete_thread_now(&id, &source, cx);
+    }
+
+    fn confirm_permanent_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some((id, source)) = self.pending_permanent_delete.take() {
+            self.delete_thread_now(&id, &source, cx);
+        }
+        cx.notify();
+    }
+
+    fn delete_thread_now(&mut self, id: &str, source: &FolderSelection, cx: &mut Context<Self>) {
+        let was_trash = *source == FolderSelection::Role(FolderRole::Trash);
+        if self.store.delete_thread(id, source) {
+            if !self.demo_mode {
+                self.persist_and_push_move(id, source, FolderRole::Trash, was_trash);
+            }
+            self.set_status(if was_trash {
+                "Deleted conversation permanently".to_string()
+            } else {
+                "Moved conversation to Trash".to_string()
+            });
+            self.ensure_valid_selection(cx);
+            cx.notify();
+        }
+    }
+
+    fn render_delete_confirm(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let subject = self
+            .pending_permanent_delete
+            .as_ref()
+            .and_then(|(id, _)| self.store.threads.iter().find(|t| t.id == *id))
+            .map(|t| t.subject.clone())
+            .unwrap_or_default();
+        let detail = if subject.trim().is_empty() {
+            "This conversation will be removed from the server. This can't be undone.".to_string()
+        } else {
+            format!(
+                "\u{201c}{}\u{201d} will be removed from the server. This can't be undone.",
+                subject.trim()
+            )
+        };
+        fl_panel(theme, true, true)
+            .w(px(440.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Delete permanently?"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        fl_button(
+                            "btn-delete-cancel",
+                            "Cancel",
+                            Some("Esc".into()),
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_permanent_delete = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        fl_button(
+                            "btn-delete-confirm",
+                            "Delete permanently",
+                            Some("Enter".into()),
+                            ButtonVariant::Signal,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_permanent_delete(cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn toggle_flag_selected(&mut self, cx: &mut Context<Self>) {
@@ -2221,11 +2482,11 @@ impl MailApp {
                     .unwrap_or(false);
                 self.persist_and_push_flags(&id, unread, flagged, cx);
             }
-            self.status_toast = if flagged {
+            self.set_status(if flagged {
                 "Flagged conversation".to_string()
             } else {
                 "Cleared flag".to_string()
-            };
+            });
             self.ensure_valid_selection(cx);
             cx.notify();
         }
@@ -2245,11 +2506,11 @@ impl MailApp {
                     .unwrap_or(false);
                 self.persist_and_push_flags(&id, unread, flagged, cx);
             }
-            self.status_toast = if unread {
+            self.set_status(if unread {
                 "Marked unread".to_string()
             } else {
                 "Marked read".to_string()
-            };
+            });
             cx.notify();
         }
     }
@@ -2295,7 +2556,7 @@ impl MailApp {
                 .and_then(|idx| self.store.account_by_id(&self.store.threads[idx].account_id))
                 .map(|a| a.label.as_str())
                 .unwrap_or("mail");
-            self.status_toast = format!("Reply queued via {account_label} (demo)");
+            self.set_status(format!("Reply queued via {account_label} (demo)"));
             cx.notify();
             return;
         }
@@ -2310,7 +2571,7 @@ impl MailApp {
                 .find(|a| a.id == account_id)
                 .cloned()
         {
-            self.status_toast = format!("Sending reply via {}…", cfg.label);
+            self.set_status(format!("Sending reply via {}…", cfg.label));
             cx.notify();
 
             let draft = SendDraft {
@@ -2335,8 +2596,7 @@ impl MailApp {
             self.reload_store_from_db(cx);
             self.quick_reply_draft.set_text(body);
             self.focus_quick_reply(cx);
-            self.status_toast =
-                "Reply NOT sent: no recipient or account found for this conversation".to_string();
+            self.set_error("Reply NOT sent: no recipient or account found for this conversation");
         }
     }
 
@@ -2350,14 +2610,88 @@ impl MailApp {
         self.palette_open = false;
         self.add_account_open = false;
         self.close_settings();
+        if !self.compose_open {
+            self.clear_compose();
+        }
         self.compose_open = true;
-        self.compose_in_reply_to = None;
-        self.compose_references.clear();
         if let Some(acc) = &self.active_account {
             self.compose_account_id = acc.clone();
         }
+        self.mark_compose_baseline();
         self.active_input = ActiveInput::ComposeTo;
         cx.notify();
+    }
+
+    /// Hash of everything the person can change in the composer.
+    fn compose_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.compose_to.as_str().hash(&mut h);
+        self.compose_cc.as_str().hash(&mut h);
+        self.compose_bcc.as_str().hash(&mut h);
+        self.compose_subject.as_str().hash(&mut h);
+        self.compose_body.as_str().hash(&mut h);
+        self.compose_attachments.hash(&mut h);
+        h.finish()
+    }
+
+    /// Records the composer as just opened, so closing it unchanged asks nothing.
+    fn mark_compose_baseline(&mut self) {
+        self.compose_baseline = Some(self.compose_fingerprint());
+        self.compose_discard_prompt = false;
+        self.compose_error = None;
+    }
+
+    /// The message has edits that closing would lose. A composer reopened after a
+    /// failed send has no baseline and counts as edited when it holds anything.
+    fn compose_dirty(&self) -> bool {
+        match self.compose_baseline {
+            Some(baseline) => self.compose_fingerprint() != baseline,
+            None => {
+                !(self.compose_to.as_str().trim().is_empty()
+                    && self.compose_cc.as_str().trim().is_empty()
+                    && self.compose_bcc.as_str().trim().is_empty()
+                    && self.compose_subject.as_str().trim().is_empty()
+                    && self.compose_body.as_str().trim().is_empty()
+                    && self.compose_attachments.is_empty())
+            }
+        }
+    }
+
+    /// Cancel, Esc, Ctrl+W or a click outside the composer: closes an unchanged
+    /// message, asks before discarding an edited one, and while asking, goes back
+    /// to the message.
+    fn request_close_compose(&mut self, cx: &mut Context<Self>) {
+        if self.compose_discard_prompt {
+            self.compose_discard_prompt = false;
+        } else if self.compose_dirty() {
+            self.compose_discard_prompt = true;
+        } else {
+            self.clear_compose();
+        }
+        cx.notify();
+    }
+
+    fn discard_compose(&mut self, cx: &mut Context<Self>) {
+        self.clear_compose();
+        self.set_status("Discarded message");
+        cx.notify();
+    }
+
+    /// Before another dialog takes the composer's place. An unchanged composer
+    /// closes and this returns true; an edited one stays open, asks whether to
+    /// discard, and this returns false.
+    fn yield_compose(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.compose_open {
+            return true;
+        }
+        if self.compose_dirty() {
+            self.compose_discard_prompt = true;
+            cx.notify();
+            return false;
+        }
+        self.clear_compose();
+        true
     }
 
     fn open_reply_all_compose(&mut self, cx: &mut Context<Self>) {
@@ -2398,6 +2732,7 @@ impl MailApp {
         self.compose_attachments.clear();
         self.compose_in_reply_to = in_reply_to;
         self.compose_references = references;
+        self.mark_compose_baseline();
         self.active_input = ActiveInput::ComposeBody;
         cx.notify();
     }
@@ -2469,6 +2804,7 @@ impl MailApp {
         self.compose_attachments = attachments;
         self.compose_in_reply_to = None;
         self.compose_references.clear();
+        self.mark_compose_baseline();
         self.active_input = ActiveInput::ComposeTo;
         cx.notify();
     }
@@ -2494,13 +2830,12 @@ impl MailApp {
             return;
         };
         if self.demo_mode {
-            self.status_toast =
-                "Forwarding as an attachment needs a connected account".to_string();
+            self.set_status("Forwarding as an attachment needs a connected account");
             cx.notify();
             return;
         }
         let (Some(mailbox), Some(uid)) = (msg.imap_mailbox.clone(), msg.imap_uid) else {
-            self.status_toast = "This message is not on the server yet".to_string();
+            self.set_error("This message is not on the server yet");
             cx.notify();
             return;
         };
@@ -2531,7 +2866,7 @@ impl MailApp {
         let header_id = msg.message_id.clone();
         let row_id = msg.id.clone();
         let account_id = thread.account_id.clone();
-        self.status_toast = "Fetching the original message…".to_string();
+        self.set_status("Fetching the original message…");
         cx.notify();
 
         let job = run_blocking("forward-eml", move || -> Result<PathBuf, String> {
@@ -2552,10 +2887,10 @@ impl MailApp {
             let _ = this.update(cx, |app, cx| match result {
                 Ok(path) => {
                     app.open_forward_draft(account_id, fwd_subject, String::new(), vec![path], cx);
-                    app.status_toast = "Original message attached".to_string();
+                    app.set_status("Original message attached");
                 }
                 Err(err) => {
-                    app.status_toast = format!("Could not fetch the message to forward: {err}");
+                    app.set_error(format!("Could not fetch the message to forward: {err}"));
                     cx.notify();
                 }
             });
@@ -2625,9 +2960,12 @@ impl MailApp {
                 self.store.threads = threads;
             }
         }
-        self.compose_open = false;
-        self.active_input = ActiveInput::None;
-        self.status_toast = "Saved draft to Drafts".to_string();
+        self.clear_compose();
+        self.set_status(if self.demo_mode {
+            "Sample inbox: drafts are not stored".to_string()
+        } else {
+            "Saved draft to Drafts".to_string()
+        });
         cx.notify();
     }
 
@@ -2642,11 +2980,26 @@ impl MailApp {
         };
         let body = self.compose_body.as_str().trim().to_string();
 
-        if to_raw.is_empty() || body.is_empty() {
-            self.status_toast = "Enter a recipient and message body before sending".to_string();
+        self.compose_discard_prompt = false;
+        if let Err(err) = validate_compose(&to_raw, &cc_raw, &bcc_raw, &body) {
+            match err.field {
+                Some(ComposeField::To) => self.active_input = ActiveInput::ComposeTo,
+                Some(ComposeField::Cc) => {
+                    self.compose_show_cc = true;
+                    self.active_input = ActiveInput::ComposeCc;
+                }
+                Some(ComposeField::Bcc) => {
+                    self.compose_show_bcc = true;
+                    self.active_input = ActiveInput::ComposeBcc;
+                }
+                Some(ComposeField::Body) => self.active_input = ActiveInput::ComposeBody,
+                None => {}
+            }
+            self.compose_error = Some(err);
             cx.notify();
             return;
         }
+        self.compose_error = None;
 
         let account_id = self.compose_account_id.clone();
         // Kept until SMTP accepts the message, so a failure loses nothing.
@@ -2680,7 +3033,7 @@ impl MailApp {
                     .account_by_id(&account_id)
                     .map(|a| a.label.clone())
                     .unwrap_or_else(|| "account".to_string());
-                self.status_toast = format!("Message sent via {account_label} (demo)");
+                self.set_status(format!("Message sent via {account_label} (demo)"));
             }
             cx.notify();
             return;
@@ -2693,8 +3046,12 @@ impl MailApp {
             .find(|a| a.id == account_id)
             .cloned()
         else {
-            self.status_toast =
-                format!("Message NOT sent: account {account_id} is not configured");
+            self.compose_error = Some(ComposeError {
+                field: None,
+                message: format!(
+                    "The From account ({account_id}) is not configured. Choose another account."
+                ),
+            });
             cx.notify();
             return;
         };
@@ -2722,7 +3079,7 @@ impl MailApp {
         };
 
         self.clear_compose();
-        self.status_toast = format!("Sending message via {}…", cfg.label);
+        self.set_status(format!("Sending message via {}…", cfg.label));
         cx.notify();
         self.spawn_smtp_send(cfg, draft, SendOrigin::Compose(snapshot), cx);
     }
@@ -2739,6 +3096,9 @@ impl MailApp {
         self.compose_attachments.clear();
         self.compose_in_reply_to = None;
         self.compose_references.clear();
+        self.compose_baseline = None;
+        self.compose_discard_prompt = false;
+        self.compose_error = None;
         self.compose_open = false;
         self.active_input = ActiveInput::None;
     }
@@ -2760,6 +3120,8 @@ impl MailApp {
         self.compose_attachments = snap.attachments;
         self.compose_in_reply_to = snap.in_reply_to;
         self.compose_references = snap.references;
+        self.compose_baseline = None;
+        self.compose_discard_prompt = false;
         self.compose_open = true;
         self.active_input = ActiveInput::ComposeBody;
     }
@@ -2803,7 +3165,7 @@ impl MailApp {
         let sent = match result {
             Ok(sent) => sent,
             Err(err) => {
-                self.status_toast = match origin {
+                let msg = match origin {
                     SendOrigin::Compose(snap) => {
                         let composer_busy = self.compose_open
                             && !(self.compose_to.is_empty() && self.compose_body.is_empty());
@@ -2816,6 +3178,10 @@ impl MailApp {
                             )
                         } else {
                             self.restore_compose(snap);
+                            self.compose_error = Some(ComposeError {
+                                field: None,
+                                message: format!("{label} did not send it: {err}"),
+                            });
                             format!(
                                 "Message NOT sent via {label}: {err} · your message is back in the composer"
                             )
@@ -2841,6 +3207,7 @@ impl MailApp {
                         }
                     }
                 };
+                self.set_error(msg);
                 cx.notify();
                 return;
             }
@@ -2890,7 +3257,7 @@ impl MailApp {
                 },
             );
         }
-        self.status_toast = format!("Sent via {label}");
+        self.set_status(format!("Sent via {label}"));
         cx.notify();
     }
 
@@ -2918,8 +3285,10 @@ impl MailApp {
     }
 
     fn open_add_account(&mut self, cx: &mut Context<Self>) {
+        if !self.yield_compose(cx) {
+            return;
+        }
         self.palette_open = false;
-        self.compose_open = false;
         self.close_settings();
         self.add_account_open = true;
         self.add_connecting = false;
@@ -2931,8 +3300,10 @@ impl MailApp {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.yield_compose(cx) {
+            return;
+        }
         self.palette_open = false;
-        self.compose_open = false;
         self.add_account_open = false;
         self.settings_open = true;
         self.active_input = ActiveInput::None;
@@ -3051,12 +3422,12 @@ impl MailApp {
                     "Could not open a browser ({err}). Use the URL below to sign in."
                 ));
             }
-            self.status_toast = format!(
+            self.set_status(format!(
                 "Waiting for {} sign-in in your browser…",
                 cfg.provider.display_name()
-            );
+            ));
         } else {
-            self.status_toast = format!("Verifying IMAP login for {}…", cfg.email);
+            self.set_status(format!("Verifying IMAP login for {}…", cfg.email));
         }
         cx.notify();
 
@@ -3116,18 +3487,18 @@ impl MailApp {
                             }
                         }
                         app.ensure_valid_selection(cx);
-                        app.status_toast = "Account verified & saved to OS keyring".to_string();
+                        app.set_status("Account verified & saved to OS keyring");
                         app.trigger_sync(cx);
                         if let Some(err) = save_err {
-                            app.status_toast = format!(
+                            app.set_error(format!(
                                 "Account connected for this session only; settings NOT saved: {err:#}"
-                            );
+                            ));
                         }
                     }
                     Err(err) => {
                         app.add_oauth_url = None;
                         app.add_error = Some(err);
-                        app.status_toast = "Account verification failed".to_string();
+                        app.set_error("Account verification failed");
                     }
                 }
                 cx.notify();
@@ -3170,10 +3541,12 @@ impl MailApp {
         }
         if let Some(acc) = self.config.accounts.iter_mut().find(|a| a.id == account_id) {
             acc.display_name = (!name.is_empty()).then_some(name);
-            self.status_toast = match self.config.save() {
-                Ok(_) => "Saved sender name".to_string(),
-                Err(err) => format!("Sender name changed for this session only: {err:#}"),
-            };
+            match self.config.save() {
+                Ok(_) => self.set_status("Saved sender name"),
+                Err(err) => {
+                    self.set_error(format!("Sender name changed for this session only: {err:#}"))
+                }
+            }
         }
         cx.notify();
     }
@@ -3210,7 +3583,7 @@ impl MailApp {
             self.ensure_valid_selection(cx);
         }
         self.sync_braille_state(cx);
-        self.status_toast = "Removed account".to_string();
+        self.set_status("Removed account");
         cx.notify();
     }
 
@@ -3230,7 +3603,9 @@ impl MailApp {
     }
 
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
-        self.compose_open = false;
+        if !self.yield_compose(cx) {
+            return;
+        }
         self.add_account_open = false;
         self.close_settings();
         self.palette_open = !self.palette_open;
@@ -3251,17 +3626,164 @@ impl MailApp {
 
     /// Closes whichever dialog is open (palette, compose, add account, settings).
     fn close_dialogs(&mut self, cx: &mut Context<Self>) {
+        if self.pending_permanent_delete.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.compose_open {
+            self.request_close_compose(cx);
+            return;
+        }
         self.palette_open = false;
         self.palette_query.clear();
-        self.compose_open = false;
         self.add_account_open = false;
         self.close_settings();
         self.active_input = ActiveInput::None;
         cx.notify();
     }
 
+    /// Shows a confirmation or progress message in the rail footer. It clears
+    /// itself after a few seconds.
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status_toast = text.into();
+        self.status_level = StatusLevel::Info;
+        self.status_set_at = Instant::now();
+        self.status_gen += 1;
+        self.status_over_dialog = false;
+    }
+
+    /// Shows a failure in the rail footer until it is dismissed or replaced. One
+    /// that arrives while a dialog is open also floats above the dialog.
+    fn set_error(&mut self, text: impl Into<String>) {
+        self.status_toast = text.into();
+        self.status_level = StatusLevel::Error;
+        self.status_set_at = Instant::now();
+        self.status_gen += 1;
+        self.status_over_dialog = self.dialog_open();
+    }
+
+    fn dismiss_status(&mut self, cx: &mut Context<Self>) {
+        self.status_toast.clear();
+        self.status_level = StatusLevel::Info;
+        self.status_gen += 1;
+        self.status_over_dialog = false;
+        cx.notify();
+    }
+
+    /// The rail footer's message, unless it is an info message that has expired.
+    fn visible_status(&self) -> Option<&str> {
+        if self.status_toast.is_empty() {
+            return None;
+        }
+        let expired = self.status_level == StatusLevel::Info
+            && self.status_set_at.elapsed() >= status_ttl(&self.status_toast);
+        (!expired).then_some(self.status_toast.as_str())
+    }
+
+    /// Repaints once when the current info message expires, so it disappears
+    /// without waiting for some other change.
+    fn schedule_status_expiry(&mut self, cx: &mut Context<Self>) {
+        if self.status_level != StatusLevel::Info
+            || self.status_toast.is_empty()
+            || self.status_expiry_scheduled == self.status_gen
+        {
+            return;
+        }
+        self.status_expiry_scheduled = self.status_gen;
+        let remaining = status_ttl(&self.status_toast).saturating_sub(self.status_set_at.elapsed());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(remaining).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// An error that arrived while the open dialog was up, shown above the dialog.
+    /// Compose and Add account show their own errors inline instead.
+    fn render_dialog_error(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.dialog_open()
+            || !self.status_over_dialog
+            || self.status_level != StatusLevel::Error
+        {
+            return None;
+        }
+        let shown_inline = (self.compose_open && self.compose_error.is_some())
+            || (self.add_account_open && self.add_error.is_some());
+        if shown_inline || self.status_toast.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("dialog-error")
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(24.0))
+                .px(px(24.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("dialog-error-card")
+                        .occlude()
+                        .max_w(px(640.0))
+                        .flex_1()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .bg(theme.surf)
+                        .border_1()
+                        .border_color(theme.sig)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(12.0))
+                        // Clamped to three lines; hovering shows all of it.
+                        .tooltip(fl_tooltip(self.status_toast.clone(), None, theme))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .mt(px(5.0))
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .bg(theme.sig),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.ink)
+                                .text_size(px(13.0))
+                                .line_height(px(18.0))
+                                .line_clamp(3)
+                                .text_ellipsis()
+                                .child(self.status_toast.clone()),
+                        )
+                        .child(
+                            fl_button(
+                                "btn-dialog-error-dismiss",
+                                "Dismiss",
+                                None,
+                                ButtonVariant::Ghost,
+                                theme,
+                            )
+                            .h(px(26.0))
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_status(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn dialog_open(&self) -> bool {
-        self.palette_open || self.compose_open || self.add_account_open || self.settings_open
+        self.palette_open
+            || self.compose_open
+            || self.add_account_open
+            || self.settings_open
+            || self.pending_permanent_delete.is_some()
     }
 
     fn set_filter(&mut self, mode: FilterMode, cx: &mut Context<Self>) {
@@ -3340,7 +3862,7 @@ impl MailApp {
     fn save_shortcut_config(&mut self, cx: &mut Context<Self>) {
         self.keymap = Keymap::from_config(&self.config).0;
         if let Err(err) = self.config.save() {
-            self.status_toast = format!("Shortcut not saved: {err:#}");
+            self.set_error(format!("Shortcut not saved: {err:#}"));
         }
         cx.notify();
     }
@@ -3373,7 +3895,7 @@ impl MailApp {
         if !keys.contains(&binding) {
             keys.push(binding.clone());
         }
-        self.status_toast = match moved_from {
+        self.set_status(match moved_from {
             Some(owner) => format!(
                 "{} now runs {} (removed from {})",
                 binding.display(),
@@ -3381,7 +3903,7 @@ impl MailApp {
                 owner.label()
             ),
             None => format!("{} now runs {}", binding.display(), command.label()),
-        };
+        });
         if !self.keymap.is_active(&binding) {
             self.status_toast
                 .push_str(" · single-key shortcuts are off, so it will not fire until they are on");
@@ -3471,6 +3993,45 @@ impl MailApp {
             return;
         }
 
+        // "Delete permanently?" takes every key: Enter deletes, Esc keeps it.
+        if self.pending_permanent_delete.is_some() {
+            match key {
+                "enter" => self.confirm_permanent_delete(cx),
+                "escape" => self.close_dialogs(cx),
+                _ => {}
+            }
+            return;
+        }
+
+        // The composer's "Discard this message?" prompt: Enter discards, Esc goes back
+        // to the message, and so does any other key, which then edits as usual.
+        if self.compose_open && self.compose_discard_prompt {
+            match key {
+                "enter" if !ctrl_or_cmd => {
+                    self.discard_compose(cx);
+                    return;
+                }
+                "escape" => {
+                    self.compose_discard_prompt = false;
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    self.compose_discard_prompt = false;
+                    cx.notify();
+                }
+            }
+        }
+        // A field error goes away once the person edits; sending checks again.
+        if self.compose_open
+            && key != "tab"
+            && !(ctrl_or_cmd && key == "enter")
+            && self.compose_error.as_ref().is_some_and(|e| e.field.is_some())
+        {
+            self.compose_error = None;
+            cx.notify();
+        }
+
         // Shortcuts that work anywhere, over dialogs too. Single keys among them are
         // skipped while a text field has focus.
         let typing = self.active_input != ActiveInput::None;
@@ -3488,15 +4049,16 @@ impl MailApp {
             && !self.dialog_open()
             && !self.show_onboarding
         {
-            for view in self.html_views.values() {
-                if let Some(sel) = view.read(cx).selected_text()
-                    && !sel.is_empty()
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
-                    self.status_toast = "Copied selection".to_string();
-                    cx.notify();
-                    return;
-                }
+            let html_sel = self
+                .html_views
+                .values()
+                .filter_map(|view| view.read(cx).selected_text())
+                .find(|sel| !sel.is_empty());
+            if let Some(sel) = html_sel {
+                cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                self.set_status("Copied selection");
+                cx.notify();
+                return;
             }
             let mut plain_sel = Vec::new();
             for views in self.plain_views.values() {
@@ -3510,7 +4072,7 @@ impl MailApp {
             }
             if !plain_sel.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(plain_sel.join("\n")));
-                self.status_toast = "Copied selection".to_string();
+                self.set_status("Copied selection");
                 cx.notify();
                 return;
             }
@@ -3815,6 +4377,7 @@ impl MailApp {
         &self,
         theme: &FilamentTheme,
         visible_count: usize,
+        compact: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -3881,16 +4444,24 @@ impl MailApp {
         } else {
             fl_icon(Icon::Sync, ICON_SIZE, theme.mute)
         };
-        let sync_button = fl_button_with_leading(
-            "btn-sync",
-            Some(sync_leading),
-            if self.is_syncing { "Syncing" } else { "Sync" },
-            None,
-            ButtonVariant::Ghost,
+        let sync_button = if compact {
+            fl_square_button("btn-sync", sync_leading, ButtonVariant::Ghost, theme)
+        } else {
+            fl_button_with_leading(
+                "btn-sync",
+                Some(sync_leading),
+                if self.is_syncing { "Syncing" } else { "Sync" },
+                None,
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .min_w(px(SYNC_BUTTON_MIN_WIDTH))
+        }
+        .tooltip(fl_tooltip(
+            if self.is_syncing { "Syncing mail" } else { "Sync mail" },
+            self.hint(Command::Sync),
             theme,
-        )
-        .min_w(px(SYNC_BUTTON_MIN_WIDTH))
-        .tooltip(fl_tooltip("Sync mail", None, theme))
+        ))
         .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx)));
 
         let mut right_cluster = div()
@@ -3898,6 +4469,7 @@ impl MailApp {
             .flex()
             .flex_row()
             .items_center()
+            .flex_shrink_0()
             .gap(px(8.0))
             .when(!is_csd, |d| d.pr(px(12.0)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -3907,14 +4479,24 @@ impl MailApp {
                 .child(segmented)
                 .child(sync_button)
                 .child(
-                    fl_button_with_icon(
-                        "btn-palette",
-                        Icon::Command,
-                        "Commands",
-                        None,
-                        ButtonVariant::Secondary,
-                        theme,
-                    )
+                    if compact {
+                        fl_icon_button_untipped(
+                            "btn-palette",
+                            Icon::Command,
+                            ButtonVariant::Secondary,
+                            None,
+                            theme,
+                        )
+                    } else {
+                        fl_button_with_icon(
+                            "btn-palette",
+                            Icon::Command,
+                            "Commands",
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                    }
                     .tooltip(fl_tooltip("Command palette", self.hint(Command::CommandPalette), theme))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.palette_open = true;
@@ -3925,14 +4507,24 @@ impl MailApp {
                     })),
                 )
                 .child(
-                    fl_button_with_icon(
-                        "btn-settings",
-                        Icon::Settings,
-                        "Settings",
-                        None,
-                        ButtonVariant::Ghost,
-                        theme,
-                    )
+                    if compact {
+                        fl_icon_button_untipped(
+                            "btn-settings",
+                            Icon::Settings,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                    } else {
+                        fl_button_with_icon(
+                            "btn-settings",
+                            Icon::Settings,
+                            "Settings",
+                            None,
+                            ButtonVariant::Ghost,
+                            theme,
+                        )
+                    }
                     .tooltip(fl_tooltip("Settings", self.hint(Command::Settings), theme))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 );
@@ -3962,12 +4554,18 @@ impl MailApp {
 
         let mut left_cluster = div()
             .pl(px(16.0))
+            .pr(px(12.0))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(12.0))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_color(theme.ink)
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -3976,14 +4574,17 @@ impl MailApp {
 
         if !self.show_onboarding {
             left_cluster = left_cluster
-                .child(div().w(px(1.0)).h(px(16.0)).bg(theme.line))
+                .child(div().flex_shrink_0().w(px(1.0)).h(px(16.0)).bg(theme.line))
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_color(theme.mute)
                         .text_size(px(13.0))
                         .child(scope_label),
                 )
-                .child(fl_chip(format!("{visible_count} threads"), false, theme));
+                .child(fl_chip(thread_count_label(visible_count), false, theme).flex_shrink_0());
         }
 
         div()
@@ -4012,7 +4613,6 @@ impl MailApp {
                 })
             })
             .child(left_cluster)
-            .child(div().flex_1().h_full())
             .child(right_cluster)
     }
 
@@ -4119,7 +4719,7 @@ impl MailApp {
                         b.on_click(cx.listener(|this, _, _, cx| {
                             this.config.shortcuts.clear();
                             this.shortcut_recording = None;
-                            this.status_toast = "Shortcuts reset to defaults".to_string();
+                            this.set_status("Shortcuts reset to defaults");
                             this.save_shortcut_config(cx);
                         }))
                     }),
@@ -4289,12 +4889,11 @@ impl MailApp {
             .occlude()
             .flex()
             .justify_center()
-            .map(|d| {
-                if top_aligned {
-                    d.items_start().pt(px(96.0))
-                } else {
-                    d.items_center()
-                }
+            .items_start()
+            .pt(if top_aligned {
+                px(96.0)
+            } else {
+                dialog_top(window.viewport_size().height)
             })
             .child(
                 div()
@@ -4429,10 +5028,10 @@ impl MailApp {
             FolderSelection::Role(role) => role.display_name().to_string(),
             FolderSelection::Custom { mailbox_name, .. } => mailbox_name.clone(),
         };
-        self.status_toast = format!(
+        self.set_status(format!(
             "Marked {changed} conversation{} read in {name}",
             if changed == 1 { "" } else { "s" }
-        );
+        ));
         cx.notify();
     }
 
@@ -4468,7 +5067,14 @@ impl MailApp {
         cx.notify();
     }
 
-    fn render_left_rail(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_left_rail(
+        &self,
+        theme: &FilamentTheme,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let status = self.visible_status().map(str::to_string);
+        let status_is_error = status.is_some() && self.status_level == StatusLevel::Error;
         // Hover fills only rows that aren't selected, so a selected row keeps reading as
         // selected (surf2 + ink inset) under the pointer.
         let hover_bg = theme.hover;
@@ -4838,7 +5444,8 @@ impl MailApp {
         }
 
         div()
-            .w(px(240.0))
+            .w(px(width))
+            .flex_shrink_0()
             .h_full()
             .bg(theme.surf)
             .border_r_1()
@@ -4879,16 +5486,49 @@ impl MailApp {
                     .p(px(10.0))
                     .border_t_1()
                     .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    // The footer clamps to two lines; hovering shows all of it.
+                    .when_some(status.clone(), |d, text| d.tooltip(fl_tooltip(text, None, theme)))
+                    .when(status_is_error, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .mt(px((RAIL_STATUS_LINE_HEIGHT - 8.0) / 2.0))
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .bg(theme.sig),
+                        )
+                    })
                     .child(
                         div()
-                            .w_full()
-                            .text_color(theme.mute)
-                            .text_size(px(11.0))
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(if status_is_error { theme.sig } else { theme.mute })
+                            .text_size(px(13.0))
                             .line_height(px(RAIL_STATUS_LINE_HEIGHT))
                             .line_clamp(RAIL_STATUS_LINES)
                             .text_ellipsis()
-                            .child(self.status_toast.clone()),
-                    ),
+                            .children(status),
+                    )
+                    .when(status_is_error, |d| {
+                        d.child(
+                            fl_icon_button(
+                                "btn-status-dismiss",
+                                Icon::Close,
+                                "Dismiss",
+                                None,
+                                ButtonVariant::Ghost,
+                                None,
+                                theme,
+                            )
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_status(cx))),
+                        )
+                    }),
             )
     }
 
@@ -4896,6 +5536,7 @@ impl MailApp {
         &self,
         theme: &FilamentTheme,
         visible: Vec<usize>,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let search_focused = self.active_input == ActiveInput::Search;
@@ -5248,7 +5889,8 @@ impl MailApp {
         };
 
         div()
-            .w(px(370.0))
+            .w(px(width))
+            .flex_shrink_0()
             .h_full()
             .bg(theme.bg)
             .border_r_1()
@@ -5412,7 +6054,12 @@ impl MailApp {
                     ),
             )
             .child({
-                let mut actions = div().flex().flex_row().items_center().gap(px(8.0));
+                let mut actions = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0));
                 if collapsible {
                     let msg_id = msg.id.clone();
                     actions = actions.child(
@@ -5435,7 +6082,7 @@ impl MailApp {
                             .h(px(22.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                                this.status_toast = "Copied message text".to_string();
+                                this.set_status("Copied message text");
                                 cx.notify();
                             })),
                     )
@@ -5672,10 +6319,12 @@ impl MailApp {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .p(px(24.0))
                         .child(
                             fl_panel(theme, true, false)
                                 .p(px(24.0))
-                                .w(px(440.0))
+                                .w_full()
+                                .max_w(px(440.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.0))
@@ -5838,7 +6487,11 @@ impl MailApp {
             fl_icon_button(
                 "act-delete",
                 Icon::Trash,
-                "Delete",
+                if self.folder_selection == FolderSelection::Role(FolderRole::Trash) {
+                    "Delete permanently"
+                } else {
+                    "Move to Trash"
+                },
                 self.hint(Command::Delete),
                 ButtonVariant::Secondary,
                 Some(theme.sig),
@@ -5859,9 +6512,17 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(fl_chip(account_label, true, theme))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .child(fl_chip(account_label, true, theme).min_w_0().overflow_hidden()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -5931,7 +6592,7 @@ impl MailApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.allow_remote_images_once = true;
                         this.refresh_html_views(cx);
-                        this.status_toast = "Loading remote images for this thread…".to_string();
+                        this.set_status("Loading remote images for this thread…");
                         cx.notify();
                     })),
                 )
@@ -6708,12 +7369,37 @@ impl MailApp {
         let subj_active = self.active_input == ActiveInput::ComposeSubject;
         let body_active = self.active_input == ActiveInput::ComposeBody;
 
+        let has_error = |field: ComposeField| {
+            self.compose_error
+                .as_ref()
+                .is_some_and(|e| e.field == Some(field))
+        };
+        let field_error = |field: ComposeField| {
+            self.compose_error
+                .as_ref()
+                .filter(|e| e.field == Some(field))
+                .map(|e| {
+                    div()
+                        .text_color(theme.sig)
+                        .text_size(px(13.0))
+                        .child(e.message.clone())
+                })
+        };
+        let send_error = self
+            .compose_error
+            .as_ref()
+            .filter(|e| e.field.is_none())
+            .map(|e| {
+                fl_notice(NoticeKind::Error, "Message not sent", e.message.clone(), None, theme)
+            });
+
         let mut fields_col = div()
             .id("compose-fields")
             .p(px(20.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .children(send_error)
             .child(
                 div()
                     .flex()
@@ -6782,7 +7468,11 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if to_active { theme.sig } else { theme.line })
+                            .border_color(if to_active || has_error(ComposeField::To) {
+                                theme.sig
+                            } else {
+                                theme.line
+                            })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -6800,7 +7490,8 @@ impl MailApp {
                                 20.0,
                                 theme,
                             )),
-                    ),
+                    )
+                    .children(field_error(ComposeField::To)),
             );
 
         if self.compose_show_cc {
@@ -6817,7 +7508,11 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if cc_active { theme.sig } else { theme.line })
+                            .border_color(if cc_active || has_error(ComposeField::Cc) {
+                                theme.sig
+                            } else {
+                                theme.line
+                            })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -6835,7 +7530,8 @@ impl MailApp {
                                 20.0,
                                 theme,
                             )),
-                    ),
+                    )
+                    .children(field_error(ComposeField::Cc)),
             );
         }
 
@@ -6853,7 +7549,11 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if bcc_active { theme.sig } else { theme.line })
+                            .border_color(if bcc_active || has_error(ComposeField::Bcc) {
+                                theme.sig
+                            } else {
+                                theme.line
+                            })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -6871,7 +7571,8 @@ impl MailApp {
                                 20.0,
                                 theme,
                             )),
-                    ),
+                    )
+                    .children(field_error(ComposeField::Bcc)),
             );
         }
 
@@ -7013,7 +7714,11 @@ impl MailApp {
                     .p(px(12.0))
                     .bg(theme.bg)
                     .border_1()
-                    .border_color(if body_active { theme.sig } else { theme.line })
+                    .border_color(if body_active || has_error(ComposeField::Body) {
+                        theme.sig
+                    } else {
+                        theme.line
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_input = ActiveInput::ComposeBody;
@@ -7030,6 +7735,8 @@ impl MailApp {
                         theme,
                     )),
             ));
+
+        fields_col = fields_col.children(field_error(ComposeField::Body));
 
         if !self.compose_attachments.is_empty() {
             let mut att_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
@@ -7086,10 +7793,71 @@ impl MailApp {
                 &self.compose_fields_scroll,
                 theme,
                 "compose-fields-sb",
-                (viewport_h - px(180.0)).max(px(200.0)),
+                dialog_body_max(viewport_h, 112.0, 200.0),
                 fields_col,
             ))
-            .child(
+            .child(if self.compose_discard_prompt {
+                div()
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Discard this message?"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                fl_button(
+                                    "btn-compose-keep",
+                                    "Keep editing",
+                                    Some("Esc".into()),
+                                    ButtonVariant::Secondary,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.compose_discard_prompt = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                fl_button(
+                                    "btn-compose-save-instead",
+                                    "Save draft",
+                                    None,
+                                    ButtonVariant::Secondary,
+                                    theme,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                ),
+                            )
+                            .child(
+                                fl_button(
+                                    "btn-compose-discard",
+                                    "Discard",
+                                    Some("Enter".into()),
+                                    ButtonVariant::Signal,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.discard_compose(cx))),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
                 div()
                     .px(px(20.0))
                     .py(px(12.0))
@@ -7143,11 +7911,9 @@ impl MailApp {
                                     ButtonVariant::Secondary,
                                     theme,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.compose_open = false;
-                                    this.active_input = ActiveInput::None;
-                                    cx.notify();
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.request_close_compose(cx)),
+                                ),
                             )
                             .child(
                                 fl_button_with_icon(
@@ -7160,8 +7926,9 @@ impl MailApp {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx))),
                             ),
-                    ),
-            );
+                    )
+                    .into_any_element()
+            });
 
         panel.into_any_element()
     }
@@ -7211,7 +7978,7 @@ impl MailApp {
                 &self.add_account_scroll,
                 theme,
                 "add-account-sb",
-                (viewport_h - px(220.0)).max(px(180.0)),
+                dialog_body_max(viewport_h, 112.0, 180.0),
                 div()
                     .id("add-account-form")
                     .p(px(20.0))
@@ -7739,6 +8506,7 @@ impl MailApp {
             }
         };
 
+        let body_h = dialog_body_max(viewport_h, 153.0, 180.0).min(px(520.0));
         let panel = fl_panel(theme, true, true)
             .w(px(640.0))
             .flex()
@@ -7763,17 +8531,17 @@ impl MailApp {
                     .child(fl_kbd("Esc", theme)),
             )
             .child(tabs_row)
-            .child(fl_yscroll_max(
-                &self.settings_scroll,
-                theme,
-                "settings-sb",
-                (viewport_h - px(220.0)).max(px(180.0)),
-                div()
-                    .id("settings-body")
-                    .p(px(20.0))
-                    .min_h(px(220.0))
-                    .child(tab_body),
-            ))
+            // One height for every tab, so switching tabs never resizes the dialog.
+            .child(
+                fl_yscroll_max(
+                    &self.settings_scroll,
+                    theme,
+                    "settings-sb",
+                    body_h,
+                    div().id("settings-body").p(px(20.0)).child(tab_body),
+                )
+                .h(body_h),
+            )
             .child(
                 div()
                     .px(px(20.0))
@@ -7903,6 +8671,7 @@ impl Render for MailApp {
         let theme = FilamentTheme::from_mode(self.theme_mode);
         let visible = self.visible_thread_indices();
         let viewport_h = window.viewport_size().height;
+        let layout = PaneLayout::for_width(f32::from(window.viewport_size().width));
         let decorations = window.window_decorations();
         let resize_inset = px(6.0);
 
@@ -7915,8 +8684,8 @@ impl Render for MailApp {
                 .min_h_0()
                 .flex()
                 .flex_row()
-                .child(self.render_left_rail(&theme, cx))
-                .child(self.render_thread_list(&theme, visible.clone(), cx))
+                .child(self.render_left_rail(&theme, layout.rail_w, cx))
+                .child(self.render_thread_list(&theme, visible.clone(), layout.list_w, cx))
                 .child(self.render_reading_pane(&theme, cx))
                 .into_any_element()
         };
@@ -7931,10 +8700,12 @@ impl Render for MailApp {
             .text_color(theme.ink)
             .flex()
             .flex_col()
-            .child(self.render_top_bar(&theme, visible.len(), window, cx))
+            .child(self.render_top_bar(&theme, visible.len(), layout.compact_top_bar, window, cx))
             .child(body_area);
 
-        let dialog = if self.palette_open {
+        let dialog = if self.pending_permanent_delete.is_some() {
+            Some(("confirm-delete", false, self.render_delete_confirm(&theme, cx)))
+        } else if self.palette_open {
             Some(("palette", true, self.render_command_palette(&theme, viewport_h, cx)))
         } else if self.compose_open {
             Some(("compose", false, self.render_compose_modal(&theme, viewport_h, cx)))
@@ -7949,9 +8720,13 @@ impl Render for MailApp {
             app_frame =
                 app_frame.child(self.render_dialog_layer(id, top_aligned, card, &theme, window, cx));
         }
+        if let Some(error) = self.render_dialog_error(&theme, cx) {
+            app_frame = app_frame.child(error);
+        }
         if let Some(menu) = self.render_context_menu(&theme, cx) {
             app_frame = app_frame.child(menu);
         }
+        self.schedule_status_expiry(cx);
 
         match decorations {
             Decorations::Server => app_frame,
@@ -8024,5 +8799,48 @@ impl Render for MailApp {
                     .child(app_frame)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn compose_needs_a_recipient_then_valid_addresses_then_a_body() {
+        let err = validate_compose("", "", "", "hi").unwrap_err();
+        assert_eq!(err.field, Some(ComposeField::To));
+
+        let err = validate_compose("not-an-address", "", "", "hi").unwrap_err();
+        assert_eq!(err.field, Some(ComposeField::To));
+        assert!(err.message.contains("not-an-address"), "{}", err.message);
+
+        let err = validate_compose("a@example.com", "x, y", "", "hi").unwrap_err();
+        assert_eq!(err.field, Some(ComposeField::Cc));
+        assert!(err.message.contains("and 1 more"), "{}", err.message);
+
+        let err = validate_compose("a@example.com", "", "", "  \n").unwrap_err();
+        assert_eq!(err.field, Some(ComposeField::Body));
+
+        let to = "Sam Ortiz <sam@example.com>, b@example.com";
+        assert!(validate_compose(to, "", "", "hi").is_ok());
+    }
+
+    #[test]
+    fn panes_narrow_before_the_reading_pane_gets_too_small() {
+        let wide = PaneLayout::for_width(1360.0);
+        assert_eq!((wide.rail_w, wide.list_w, wide.compact_top_bar), (240.0, 370.0, false));
+
+        let min = PaneLayout::for_width(MIN_WINDOW_SIZE.0);
+        assert!(min.compact_top_bar);
+        let reading = MIN_WINDOW_SIZE.0 - min.rail_w - min.list_w;
+        assert!(reading >= 360.0, "reading pane {reading}px at the minimum width");
+    }
+
+    #[test]
+    fn thread_count_is_singular_for_one() {
+        assert_eq!(thread_count_label(1), "1 thread");
+        assert_eq!(thread_count_label(0), "0 threads");
+        assert_eq!(thread_count_label(6), "6 threads");
     }
 }
