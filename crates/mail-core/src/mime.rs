@@ -16,13 +16,17 @@ pub struct ParsedEmail {
     pub imap_uid: u32,
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
-    pub references_hdr: Option<String>,
+    /// Full References list, oldest ancestor first, bare ids.
+    pub references: Vec<String>,
+    /// Fallback thread key, used only when the message has no Message-ID,
+    /// References or In-Reply-To (the DB assigns real thread keys).
     pub thread_key: String,
     pub subject: String,
     pub snippet: String,
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    pub reply_to: Vec<Address>,
     pub timestamp: String,
     pub sort_epoch: i64,
     pub unread: bool,
@@ -41,27 +45,55 @@ fn mailbox_to_address(mb: Mailbox<'_>) -> Address {
     }
 }
 
-pub fn normalize_subject(subj: &str) -> String {
-    let mut s = subj.trim();
-    loop {
-        let lower = s.to_ascii_lowercase();
-        if let Some(rest) = lower
-            .strip_prefix("re:")
-            .or_else(|| lower.strip_prefix("fwd:"))
-            .or_else(|| lower.strip_prefix("fw:"))
-        {
-            let offset = s.len() - rest.len();
-            s = s[offset..].trim_start();
-        } else {
-            break;
+/// Strips one reply/forward prefix ("Re:", "RE[2]:", "Fwd:", "AW:", ...)
+/// from the start of `s`, returning the rest.
+fn strip_reply_prefix(s: &str) -> Option<&str> {
+    const PREFIXES: [&str; 9] = ["re", "fwd", "fw", "aw", "wg", "sv", "vs", "antw", "odp"];
+    let lower = s.to_ascii_lowercase();
+    for prefix in PREFIXES {
+        let Some(rest) = lower.strip_prefix(prefix) else {
+            continue;
+        };
+        let mut rest = rest.trim_start();
+        // Counted forms: "Re[2]:" / "Re(2):".
+        if let Some(inner) = rest.strip_prefix('[').or_else(|| rest.strip_prefix('(')) {
+            let digits = inner.chars().take_while(char::is_ascii_digit).count();
+            let after = &inner[digits..];
+            if digits > 0 && (after.starts_with(']') || after.starts_with(')')) {
+                rest = after[1..].trim_start();
+            }
+        }
+        if let Some(rest) = rest.strip_prefix(':') {
+            return Some(&s[s.len() - rest.len()..]);
         }
     }
-    let clean = s.trim().to_ascii_lowercase();
+    None
+}
+
+pub fn normalize_subject(subj: &str) -> String {
+    let mut s = subj.trim();
+    while let Some(rest) = strip_reply_prefix(s) {
+        s = rest.trim_start();
+    }
+    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     if clean.is_empty() {
         "(no subject)".to_string()
     } else {
         clean
     }
+}
+
+/// Bare form of a Message-ID / Content-ID: trimmed, without angle brackets
+/// or whitespace. `None` if nothing is left.
+pub fn normalize_msg_id(raw: &str) -> Option<String> {
+    let id: String = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if id.is_empty() { None } else { Some(id) }
 }
 
 pub fn is_synthetic_plain_html(html: &str) -> bool {
@@ -379,13 +411,14 @@ pub fn parse_rfc822(
             imap_uid,
             message_id: None,
             in_reply_to: None,
-            references_hdr: None,
+            references: Vec::new(),
             thread_key: format!("uid:{imap_mailbox}:{imap_uid}"),
             subject: "(unparseable message)".to_string(),
             snippet: "Could not decode RFC 5322 payload.".to_string(),
             from: Address::from_email("unknown@unknown"),
             to: Vec::new(),
             cc: Vec::new(),
+            reply_to: Vec::new(),
             timestamp: "unknown".to_string(),
             sort_epoch: imap_uid as i64,
             unread,
@@ -427,20 +460,33 @@ pub fn parse_rfc822(
         .map(mailbox_to_address)
         .collect();
 
+    let reply_to: Vec<Address> = msg
+        .reply_to()
+        .into_iter()
+        .flat_map(|addr| addr.mailboxes())
+        .filter(|mb| mb.address().is_some())
+        .map(mailbox_to_address)
+        .collect();
+
     let (timestamp, sort_epoch) = msg
         .date()
         .map(format_datetime)
         .unwrap_or_else(|| ("unknown".to_string(), imap_uid as i64));
 
-    let message_id = msg.message_id().map(|s| s.trim().to_string());
+    let message_id = msg.message_id().and_then(normalize_msg_id);
     let in_reply_to = msg
         .in_reply_to()
-        .and_then(|list| list.first())
-        .map(|s| s.trim().to_string());
-    let references_hdr = msg
+        .and_then(|list| list.iter().find_map(normalize_msg_id));
+    let mut references: Vec<String> = Vec::new();
+    for id in msg
         .references()
-        .and_then(|list| list.first())
-        .map(|s| s.trim().to_string());
+        .into_iter()
+        .flat_map(|list| list.iter().filter_map(normalize_msg_id).collect::<Vec<_>>())
+    {
+        if Some(&id) != message_id.as_ref() && !references.contains(&id) {
+            references.push(id);
+        }
+    }
 
     let thread_key = format!("subj:{}", normalize_subject(&subject));
 
@@ -480,13 +526,11 @@ pub fn parse_rfc822(
 
     let mut attachments = Vec::new();
     for part in msg.attachments() {
+        let content_id = part.content_id().and_then(normalize_msg_id);
         let filename = part
             .attachment_name()
             .map(|s| s.to_string())
-            .or_else(|| {
-                part.content_id()
-                    .map(|cid| cid.trim().trim_matches(|c| c == '<' || c == '>').to_string())
-            })
+            .or_else(|| content_id.clone())
             .unwrap_or_else(|| "attachment.bin".to_string());
         let mime_type = part
             .content_type()
@@ -502,6 +546,8 @@ pub fn parse_rfc822(
                 filename,
                 mime_type,
                 size_bytes,
+                content_id,
+                inline: part.is_inline(),
             },
             bytes,
         });
@@ -515,13 +561,14 @@ pub fn parse_rfc822(
         imap_uid,
         message_id,
         in_reply_to,
-        references_hdr,
+        references,
         thread_key,
         subject,
         snippet,
         from,
         to,
         cc,
+        reply_to,
         timestamp,
         sort_epoch,
         unread,

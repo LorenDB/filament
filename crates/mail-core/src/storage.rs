@@ -1,8 +1,14 @@
-use crate::mime::ParsedEmail;
-use crate::model::{Address, Attachment, BodyBlock, FolderRole, MailboxInfo, Message, Thread};
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashSet};
+use crate::mime::{ParsedEmail, normalize_msg_id};
+use crate::model::{
+    Address, Attachment, BodyBlock, FolderRole, FolderSelection, MailboxInfo, Message, MessageCopy,
+    Thread, copies_to_move, format_list_timestamp, format_message_timestamp,
+};
+use anyhow::Context;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct MailDb {
@@ -43,6 +49,7 @@ impl MailDb {
         Ok(db)
     }
 
+    /// Creates the base (version 0) schema, then applies [`MIGRATIONS`].
     fn init_schema(&self) -> anyhow::Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -85,14 +92,6 @@ impl MailDb {
                 body_text
             );
 
-            CREATE TABLE IF NOT EXISTS attachments_blob (
-                message_id TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                mime_type TEXT NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY(message_id, filename)
-            );
-
             CREATE TABLE IF NOT EXISTS mailboxes (
                 account_id TEXT NOT NULL,
                 name TEXT NOT NULL,
@@ -101,7 +100,31 @@ impl MailDb {
                 PRIMARY KEY(account_id, name)
             );",
         )?;
+        self.run_migrations()
+    }
+
+    /// Applies every migration newer than `PRAGMA user_version`, each in its
+    /// own transaction (a failed step leaves the DB at the previous version).
+    fn run_migrations(&self) -> anyhow::Result<()> {
+        let current: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        for &(version, name, step) in MIGRATIONS {
+            if version <= current {
+                continue;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            step(&tx).with_context(|| format!("schema migration {version} ({name})"))?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+        }
         Ok(())
+    }
+
+    pub fn schema_version(&self) -> anyhow::Result<i32> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
     pub fn highest_uid(&self, account_id: &str, imap_mailbox: &str) -> anyhow::Result<Option<u32>> {
@@ -117,272 +140,90 @@ impl MailDb {
         Ok(max_uid.and_then(|u| u32::try_from(u).ok()))
     }
 
+    /// Stores a parsed message, assigning it to a thread by Message-ID /
+    /// References / In-Reply-To (see [`assign_thread_key`]). Re-upserting an
+    /// existing row keeps its thread.
     pub fn upsert_parsed_email(&mut self, email: &ParsedEmail) -> anyhow::Result<()> {
         let tx = self.conn.transaction()?;
-
-        let from_json = serde_json::to_string(&email.from)?;
-        let to_json = serde_json::to_string(&email.to)?;
-        let cc_json = serde_json::to_string(&email.cc)?;
-        let blocks_json = serde_json::to_string(&email.body_blocks)?;
-        let att_metas: Vec<Attachment> = email.attachments.iter().map(|a| a.meta.clone()).collect();
-        let att_json = serde_json::to_string(&att_metas)?;
-
-        tx.execute(
-            "INSERT INTO messages (
-                id, account_id, folder, imap_mailbox, imap_uid,
-                message_id, in_reply_to, references_hdr, thread_key,
-                subject, snippet, from_json, to_json, cc_json,
-                timestamp, sort_epoch, unread, flagged,
-                body_blocks_json, raw_html, has_remote_images, attachments_json
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22
+        let existing_key: Option<String> = tx
+            .query_row(
+                "SELECT thread_key FROM messages WHERE id = ?1",
+                params![email.id],
+                |row| row.get(0),
             )
-            ON CONFLICT(id) DO UPDATE SET
-                folder = excluded.folder,
-                unread = excluded.unread,
-                flagged = excluded.flagged,
-                subject = excluded.subject,
-                snippet = excluded.snippet,
-                body_blocks_json = excluded.body_blocks_json,
-                raw_html = excluded.raw_html,
-                has_remote_images = excluded.has_remote_images,
-                attachments_json = excluded.attachments_json",
-            params![
-                email.id,
-                email.account_id,
-                email.folder.as_db_str(),
-                email.imap_mailbox,
-                email.imap_uid as i64,
-                email.message_id,
-                email.in_reply_to,
-                email.references_hdr,
-                email.thread_key,
-                email.subject,
-                email.snippet,
-                from_json,
-                to_json,
-                cc_json,
-                email.timestamp,
-                email.sort_epoch,
-                email.unread as i64,
-                email.flagged as i64,
-                blocks_json,
-                email.raw_html,
-                email.has_remote_images as i64,
-                att_json,
-            ],
-        )?;
-
-        let thread_id = format!("{}::{}", email.account_id, email.thread_key);
-        let body_text = flatten_blocks_for_fts(&email.body_blocks);
-        let sender = email.from.display_full();
-
-        tx.execute(
-            "DELETE FROM messages_fts WHERE msg_id = ?1",
-            params![email.id],
-        )?;
-        tx.execute(
-            "INSERT INTO messages_fts (msg_id, thread_id, subject, sender, body_text)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![email.id, thread_id, email.subject, sender, body_text],
-        )?;
-
-        for att in &email.attachments {
-            tx.execute(
-                "INSERT INTO attachments_blob (message_id, filename, mime_type, data)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(message_id, filename) DO UPDATE SET
-                    mime_type = excluded.mime_type,
-                    data = excluded.data",
-                params![email.id, att.meta.filename, att.meta.mime_type, att.bytes],
-            )?;
-        }
-
+            .optional()?;
+        let thread_key = match existing_key {
+            Some(key) => key,
+            None => assign_thread_key(&tx, email)?,
+        };
+        write_message_row(&tx, email, &thread_key)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn load_threads(&self) -> anyhow::Result<Vec<Thread>> {
+        self.load_threads_at(&jiff::Zoned::now())
+    }
+
+    /// Loads every thread, deduplicating copies of a message (same
+    /// Message-ID) and formatting timestamps relative to `now`.
+    pub(crate) fn load_threads_at(&self, now: &jiff::Zoned) -> anyhow::Result<Vec<Thread>> {
         let mut stmt = self.conn.prepare(
             "SELECT
                 id, account_id, folder, imap_mailbox, imap_uid, message_id,
-                thread_key, subject, snippet, from_json, to_json, cc_json,
+                in_reply_to, references_hdr, thread_key, subject, snippet,
+                from_json, to_json, cc_json, reply_to_json,
                 timestamp, sort_epoch, unread, flagged,
                 body_blocks_json, raw_html, has_remote_images, attachments_json
              FROM messages
              ORDER BY sort_epoch ASC, imap_uid ASC",
         )?;
-
-        struct RowAcc {
-            account_id: String,
-            folder: FolderRole,
-            imap_mailbox: Option<String>,
-            subject: String,
-            snippet: String,
-            last_timestamp: String,
-            latest_epoch: i64,
-            unread: bool,
-            flagged: bool,
-            messages: Vec<Message>,
-        }
-
-        let mut grouped: BTreeMap<String, RowAcc> = BTreeMap::new();
         let rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let account_id: String = row.get(1)?;
-            let folder_str: String = row.get(2)?;
-            let imap_mailbox: String = row.get(3)?;
-            let imap_uid_i64: i64 = row.get(4)?;
-            let message_id: Option<String> = row.get(5)?;
-            let thread_key: String = row.get(6)?;
-            let subject: String = row.get(7)?;
-            let snippet: String = row.get(8)?;
-            let from_json: String = row.get(9)?;
-            let to_json: String = row.get(10)?;
-            let cc_json: String = row.get(11)?;
-            let timestamp: String = row.get(12)?;
-            let sort_epoch: i64 = row.get(13)?;
-            let unread_i: i64 = row.get(14)?;
-            let flagged_i: i64 = row.get(15)?;
-            let blocks_json: String = row.get(16)?;
-            let raw_html: Option<String> = row.get(17)?;
-            let raw_html = raw_html.filter(|h| !crate::mime::is_synthetic_plain_html(h));
-            let has_remote_i: i64 = row.get(18)?;
-            let has_remote_images = raw_html.is_some() && has_remote_i != 0;
-            let att_json: String = row.get(19)?;
-
-            Ok((
-                id,
-                account_id,
-                FolderRole::from_db_str(&folder_str),
-                imap_mailbox,
-                u32::try_from(imap_uid_i64).ok(),
-                message_id,
-                thread_key,
-                subject,
-                snippet,
-                from_json,
-                to_json,
-                cc_json,
-                timestamp,
-                sort_epoch,
-                unread_i != 0,
-                flagged_i != 0,
-                blocks_json,
-                raw_html,
-                has_remote_images,
-                att_json,
-            ))
+            Ok(StoredRow {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                folder: FolderRole::from_db_str(&row.get::<_, String>(2)?),
+                imap_mailbox: row.get(3)?,
+                imap_uid: row.get(4)?,
+                message_id: row.get(5)?,
+                in_reply_to: row.get(6)?,
+                references_hdr: row.get(7)?,
+                thread_key: row.get(8)?,
+                subject: row.get(9)?,
+                snippet: row.get(10)?,
+                from_json: row.get(11)?,
+                to_json: row.get(12)?,
+                cc_json: row.get(13)?,
+                reply_to_json: row.get(14)?,
+                timestamp: row.get(15)?,
+                sort_epoch: row.get(16)?,
+                unread: row.get::<_, i64>(17)? != 0,
+                flagged: row.get::<_, i64>(18)? != 0,
+                blocks_json: row.get(19)?,
+                raw_html: row.get(20)?,
+                has_remote_images: row.get::<_, i64>(21)? != 0,
+                att_json: row.get(22)?,
+            })
         })?;
 
-        for r in rows {
-            let (
-                id,
-                account_id,
-                folder,
-                imap_mailbox,
-                imap_uid,
-                message_id,
-                thread_key,
-                subject,
-                snippet,
-                from_json,
-                to_json,
-                cc_json,
-                timestamp,
-                sort_epoch,
-                unread,
-                flagged,
-                blocks_json,
-                raw_html,
-                has_remote_images,
-                att_json,
-            ) = r?;
-
-            let from: Address = serde_json::from_str(&from_json)
-                .unwrap_or_else(|_| Address::from_email("unknown@unknown"));
-            let to: Vec<Address> = serde_json::from_str(&to_json).unwrap_or_default();
-            let cc: Vec<Address> = serde_json::from_str(&cc_json).unwrap_or_default();
-            let body_blocks: Vec<BodyBlock> = serde_json::from_str(&blocks_json).unwrap_or_default();
-            let attachments: Vec<Attachment> = serde_json::from_str(&att_json).unwrap_or_default();
-
-            let msg = Message {
-                id,
-                from,
-                to,
-                cc,
-                timestamp: timestamp.clone(),
-                body_blocks,
-                raw_html,
-                has_remote_images,
-                attachments,
-                imap_uid: imap_uid.filter(|&u| u > 0),
-                imap_mailbox: if imap_mailbox.is_empty() {
-                    None
-                } else {
-                    Some(imap_mailbox)
-                },
-                message_id,
-                sort_epoch,
-            };
-
-            let thread_id = format!("{account_id}::{thread_key}");
-            let msg_mb = msg.imap_mailbox.clone();
-            let entry = grouped.entry(thread_id).or_insert_with(|| RowAcc {
-                account_id: account_id.clone(),
-                folder,
-                imap_mailbox: msg_mb.clone(),
-                subject: subject.clone(),
-                snippet: snippet.clone(),
-                last_timestamp: timestamp.clone(),
-                latest_epoch: sort_epoch,
-                unread: false,
-                flagged: false,
-                messages: Vec::new(),
-            });
-
-            if sort_epoch >= entry.latest_epoch {
-                entry.latest_epoch = sort_epoch;
-                entry.folder = folder;
-                entry.imap_mailbox = msg_mb;
-                entry.subject = subject;
-                if !snippet.is_empty() {
-                    entry.snippet = snippet;
-                }
-                entry.last_timestamp = timestamp;
-            }
-            entry.unread |= unread;
-            entry.flagged |= flagged;
-            entry.messages.push(msg);
+        let mut grouped: BTreeMap<String, Vec<StoredRow>> = BTreeMap::new();
+        for row in rows {
+            let row = row?;
+            grouped
+                .entry(format!("{}::{}", row.account_id, row.thread_key))
+                .or_default()
+                .push(row);
         }
 
-        let mut threads_with_epoch: Vec<(i64, Thread)> = grouped
+        let mut threads: Vec<Thread> = grouped
             .into_iter()
-            .map(|(thread_id, acc)| {
-                (
-                    acc.latest_epoch,
-                    Thread {
-                        id: thread_id,
-                        account_id: acc.account_id,
-                        folder: acc.folder,
-                        imap_mailbox: acc.imap_mailbox,
-                        subject: acc.subject,
-                        snippet: acc.snippet,
-                        last_timestamp: acc.last_timestamp,
-                        unread: acc.unread,
-                        flagged: acc.flagged,
-                        messages: acc.messages,
-                    },
-                )
-            })
+            .map(|(thread_id, rows)| build_thread(thread_id, rows, now))
             .collect();
-
-        threads_with_epoch.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(threads_with_epoch.into_iter().map(|(_, t)| t).collect())
+        threads.sort_by(|a, b| {
+            let latest = |t: &Thread| t.messages.last().map(|m| m.sort_epoch).unwrap_or(0);
+            latest(b).cmp(&latest(a))
+        });
+        Ok(threads)
     }
 
     pub fn search_fts_thread_ids(&self, query: &str) -> anyhow::Result<HashSet<String>> {
@@ -414,6 +255,8 @@ impl MailDb {
         Ok(hits)
     }
 
+    /// Sets unread/flagged on every message of the thread and returns the
+    /// IMAP refs of all its copies.
     pub fn update_thread_flags(
         &self,
         thread_id: &str,
@@ -428,101 +271,136 @@ impl MailDb {
              WHERE account_id = ?3 AND thread_key = ?4",
             params![unread as i64, flagged as i64, account_id, thread_key],
         )?;
-        self.collect_imap_refs(account_id, thread_key)
+        let copies = self.thread_copies(account_id, thread_key)?;
+        Ok(copies
+            .iter()
+            .flat_map(|group| group.iter())
+            .filter_map(|copy| imap_ref(account_id, copy))
+            .collect())
     }
 
+    /// Moves (or, from Trash, permanently deletes) the messages of a thread
+    /// that are in `source`, the folder being viewed, leaving the thread's
+    /// other messages alone. Returns the IMAP refs of the copies that moved.
     pub fn move_thread_folder(
         &self,
         thread_id: &str,
+        source: &FolderSelection,
         target: FolderRole,
         permanently_delete_from_trash: bool,
     ) -> anyhow::Result<Vec<(String, String, u32)>> {
         let Some((account_id, thread_key)) = thread_id.split_once("::") else {
             return Ok(Vec::new());
         };
-        let refs = self.collect_imap_refs(account_id, thread_key)?;
-        if permanently_delete_from_trash {
-            self.conn.execute(
-                "DELETE FROM messages_fts WHERE thread_id = ?1",
-                params![thread_id],
-            )?;
-            self.conn.execute(
-                "DELETE FROM messages WHERE account_id = ?1 AND thread_key = ?2",
-                params![account_id, thread_key],
-            )?;
-        } else {
-            self.conn.execute(
-                "UPDATE messages SET folder = ?1, unread = 0
-                 WHERE account_id = ?2 AND thread_key = ?3",
-                params![target.as_db_str(), account_id, thread_key],
+        let mut refs = Vec::new();
+        let mut move_rows: Vec<String> = Vec::new();
+        let mut delete_rows: Vec<String> = Vec::new();
+        for copies in self.thread_copies(account_id, thread_key)? {
+            let selected = copies_to_move(&copies, source, target);
+            if selected.is_empty() {
+                continue;
+            }
+            refs.extend(selected.iter().filter_map(|&i| imap_ref(account_id, &copies[i])));
+            if permanently_delete_from_trash {
+                // Drop every local copy so stale All-Mail rows don't resurface.
+                delete_rows.extend(copies.iter().map(|c| c.row_id.clone()));
+            } else {
+                move_rows.extend(selected.iter().map(|&i| copies[i].row_id.clone()));
+            }
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        for row_id in &move_rows {
+            tx.execute(
+                "UPDATE messages SET folder = ?1, unread = 0 WHERE id = ?2",
+                params![target.as_db_str(), row_id],
             )?;
         }
+        for row_id in &delete_rows {
+            delete_message_row(&tx, row_id)?;
+        }
+        tx.commit()?;
         Ok(refs)
     }
 
-    fn collect_imap_refs(
+    /// Copies of each logical message (grouped by Message-ID) in a thread.
+    fn thread_copies(
         &self,
         account_id: &str,
         thread_key: &str,
-    ) -> anyhow::Result<Vec<(String, String, u32)>> {
+    ) -> anyhow::Result<Vec<Vec<MessageCopy>>> {
         let mut stmt = self.conn.prepare(
-            "SELECT account_id, imap_mailbox, imap_uid FROM messages
-             WHERE account_id = ?1 AND thread_key = ?2 AND imap_uid > 0",
+            "SELECT id, message_id, folder, imap_mailbox, imap_uid FROM messages
+             WHERE account_id = ?1 AND thread_key = ?2
+             ORDER BY sort_epoch ASC, imap_uid ASC",
         )?;
         let rows = stmt.query_map(params![account_id, thread_key], |row| {
-            let acc: String = row.get(0)?;
-            let mb: String = row.get(1)?;
-            let uid: i64 = row.get(2)?;
-            Ok((acc, mb, uid))
+            let message_id: Option<String> = row.get(1)?;
+            let folder: String = row.get(2)?;
+            let mailbox: String = row.get(3)?;
+            let uid: i64 = row.get(4)?;
+            Ok((
+                message_id,
+                MessageCopy {
+                    row_id: row.get(0)?,
+                    folder: FolderRole::from_db_str(&folder),
+                    imap_mailbox: Some(mailbox).filter(|m| !m.is_empty()),
+                    imap_uid: u32::try_from(uid).ok().filter(|&u| u > 0),
+                },
+            ))
         })?;
-        let mut out = Vec::new();
+        let mut groups: Vec<Vec<MessageCopy>> = Vec::new();
+        let mut by_mid: HashMap<String, usize> = HashMap::new();
         for row in rows {
-            let (acc, mb, uid_i64) = row?;
-            if let Ok(uid) = u32::try_from(uid_i64)
-                && !mb.is_empty()
-            {
-                out.push((acc, mb, uid));
+            let (message_id, copy) = row?;
+            match message_id {
+                Some(mid) => match by_mid.get(&mid) {
+                    Some(&idx) => groups[idx].push(copy),
+                    None => {
+                        by_mid.insert(mid, groups.len());
+                        groups.push(vec![copy]);
+                    }
+                },
+                None => groups.push(vec![copy]),
             }
         }
-        Ok(out)
+        Ok(groups)
     }
 
+    /// Writes an attachment into the user's download directory (XDG download
+    /// dir, else `$HOME/Downloads`) without overwriting existing files: a
+    /// clash becomes "name (1).ext", "name (2).ext", ...
     pub fn save_attachment_to_downloads(
         &self,
         message_id: &str,
         filename: &str,
     ) -> anyhow::Result<PathBuf> {
-        let bytes: Vec<u8> = self.conn.query_row(
-            "SELECT data FROM attachments_blob WHERE message_id = ?1 AND filename = ?2",
-            params![message_id, filename],
-            |row| row.get(0),
-        )?;
+        let bytes: Vec<u8> = match self
+            .conn
+            .query_row(
+                "SELECT data FROM attachment_parts WHERE message_id = ?1 AND filename = ?2
+                 ORDER BY part_index LIMIT 1",
+                params![message_id, filename],
+                |row| row.get(0),
+            )
+            .optional()?
+        {
+            Some(bytes) => bytes,
+            None => self
+                .load_attachment_bytes(message_id, filename)?
+                .map(|(_, bytes)| bytes)
+                .with_context(|| format!("attachment {filename} not found"))?,
+        };
 
-        let downloads = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Downloads");
+        let downloads = download_dir();
         std::fs::create_dir_all(&downloads)?;
-
-        let clean_name: String = filename
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let dest = downloads.join(if clean_name.is_empty() {
-            "attachment.bin"
-        } else {
-            &clean_name
-        });
-        std::fs::write(&dest, bytes)?;
-        Ok(dest)
+        write_new_file(&downloads, &sanitize_filename(filename), &bytes)
     }
 
+    /// Records a message we just sent so it shows up before the next sync.
+    /// `message_id` is the real Message-ID the message was sent with, if known,
+    /// so the synced Sent copy is deduplicated against this record later.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_local_sent(
         &mut self,
         account_id: &str,
@@ -531,41 +409,27 @@ impl MailDb {
         subject: &str,
         body_text: &str,
         thread_key_override: Option<&str>,
+        message_id: Option<&str>,
     ) -> anyhow::Result<String> {
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let id = format!("local:{account_id}:{now_epoch}");
-        let thread_key = thread_key_override
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("subj:{}", crate::mime::normalize_subject(subject)));
-        let snippet = body_text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(160)
-            .collect::<String>();
-
+        let id = self.unique_local_id("local", account_id)?;
         let email = ParsedEmail {
             id: id.clone(),
             account_id: account_id.to_string(),
             folder: FolderRole::Sent,
             imap_mailbox: String::new(),
             imap_uid: 0,
-            message_id: None,
+            message_id: message_id.and_then(normalize_msg_id),
             in_reply_to: None,
-            references_hdr: None,
-            thread_key,
+            references: Vec::new(),
+            thread_key: format!("subj:{}", crate::mime::normalize_subject(subject)),
             subject: subject.to_string(),
-            snippet,
+            snippet: first_line_snippet(body_text),
             from,
             to,
             cc: Vec::new(),
+            reply_to: Vec::new(),
             timestamp: "just now".to_string(),
-            sort_epoch: now_epoch,
+            sort_epoch: now_epoch_secs(),
             unread: false,
             flagged: false,
             body_blocks: crate::mime::text_to_body_blocks(body_text),
@@ -573,7 +437,13 @@ impl MailDb {
             has_remote_images: false,
             attachments: Vec::new(),
         };
-        self.upsert_parsed_email(&email)?;
+        let tx = self.conn.transaction()?;
+        let thread_key = match thread_key_override {
+            Some(key) => key.to_string(),
+            None => assign_thread_key(&tx, &email)?,
+        };
+        write_message_row(&tx, &email, &thread_key)?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -586,21 +456,8 @@ impl MailDb {
         subject: &str,
         body_text: &str,
     ) -> anyhow::Result<String> {
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let id = format!("draft:{account_id}:{now_epoch}");
-        let thread_key = format!("draft:{now_epoch}");
-        let snippet = body_text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(160)
-            .collect::<String>();
-
+        let id = self.unique_local_id("draft", account_id)?;
+        let unique_suffix = id.rsplit(':').next().unwrap_or(&id).to_string();
         let email = ParsedEmail {
             id: id.clone(),
             account_id: account_id.to_string(),
@@ -609,19 +466,20 @@ impl MailDb {
             imap_uid: 0,
             message_id: None,
             in_reply_to: None,
-            references_hdr: None,
-            thread_key,
+            references: Vec::new(),
+            thread_key: format!("draft:{unique_suffix}"),
             subject: if subject.trim().is_empty() {
                 "(no subject)".to_string()
             } else {
                 subject.to_string()
             },
-            snippet,
+            snippet: first_line_snippet(body_text),
             from,
             to,
             cc,
+            reply_to: Vec::new(),
             timestamp: "draft".to_string(),
-            sort_epoch: now_epoch,
+            sort_epoch: now_epoch_secs(),
             unread: false,
             flagged: false,
             body_blocks: crate::mime::text_to_body_blocks(body_text),
@@ -629,8 +487,32 @@ impl MailDb {
             has_remote_images: false,
             attachments: Vec::new(),
         };
-        self.upsert_parsed_email(&email)?;
+        let tx = self.conn.transaction()?;
+        write_message_row(&tx, &email, &email.thread_key)?;
+        tx.commit()?;
         Ok(id)
+    }
+
+    /// `{prefix}:{account}:{micros}-{seq}`, checked against existing rows, so
+    /// two local records in the same second (or across restarts) never clash.
+    fn unique_local_id(&self, prefix: &str, account_id: &str) -> anyhow::Result<String> {
+        static LOCAL_SEQ: AtomicU64 = AtomicU64::new(0);
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0);
+        loop {
+            let seq = LOCAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let id = format!("{prefix}:{account_id}:{micros}-{seq}");
+            let taken = self
+                .conn
+                .query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !taken {
+                return Ok(id);
+            }
+        }
     }
 
     pub fn replace_account_mailboxes(
@@ -684,38 +566,81 @@ impl MailDb {
         Ok(out)
     }
 
+    /// Looks up a part of `message_id` by `cid:` reference or filename:
+    /// exact Content-ID first (ignoring `cid:` and `<>`), then exact
+    /// filename, then a fuzzy match on the part before `@`.
     pub fn load_attachment_bytes(
         &self,
         message_id: &str,
         filename_or_cid: &str,
     ) -> anyhow::Result<Option<(String, Vec<u8>)>> {
-        let exact: Option<(String, Vec<u8>)> = self
-            .conn
-            .query_row(
-                "SELECT mime_type, data FROM attachments_blob WHERE message_id = ?1 AND filename = ?2",
-                params![message_id, filename_or_cid],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if exact.is_some() {
-            return Ok(exact);
+        let raw = filename_or_cid.trim();
+        let without_scheme = match raw.get(..4) {
+            Some(scheme) if scheme.eq_ignore_ascii_case("cid:") => &raw[4..],
+            _ => raw,
+        };
+        let cid = without_scheme
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_string();
+        let decoded = percent_decode(&cid);
+
+        let query_one = |sql: &str, key: &str| -> anyhow::Result<Option<(String, Vec<u8>)>> {
+            Ok(self
+                .conn
+                .query_row(sql, params![message_id, key], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?)
+        };
+        const BY_CID: &str = "SELECT mime_type, data FROM attachment_parts
+             WHERE message_id = ?1 AND content_id = ?2 ORDER BY part_index LIMIT 1";
+        const BY_CID_NOCASE: &str = "SELECT mime_type, data FROM attachment_parts
+             WHERE message_id = ?1 AND content_id = ?2 COLLATE NOCASE ORDER BY part_index LIMIT 1";
+        const BY_NAME: &str = "SELECT mime_type, data FROM attachment_parts
+             WHERE message_id = ?1 AND filename = ?2 ORDER BY part_index LIMIT 1";
+
+        let mut keys: Vec<&str> = vec![cid.as_str()];
+        if decoded != cid {
+            keys.push(decoded.as_str());
         }
-        let cid_head = filename_or_cid
-            .split('@')
-            .next()
-            .unwrap_or(filename_or_cid)
-            .trim();
-        let like_pat = format!("%{cid_head}%");
-        let fuzzy: Option<(String, Vec<u8>)> = self
-            .conn
-            .query_row(
-                "SELECT mime_type, data FROM attachments_blob
-                 WHERE message_id = ?1 AND filename LIKE ?2 LIMIT 1",
-                params![message_id, like_pat],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        Ok(fuzzy)
+        for sql in [BY_CID, BY_CID_NOCASE] {
+            for key in &keys {
+                if !key.is_empty()
+                    && let Some(hit) = query_one(sql, key)?
+                {
+                    return Ok(Some(hit));
+                }
+            }
+        }
+        for key in [raw, cid.as_str(), decoded.as_str()] {
+            if !key.is_empty()
+                && let Some(hit) = query_one(BY_NAME, key)?
+            {
+                return Ok(Some(hit));
+            }
+        }
+
+        let cid_head = decoded.split('@').next().unwrap_or("").trim();
+        if cid_head.is_empty() {
+            return Ok(None);
+        }
+        let escaped: String = cid_head
+            .chars()
+            .flat_map(|c| match c {
+                '%' | '_' | '\\' => vec!['\\', c],
+                c => vec![c],
+            })
+            .collect();
+        let like_pat = format!("%{escaped}%");
+        query_one(
+            "SELECT mime_type, data FROM attachment_parts
+             WHERE message_id = ?1
+               AND (filename LIKE ?2 ESCAPE '\\' OR content_id LIKE ?2 ESCAPE '\\')
+             ORDER BY part_index LIMIT 1",
+            &like_pat,
+        )
     }
 
     pub fn load_all_attachments_for_message(
@@ -723,7 +648,8 @@ impl MailDb {
         message_id: &str,
     ) -> anyhow::Result<Vec<(String, String, Vec<u8>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT filename, mime_type, data FROM attachments_blob WHERE message_id = ?1",
+            "SELECT filename, mime_type, data FROM attachment_parts
+             WHERE message_id = ?1 ORDER BY part_index",
         )?;
         let rows = stmt.query_map(params![message_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -743,7 +669,11 @@ impl MailDb {
             params![prefix],
         )?;
         tx.execute(
-            "DELETE FROM attachments_blob WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+            "DELETE FROM attachment_parts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM message_refs WHERE account_id = ?1",
             params![account_id],
         )?;
         tx.execute(
@@ -757,6 +687,809 @@ impl MailDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Migrations
+
+type Migration = fn(&Transaction<'_>) -> anyhow::Result<()>;
+
+/// Ordered schema migrations; `PRAGMA user_version` holds the last applied
+/// version. Steps must be additive and preserve existing data.
+const MIGRATIONS: &[(i32, &str, Migration)] = &[
+    (1, "reply-to, full references and reference index", migrate_v1_headers),
+    (2, "attachment parts keyed by part index, with content-id", migrate_v2_attachment_parts),
+    (3, "re-key threads from Message-ID / References", migrate_v3_rekey_threads),
+];
+
+fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn table_exists(tx: &Transaction<'_>, table: &str) -> anyhow::Result<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn migrate_v1_headers(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    if !column_exists(tx, "messages", "reply_to_json")? {
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN reply_to_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_refs (
+            row_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            ref_id TEXT NOT NULL,
+            PRIMARY KEY(row_id, ref_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_message_refs_ref ON message_refs(account_id, ref_id);
+         CREATE INDEX IF NOT EXISTS idx_messages_message_id ON messages(account_id, message_id);",
+    )?;
+    // Index the references already stored (older rows kept only the first).
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, account_id, in_reply_to, references_hdr FROM messages")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    for (row_id, account_id, in_reply_to, references_hdr) in rows {
+        let refs = parse_references(references_hdr.as_deref());
+        write_refs(tx, &row_id, &account_id, &link_ids(None, in_reply_to.as_deref(), &refs))?;
+    }
+    Ok(())
+}
+
+fn migrate_v2_attachment_parts(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS attachment_parts (
+            message_id TEXT NOT NULL,
+            part_index INTEGER NOT NULL,
+            filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            content_id TEXT,
+            inline INTEGER NOT NULL DEFAULT 0,
+            data BLOB NOT NULL,
+            PRIMARY KEY(message_id, part_index)
+         );
+         CREATE INDEX IF NOT EXISTS idx_attachment_parts_cid
+            ON attachment_parts(message_id, content_id);",
+    )?;
+    if table_exists(tx, "attachments_blob")? {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO attachment_parts
+                (message_id, part_index, filename, mime_type, content_id, inline, data)
+             SELECT message_id,
+                    ROW_NUMBER() OVER (PARTITION BY message_id ORDER BY rowid) - 1,
+                    filename, mime_type, NULL, 0, data
+             FROM attachments_blob;
+             DROP TABLE attachments_blob;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-keys every stored message with the Message-ID based threading used at
+/// upsert time (union of Message-ID, References and In-Reply-To). Legacy
+/// local sent records, which carry no ids, follow the thread they were
+/// recorded under.
+fn migrate_v3_rekey_threads(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    struct Row {
+        id: String,
+        account_id: String,
+        ids: Vec<String>,
+        root: Option<String>,
+        old_key: String,
+        sort_epoch: i64,
+        local: bool,
+    }
+    let rows: Vec<Row> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, account_id, message_id, in_reply_to, references_hdr, thread_key,
+                    sort_epoch, imap_uid, imap_mailbox
+             FROM messages ORDER BY account_id, sort_epoch, id",
+        )?;
+        stmt.query_map([], |row| {
+            let message_id: Option<String> = row.get(2)?;
+            let in_reply_to: Option<String> = row.get(3)?;
+            let references_hdr: Option<String> = row.get(4)?;
+            let uid: i64 = row.get(7)?;
+            let mailbox: String = row.get(8)?;
+            let own = message_id.as_deref().and_then(normalize_msg_id);
+            let refs = parse_references(references_hdr.as_deref());
+            let irt = in_reply_to.as_deref().and_then(normalize_msg_id);
+            let root = refs.first().cloned().or(irt.clone()).or(own.clone());
+            let mut ids = link_ids(own.as_deref(), irt.as_deref(), &refs);
+            ids.extend(own);
+            Ok(Row {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                ids,
+                root,
+                old_key: row.get(5)?,
+                sort_epoch: row.get(6)?,
+                local: uid <= 0 && mailbox.is_empty(),
+            })
+        })?
+        .collect::<Result<_, _>>()?
+    };
+
+    let mut start = 0;
+    while start < rows.len() {
+        let account = rows[start].account_id.clone();
+        let end = rows[start..]
+            .iter()
+            .position(|r| r.account_id != account)
+            .map_or(rows.len(), |p| start + p);
+        let acct_rows = &rows[start..end];
+
+        let mut dsu = Dsu::new(acct_rows.len());
+        let mut owner: HashMap<&str, usize> = HashMap::new();
+        for (i, row) in acct_rows.iter().enumerate() {
+            for id in &row.ids {
+                match owner.get(id.as_str()) {
+                    Some(&j) => dsu.union(i, j),
+                    None => {
+                        owner.insert(id, i);
+                    }
+                }
+            }
+        }
+
+        // Rows are in chronological order, so the first row seen per group
+        // names it, as it would have when arriving first at upsert.
+        let mut group_key: HashMap<usize, String> = HashMap::new();
+        let mut new_keys: Vec<Option<String>> = vec![None; acct_rows.len()];
+        for (i, row) in acct_rows.iter().enumerate() {
+            if let Some(root) = &row.root {
+                let g = dsu.find(i);
+                let key = group_key
+                    .entry(g)
+                    .or_insert_with(|| format!("mid:{root}"))
+                    .clone();
+                new_keys[i] = Some(key);
+            }
+        }
+        for (i, row) in acct_rows.iter().enumerate() {
+            if new_keys[i].is_some() {
+                continue;
+            }
+            let mut key = row.old_key.clone();
+            if row.local && !row.old_key.starts_with("draft:") {
+                // A legacy local reply: follow the latest message it was
+                // filed with (by the old subject key) that predates it.
+                let sibling = acct_rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, r)| r.old_key == row.old_key && new_keys[*j].is_some() && r.root.is_some())
+                    .filter(|(_, r)| r.sort_epoch <= row.sort_epoch)
+                    .max_by_key(|(_, r)| r.sort_epoch)
+                    .or_else(|| {
+                        acct_rows
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, r)| r.old_key == row.old_key && new_keys[*j].is_some() && r.root.is_some())
+                            .min_by_key(|(_, r)| r.sort_epoch)
+                    });
+                if let Some((j, _)) = sibling
+                    && let Some(k) = &new_keys[j]
+                {
+                    key = k.clone();
+                }
+            }
+            new_keys[i] = Some(key);
+        }
+
+        for (row, key) in acct_rows.iter().zip(new_keys) {
+            let Some(key) = key else { continue };
+            if key == row.old_key {
+                continue;
+            }
+            tx.execute(
+                "UPDATE messages SET thread_key = ?1 WHERE id = ?2",
+                params![key, row.id],
+            )?;
+            tx.execute(
+                "UPDATE messages_fts SET thread_id = ?1 WHERE msg_id = ?2",
+                params![format!("{account}::{key}"), row.id],
+            )?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+struct Dsu {
+    parent: Vec<usize>,
+}
+
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            // Keep the older (lower index) root.
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            self.parent[hi] = lo;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threading and row writes
+
+/// References are stored space-separated, bare (older rows hold one id).
+fn parse_references(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split_whitespace()
+        .filter_map(normalize_msg_id)
+        .collect()
+}
+
+/// Ids a message links to: References ∪ In-Reply-To, deduplicated, without
+/// its own Message-ID.
+fn link_ids(own: Option<&str>, in_reply_to: Option<&str>, references: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let irt = in_reply_to.and_then(normalize_msg_id);
+    for id in references.iter().cloned().chain(irt) {
+        if Some(id.as_str()) != own && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// JWZ-lite thread assignment, per account:
+/// - join an existing thread if a stored message has a Message-ID this
+///   message references, has this message's own Message-ID (another copy), or
+///   references any of those ids (children and siblings);
+/// - if that hits several threads, merge them into one;
+/// - otherwise start `mid:<root>`, root being the first References entry,
+///   else In-Reply-To, else the message's own Message-ID;
+/// - messages with no ids at all keep their fallback (subject) key.
+fn assign_thread_key(tx: &Transaction<'_>, email: &ParsedEmail) -> anyhow::Result<String> {
+    let own = email.message_id.as_deref().and_then(normalize_msg_id);
+    let refs: Vec<String> = email.references.iter().filter_map(|r| normalize_msg_id(r)).collect();
+    let in_reply_to = email.in_reply_to.as_deref().and_then(normalize_msg_id);
+    let links = link_ids(own.as_deref(), in_reply_to.as_deref(), &refs);
+    let Some(root) = refs.first().cloned().or(in_reply_to).or(own.clone()) else {
+        return Ok(email.thread_key.clone());
+    };
+    let root_key = format!("mid:{root}");
+
+    let mut probe = links;
+    probe.extend(own);
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut by_id = tx.prepare_cached(
+            "SELECT DISTINCT thread_key FROM messages WHERE account_id = ?1 AND message_id = ?2",
+        )?;
+        let mut by_ref = tx.prepare_cached(
+            "SELECT DISTINCT m.thread_key FROM message_refs r JOIN messages m ON m.id = r.row_id
+             WHERE r.account_id = ?1 AND r.ref_id = ?2",
+        )?;
+        for id in &probe {
+            for key in by_id.query_map(params![email.account_id, id], |row| row.get(0))? {
+                found.insert(key?);
+            }
+            for key in by_ref.query_map(params![email.account_id, id], |row| row.get(0))? {
+                found.insert(key?);
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(root_key);
+    }
+
+    let target = if found.contains(&root_key) {
+        root_key
+    } else {
+        let mut oldest: Option<(i64, String)> = None;
+        for key in &found {
+            let epoch: i64 = tx.query_row(
+                "SELECT COALESCE(MIN(sort_epoch), 0) FROM messages
+                 WHERE account_id = ?1 AND thread_key = ?2",
+                params![email.account_id, key],
+                |row| row.get(0),
+            )?;
+            if oldest.as_ref().is_none_or(|(e, _)| epoch < *e) {
+                oldest = Some((epoch, key.clone()));
+            }
+        }
+        oldest.map(|(_, k)| k).unwrap_or(root_key)
+    };
+    for key in found.iter().filter(|k| **k != target) {
+        rekey_thread(tx, &email.account_id, key, &target)?;
+    }
+    Ok(target)
+}
+
+fn rekey_thread(tx: &Transaction<'_>, account_id: &str, from: &str, to: &str) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE messages SET thread_key = ?1 WHERE account_id = ?2 AND thread_key = ?3",
+        params![to, account_id, from],
+    )?;
+    tx.execute(
+        "UPDATE messages_fts SET thread_id = ?1 WHERE thread_id = ?2",
+        params![format!("{account_id}::{to}"), format!("{account_id}::{from}")],
+    )?;
+    Ok(())
+}
+
+fn write_refs(tx: &Transaction<'_>, row_id: &str, account_id: &str, ids: &[String]) -> anyhow::Result<()> {
+    tx.execute("DELETE FROM message_refs WHERE row_id = ?1", params![row_id])?;
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO message_refs (row_id, account_id, ref_id) VALUES (?1, ?2, ?3)",
+    )?;
+    for id in ids {
+        stmt.execute(params![row_id, account_id, id])?;
+    }
+    Ok(())
+}
+
+fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str) -> anyhow::Result<()> {
+    let from_json = serde_json::to_string(&email.from)?;
+    let to_json = serde_json::to_string(&email.to)?;
+    let cc_json = serde_json::to_string(&email.cc)?;
+    let reply_to_json = serde_json::to_string(&email.reply_to)?;
+    let blocks_json = serde_json::to_string(&email.body_blocks)?;
+    let att_metas: Vec<Attachment> = email.attachments.iter().map(|a| a.meta.clone()).collect();
+    let att_json = serde_json::to_string(&att_metas)?;
+
+    let message_id = email.message_id.as_deref().and_then(normalize_msg_id);
+    let in_reply_to = email.in_reply_to.as_deref().and_then(normalize_msg_id);
+    let references: Vec<String> = email.references.iter().filter_map(|r| normalize_msg_id(r)).collect();
+    let references_hdr = if references.is_empty() {
+        None
+    } else {
+        Some(references.join(" "))
+    };
+
+    // Local rows have no IMAP location; give each its own non-positive uid so
+    // UNIQUE(account_id, imap_mailbox, imap_uid) doesn't reject the second one.
+    let imap_uid: i64 = if email.imap_mailbox.is_empty() && email.imap_uid == 0 {
+        tx.query_row(
+            "SELECT COALESCE(
+                (SELECT imap_uid FROM messages WHERE id = ?2),
+                (SELECT COALESCE(MIN(imap_uid), 1) - 1 FROM messages
+                 WHERE account_id = ?1 AND imap_mailbox = '' AND imap_uid <= 0))",
+            params![email.account_id, email.id],
+            |row| row.get(0),
+        )?
+    } else {
+        email.imap_uid as i64
+    };
+
+    tx.execute(
+        "INSERT INTO messages (
+            id, account_id, folder, imap_mailbox, imap_uid,
+            message_id, in_reply_to, references_hdr, thread_key,
+            subject, snippet, from_json, to_json, cc_json,
+            timestamp, sort_epoch, unread, flagged,
+            body_blocks_json, raw_html, has_remote_images, attachments_json,
+            reply_to_json
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22,
+            ?23
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            folder = excluded.folder,
+            unread = excluded.unread,
+            flagged = excluded.flagged,
+            subject = excluded.subject,
+            snippet = excluded.snippet,
+            message_id = excluded.message_id,
+            in_reply_to = excluded.in_reply_to,
+            references_hdr = excluded.references_hdr,
+            reply_to_json = excluded.reply_to_json,
+            body_blocks_json = excluded.body_blocks_json,
+            raw_html = excluded.raw_html,
+            has_remote_images = excluded.has_remote_images,
+            attachments_json = excluded.attachments_json",
+        params![
+            email.id,
+            email.account_id,
+            email.folder.as_db_str(),
+            email.imap_mailbox,
+            imap_uid,
+            message_id,
+            in_reply_to,
+            references_hdr,
+            thread_key,
+            email.subject,
+            email.snippet,
+            from_json,
+            to_json,
+            cc_json,
+            email.timestamp,
+            email.sort_epoch,
+            email.unread as i64,
+            email.flagged as i64,
+            blocks_json,
+            email.raw_html,
+            email.has_remote_images as i64,
+            att_json,
+            reply_to_json,
+        ],
+    )?;
+
+    write_refs(
+        tx,
+        &email.id,
+        &email.account_id,
+        &link_ids(message_id.as_deref(), in_reply_to.as_deref(), &references),
+    )?;
+
+    let thread_id = format!("{}::{}", email.account_id, thread_key);
+    let body_text = flatten_blocks_for_fts(&email.body_blocks);
+    let sender = email.from.display_full();
+    tx.execute(
+        "DELETE FROM messages_fts WHERE msg_id = ?1",
+        params![email.id],
+    )?;
+    tx.execute(
+        "INSERT INTO messages_fts (msg_id, thread_id, subject, sender, body_text)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![email.id, thread_id, email.subject, sender, body_text],
+    )?;
+
+    tx.execute(
+        "DELETE FROM attachment_parts WHERE message_id = ?1",
+        params![email.id],
+    )?;
+    for (part_index, att) in email.attachments.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO attachment_parts
+                (message_id, part_index, filename, mime_type, content_id, inline, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                email.id,
+                part_index as i64,
+                att.meta.filename,
+                att.meta.mime_type,
+                att.meta.content_id,
+                att.meta.inline as i64,
+                att.bytes,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn delete_message_row(tx: &Transaction<'_>, row_id: &str) -> anyhow::Result<()> {
+    tx.execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![row_id])?;
+    tx.execute("DELETE FROM attachment_parts WHERE message_id = ?1", params![row_id])?;
+    tx.execute("DELETE FROM message_refs WHERE row_id = ?1", params![row_id])?;
+    tx.execute("DELETE FROM messages WHERE id = ?1", params![row_id])?;
+    Ok(())
+}
+
+fn imap_ref(account_id: &str, copy: &MessageCopy) -> Option<(String, String, u32)> {
+    Some((account_id.to_string(), copy.imap_mailbox.clone()?, copy.imap_uid?))
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+struct StoredRow {
+    id: String,
+    account_id: String,
+    folder: FolderRole,
+    imap_mailbox: String,
+    imap_uid: i64,
+    message_id: Option<String>,
+    in_reply_to: Option<String>,
+    references_hdr: Option<String>,
+    thread_key: String,
+    subject: String,
+    snippet: String,
+    from_json: String,
+    to_json: String,
+    cc_json: String,
+    reply_to_json: String,
+    timestamp: String,
+    sort_epoch: i64,
+    unread: bool,
+    flagged: bool,
+    blocks_json: String,
+    raw_html: Option<String>,
+    has_remote_images: bool,
+    att_json: String,
+}
+
+impl StoredRow {
+    fn copy(&self) -> MessageCopy {
+        MessageCopy {
+            row_id: self.id.clone(),
+            folder: self.folder,
+            imap_mailbox: Some(self.imap_mailbox.clone()).filter(|m| !m.is_empty()),
+            imap_uid: u32::try_from(self.imap_uid).ok().filter(|&u| u > 0),
+        }
+    }
+}
+
+fn build_thread(thread_id: String, rows: Vec<StoredRow>, now: &jiff::Zoned) -> Thread {
+    let account_id = rows.first().map(|r| r.account_id.clone()).unwrap_or_default();
+
+    let mut groups: Vec<Vec<StoredRow>> = Vec::new();
+    let mut by_mid: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        match row.message_id.clone() {
+            Some(mid) => match by_mid.get(&mid) {
+                Some(&idx) => groups[idx].push(row),
+                None => {
+                    by_mid.insert(mid, groups.len());
+                    groups.push(vec![row]);
+                }
+            },
+            None => groups.push(vec![row]),
+        }
+    }
+
+    let mut messages: Vec<Message> = groups
+        .into_iter()
+        .map(|group| build_message(group, now))
+        .collect();
+    messages.sort_by(|a, b| a.sort_epoch.cmp(&b.sort_epoch).then_with(|| a.id.cmp(&b.id)));
+
+    let latest = messages.last();
+    let mut thread = Thread {
+        id: thread_id,
+        account_id,
+        subject: latest.map(|m| m.subject.clone()).unwrap_or_default(),
+        snippet: messages
+            .iter()
+            .rev()
+            .map(|m| m.snippet.as_str())
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string(),
+        last_timestamp: latest
+            .map(|m| {
+                if m.timestamp == "unknown" {
+                    m.timestamp.clone()
+                } else {
+                    format_list_timestamp(m.sort_epoch, now)
+                }
+            })
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    thread.messages = messages;
+    thread.refresh_state();
+    thread
+}
+
+/// Builds one logical message from the copies sharing a Message-ID. Inbox,
+/// Sent, Drafts and Trash copies are preferred over Archive / All Mail ones,
+/// synced copies over local records; all copies stay in `copies`.
+fn build_message(mut group: Vec<StoredRow>, now: &jiff::Zoned) -> Message {
+    let best_idx = group
+        .iter()
+        .enumerate()
+        .min_by_key(|(i, r)| (r.folder.copy_preference(), (r.imap_uid <= 0) as u8, *i))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let unread = group.iter().any(|r| r.unread);
+    let flagged = group.iter().any(|r| r.flagged);
+    let best = group.swap_remove(best_idx);
+    let mut copies = vec![best.copy()];
+    copies.extend(group.iter().map(StoredRow::copy));
+
+    let raw_html = best
+        .raw_html
+        .filter(|h| !crate::mime::is_synthetic_plain_html(h));
+    let has_remote_images = raw_html.is_some() && best.has_remote_images;
+    let timestamp = if best.timestamp == "unknown" {
+        best.timestamp
+    } else {
+        format_message_timestamp(best.sort_epoch, now)
+    };
+    let preferred = &copies[0];
+
+    Message {
+        id: best.id,
+        from: serde_json::from_str(&best.from_json)
+            .unwrap_or_else(|_| Address::from_email("unknown@unknown")),
+        to: serde_json::from_str(&best.to_json).unwrap_or_default(),
+        cc: serde_json::from_str(&best.cc_json).unwrap_or_default(),
+        reply_to: serde_json::from_str(&best.reply_to_json).unwrap_or_default(),
+        subject: best.subject,
+        snippet: best.snippet,
+        timestamp,
+        body_blocks: serde_json::from_str(&best.blocks_json).unwrap_or_default(),
+        raw_html,
+        has_remote_images,
+        attachments: serde_json::from_str(&best.att_json).unwrap_or_default(),
+        imap_uid: preferred.imap_uid,
+        imap_mailbox: preferred.imap_mailbox.clone(),
+        message_id: best.message_id,
+        in_reply_to: best.in_reply_to,
+        references: parse_references(best.references_hdr.as_deref()),
+        sort_epoch: best.sort_epoch,
+        folder: best.folder,
+        unread,
+        flagged,
+        copies,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn first_line_snippet(body_text: &str) -> String {
+    body_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_filename(filename: &str) -> String {
+    let clean: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.chars().all(|c| c == '.') {
+        "attachment.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Creates `dir/name`, or "stem (1).ext", "stem (2).ext", ... if taken.
+fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+        .to_string();
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_string);
+    for n in 0..10_000u32 {
+        let candidate = match (n, &ext) {
+            (0, _) => name.to_string(),
+            (n, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (n, None) => format!("{stem} ({n})"),
+        };
+        let dest = dir.join(candidate);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!("no free file name for {name} in {}", dir.display())
+}
+
+/// The user's download directory: `$XDG_DOWNLOAD_DIR`, else the
+/// `XDG_DOWNLOAD_DIR` entry of `user-dirs.dirs`, else `$HOME/Downloads`.
+pub fn download_dir() -> PathBuf {
+    resolve_download_dir(
+        std::env::var_os("XDG_DOWNLOAD_DIR"),
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from),
+    )
+}
+
+fn resolve_download_dir(
+    xdg_download_dir: Option<OsString>,
+    home: Option<PathBuf>,
+    config_home: Option<PathBuf>,
+) -> PathBuf {
+    let expand = |raw: &str| -> Option<PathBuf> {
+        let raw = raw.trim();
+        let path = match (raw.strip_prefix("$HOME"), &home) {
+            (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+            (Some(_), None) => return None,
+            (None, _) => PathBuf::from(raw),
+        };
+        path.is_absolute().then_some(path)
+    };
+    if let Some(dir) = xdg_download_dir
+        .as_ref()
+        .and_then(|d| d.to_str())
+        .and_then(expand)
+    {
+        return dir;
+    }
+    let user_dirs = config_home
+        .or_else(|| home.as_ref().map(|h| h.join(".config")))
+        .map(|c| c.join("user-dirs.dirs"));
+    if let Some(contents) = user_dirs.and_then(|p| std::fs::read_to_string(p).ok()) {
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("XDG_DOWNLOAD_DIR=")
+                && let Some(dir) = expand(value.trim().trim_matches('"'))
+            {
+                return dir;
+            }
+        }
+    }
+    home.map(|h| h.join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 fn flatten_blocks_for_fts(blocks: &[BodyBlock]) -> String {

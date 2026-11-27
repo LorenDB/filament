@@ -59,8 +59,9 @@ pub struct Account {
     pub status: AccountStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum FolderRole {
+    #[default]
     Inbox,
     Flagged,
     Sent,
@@ -101,6 +102,27 @@ impl FolderRole {
         }
     }
 
+    /// Whether this is a "real" location for a message, as opposed to an
+    /// archive-like catch-all (`Archive`, which also covers Gmail's All Mail
+    /// and custom mailboxes). A message with a copy in a primary folder is
+    /// shown there and not in Archive.
+    pub fn is_primary_location(self) -> bool {
+        matches!(self, Self::Inbox | Self::Sent | Self::Drafts | Self::Trash)
+    }
+
+    /// Rank used to pick the representative copy of a message stored in
+    /// several mailboxes (lower wins).
+    pub fn copy_preference(self) -> u8 {
+        match self {
+            Self::Inbox => 0,
+            Self::Sent => 1,
+            Self::Drafts => 2,
+            Self::Trash => 3,
+            Self::Flagged => 4,
+            Self::Archive => 5,
+        }
+    }
+
     pub fn from_db_str(s: &str) -> Self {
         match s {
             "flagged" => Self::Flagged,
@@ -121,7 +143,7 @@ pub struct Folder {
     pub account_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Address {
     pub name: Option<String>,
     pub email: String,
@@ -157,13 +179,23 @@ impl Address {
             None => self.email.clone(),
         }
     }
+
+    fn is_any_of(&self, emails: &[String]) -> bool {
+        emails.iter().any(|e| e.trim().eq_ignore_ascii_case(self.email.trim()))
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Attachment {
     pub filename: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    /// Content-ID without angle brackets, used by `cid:` references in HTML.
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Whether the part is meant to be rendered inside the message body.
+    #[serde(default)]
+    pub inline: bool,
 }
 
 impl Attachment {
@@ -190,12 +222,27 @@ pub enum BodyBlock {
     Divider,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One stored copy of a message (a row in the local DB). The same message can
+/// live in several mailboxes, e.g. INBOX and Gmail's All Mail.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageCopy {
+    pub row_id: String,
+    pub folder: FolderRole,
+    pub imap_mailbox: Option<String>,
+    pub imap_uid: Option<u32>,
+}
+
+/// A logical message: copies sharing a Message-ID are deduplicated into one
+/// `Message`, whose top-level location fields describe the preferred copy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Message {
     pub id: String,
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    pub reply_to: Vec<Address>,
+    pub subject: String,
+    pub snippet: String,
     pub timestamp: String,
     pub body_blocks: Vec<BodyBlock>,
     pub raw_html: Option<String>,
@@ -204,7 +251,150 @@ pub struct Message {
     pub imap_uid: Option<u32>,
     pub imap_mailbox: Option<String>,
     pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
     pub sort_epoch: i64,
+    pub folder: FolderRole,
+    pub unread: bool,
+    pub flagged: bool,
+    /// Every stored copy, including the preferred one. Empty means the message
+    /// only exists where its top-level `folder`/`imap_mailbox` say.
+    pub copies: Vec<MessageCopy>,
+}
+
+impl Message {
+    fn locations(&self) -> Vec<(FolderRole, Option<&str>)> {
+        if self.copies.is_empty() {
+            vec![(self.folder, self.imap_mailbox.as_deref())]
+        } else {
+            self.copies
+                .iter()
+                .map(|c| (c.folder, c.imap_mailbox.as_deref()))
+                .collect()
+        }
+    }
+
+    /// A message is trashed when any copy of it is in Trash.
+    pub fn is_trashed(&self) -> bool {
+        self.locations().iter().any(|(f, _)| *f == FolderRole::Trash)
+    }
+
+    /// Whether this message makes its thread show up in `role`.
+    pub fn in_role(&self, role: FolderRole) -> bool {
+        location_in_role(&self.locations(), role, self.flagged)
+    }
+
+    /// Whether a non-trashed copy of this message lives in `mailbox`.
+    pub fn in_mailbox(&self, mailbox: &str) -> bool {
+        let locs = self.locations();
+        !locs.iter().any(|(f, _)| *f == FolderRole::Trash)
+            && locs.iter().any(|(_, mb)| *mb == Some(mailbox))
+    }
+
+    pub fn is_from_any(&self, emails: &[String]) -> bool {
+        self.from.is_any_of(emails)
+    }
+
+    /// Attachments to offer as chips: inline parts the HTML body references
+    /// via `cid:` are rendered in place, so they are hidden here.
+    pub fn visible_attachments(&self) -> Vec<&Attachment> {
+        let html_lower = self.raw_html.as_deref().map(str::to_ascii_lowercase);
+        self.attachments
+            .iter()
+            .filter(|att| {
+                let (Some(html), Some(cid)) = (html_lower.as_deref(), att.content_id.as_deref())
+                else {
+                    return true;
+                };
+                let cid = cid.trim().trim_matches(|c| c == '<' || c == '>');
+                cid.is_empty() || !html.contains(&format!("cid:{}", cid.to_ascii_lowercase()))
+            })
+            .collect()
+    }
+
+    /// Moves the copies an archive/delete issued from `source` acts on to
+    /// `target`. Returns whether any copy moved.
+    fn move_copies(&mut self, source: &FolderSelection, target: FolderRole) -> bool {
+        if self.copies.is_empty() {
+            self.copies.push(MessageCopy {
+                row_id: self.id.clone(),
+                folder: self.folder,
+                imap_mailbox: self.imap_mailbox.clone(),
+                imap_uid: self.imap_uid,
+            });
+        }
+        let selected = copies_to_move(&self.copies, source, target);
+        for &idx in &selected {
+            self.copies[idx].folder = target;
+        }
+        if let Some(best) = self.copies.iter().min_by_key(|c| c.folder.copy_preference()) {
+            self.folder = best.folder;
+        }
+        !selected.is_empty()
+    }
+}
+
+fn location_in_role(locs: &[(FolderRole, Option<&str>)], role: FolderRole, flagged: bool) -> bool {
+    let trashed = locs.iter().any(|(f, _)| *f == FolderRole::Trash);
+    match role {
+        FolderRole::Trash => trashed,
+        _ if trashed => false,
+        FolderRole::Flagged => flagged,
+        FolderRole::Archive => !locs.iter().any(|(f, _)| f.is_primary_location()),
+        other => locs.iter().any(|(f, _)| *f == other),
+    }
+}
+
+/// Decides which copies of one logical message an archive or delete issued
+/// while viewing `source` should act on (indices into `copies`). Only copies
+/// in the viewed folder move, so archiving an Inbox thread leaves your
+/// replies in Sent. Shared by the in-memory store and `MailDb`.
+pub fn copies_to_move(
+    copies: &[MessageCopy],
+    source: &FolderSelection,
+    target: FolderRole,
+) -> Vec<usize> {
+    let locs: Vec<(FolderRole, Option<&str>)> = copies
+        .iter()
+        .map(|c| (c.folder, c.imap_mailbox.as_deref()))
+        .collect();
+    let trashed = locs.iter().any(|(f, _)| *f == FolderRole::Trash);
+    let pick = |pred: &dyn Fn(&MessageCopy) -> bool| -> Vec<usize> {
+        copies
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| pred(c))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    match source {
+        FolderSelection::Role(FolderRole::Trash) => {
+            if trashed {
+                pick(&|c| c.folder == FolderRole::Trash)
+            } else {
+                Vec::new()
+            }
+        }
+        _ if trashed => Vec::new(),
+        FolderSelection::Role(FolderRole::Flagged) => {
+            if target == FolderRole::Archive {
+                pick(&|c| c.folder == FolderRole::Inbox)
+            } else {
+                pick(&|c| c.folder != target)
+            }
+        }
+        FolderSelection::Role(FolderRole::Archive) => {
+            if location_in_role(&locs, FolderRole::Archive, false) {
+                pick(&|c| c.folder == FolderRole::Archive)
+            } else {
+                Vec::new()
+            }
+        }
+        FolderSelection::Role(role) => pick(&|c| c.folder == *role),
+        FolderSelection::Custom { mailbox_name, .. } => {
+            pick(&|c| c.imap_mailbox.as_deref() == Some(mailbox_name.as_str()))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +433,7 @@ pub enum FolderSelection {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Thread {
     pub id: String,
     pub account_id: String,
@@ -284,6 +474,171 @@ impl Thread {
         } else {
             Some(html_parts.join("\n<hr/>\n"))
         }
+    }
+
+    /// A thread appears in `role` if any of its messages does (trashed
+    /// messages only count for Trash).
+    pub fn in_folder(&self, role: FolderRole) -> bool {
+        self.messages.iter().any(|m| m.in_role(role))
+    }
+
+    /// Whether any non-trashed message has a copy in the custom `mailbox`.
+    pub fn in_mailbox(&self, mailbox: &str) -> bool {
+        self.messages.iter().any(|m| m.in_mailbox(mailbox))
+    }
+
+    /// Recomputes the thread-level unread/flagged/folder fields from the
+    /// per-message state.
+    pub fn refresh_state(&mut self) {
+        self.unread = self.messages.iter().any(|m| m.unread);
+        self.flagged = self.messages.iter().any(|m| m.flagged);
+        let representative = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.is_trashed())
+            .map(|m| (m.folder, m.imap_mailbox.clone()))
+            .or_else(|| {
+                self.messages
+                    .last()
+                    .map(|m| (FolderRole::Trash, m.imap_mailbox.clone()))
+            });
+        if let Some((folder, mailbox)) = representative {
+            self.folder = folder;
+            self.imap_mailbox = mailbox;
+        }
+    }
+
+    /// The message a reply answers: the latest one not sent by us, else the
+    /// latest message.
+    fn reply_parent(&self, self_emails: &[String]) -> Option<&Message> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| !m.is_from_any(self_emails))
+    }
+
+    /// Who a plain reply goes to: the latest message not sent by us, via its
+    /// Reply-To if present, else its From. If every message is ours, the
+    /// first To of the latest message.
+    pub fn reply_target(&self, self_emails: &[String]) -> Option<Address> {
+        if let Some(parent) = self.reply_parent(self_emails) {
+            return Some(
+                parent
+                    .reply_to
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| parent.from.clone()),
+            );
+        }
+        self.messages.last()?.to.first().cloned()
+    }
+
+    /// Extra recipients for reply-all (meant for Cc): the parent message's
+    /// To + Cc, minus our own addresses and the `reply_target`, deduplicated
+    /// case-insensitively.
+    pub fn reply_all_recipients(&self, self_emails: &[String]) -> Vec<Address> {
+        let Some(parent) = self
+            .reply_parent(self_emails)
+            .or_else(|| self.messages.last())
+        else {
+            return Vec::new();
+        };
+        let mut seen: Vec<String> = self_emails
+            .iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .collect();
+        if let Some(target) = self.reply_target(self_emails) {
+            seen.push(target.email.trim().to_ascii_lowercase());
+        }
+        let mut out = Vec::new();
+        for addr in parent.to.iter().chain(parent.cc.iter()) {
+            let key = addr.email.trim().to_ascii_lowercase();
+            if key.is_empty() || key == "unknown@unknown" || seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            out.push(addr.clone());
+        }
+        out
+    }
+
+    /// Threading headers for a reply to the latest message that has a
+    /// Message-ID: `(In-Reply-To, References)`, with References = parent's
+    /// References (or its In-Reply-To when it has none) + parent's Message-ID
+    /// (RFC 5322 3.6.4). Ids are bare, without angle brackets.
+    pub fn reply_headers(&self) -> (Option<String>, Vec<String>) {
+        let Some(parent) = self.messages.iter().rev().find(|m| m.message_id.is_some()) else {
+            return (None, Vec::new());
+        };
+        let parent_id = parent.message_id.clone();
+        let mut references: Vec<String> = Vec::new();
+        let inherited: Vec<String> = if parent.references.is_empty() {
+            parent.in_reply_to.iter().cloned().collect()
+        } else {
+            parent.references.clone()
+        };
+        for id in inherited.into_iter().chain(parent_id.iter().cloned()) {
+            if !id.is_empty() && !references.contains(&id) {
+                references.push(id);
+            }
+        }
+        (parent_id, references)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recency {
+    Today,
+    ThisWeek,
+    ThisYear,
+    Older,
+}
+
+fn local_time(epoch: i64, now: &jiff::Zoned) -> Option<(jiff::Zoned, Recency)> {
+    let zoned = jiff::Timestamp::from_second(epoch)
+        .ok()?
+        .to_zoned(now.time_zone().clone());
+    let date = zoned.date();
+    let today = now.date();
+    let week_start = today.checked_sub(jiff::Span::new().days(6)).unwrap_or(today);
+    let recency = if date == today {
+        Recency::Today
+    } else if date < today && date >= week_start {
+        Recency::ThisWeek
+    } else if date.year() == today.year() {
+        Recency::ThisYear
+    } else {
+        Recency::Older
+    };
+    Some((zoned, recency))
+}
+
+/// Compact timestamp for the thread list, in `now`'s time zone: "14:03"
+/// today, "Mon 14:03" within the last week, "Nov 3" this year, else
+/// "2024-11-03".
+pub fn format_list_timestamp(epoch: i64, now: &jiff::Zoned) -> String {
+    let Some((t, recency)) = local_time(epoch, now) else {
+        return String::new();
+    };
+    match recency {
+        Recency::Today => t.strftime("%H:%M").to_string(),
+        Recency::ThisWeek => t.strftime("%a %H:%M").to_string(),
+        Recency::ThisYear => format!("{} {}", t.strftime("%b"), t.day()),
+        Recency::Older => t.strftime("%Y-%m-%d").to_string(),
+    }
+}
+
+/// Like [`format_list_timestamp`], but always includes the time of day.
+pub fn format_message_timestamp(epoch: i64, now: &jiff::Zoned) -> String {
+    let Some((t, recency)) = local_time(epoch, now) else {
+        return String::new();
+    };
+    match recency {
+        Recency::Today => t.strftime("%H:%M").to_string(),
+        Recency::ThisWeek => t.strftime("%a %H:%M").to_string(),
+        Recency::ThisYear => format!("{} {} {}", t.strftime("%b"), t.day(), t.strftime("%H:%M")),
+        Recency::Older => t.strftime("%Y-%m-%d %H:%M").to_string(),
     }
 }
 
@@ -368,7 +723,7 @@ impl MailStore {
                         if thread.account_id != *account_id {
                             return false;
                         }
-                        if thread.imap_mailbox.as_deref() != Some(mailbox_name.as_str()) {
+                        if !thread.in_mailbox(mailbox_name) {
                             return false;
                         }
                         let matches_filter = match filter_mode {
@@ -397,11 +752,7 @@ impl MailStore {
     pub fn custom_folder_unread_count(&self, account_id: &str, mailbox_name: &str) -> usize {
         self.threads
             .iter()
-            .filter(|t| {
-                t.account_id == account_id
-                    && t.imap_mailbox.as_deref() == Some(mailbox_name)
-                    && t.unread
-            })
+            .filter(|t| t.account_id == account_id && t.unread && t.in_mailbox(mailbox_name))
             .count()
     }
 
@@ -424,11 +775,7 @@ impl MailStore {
                     return false;
                 }
 
-                let in_folder = match folder {
-                    FolderRole::Flagged => thread.flagged && thread.folder != FolderRole::Trash,
-                    other => thread.folder == other,
-                };
-                if !in_folder {
+                if !thread.in_folder(folder) {
                     return false;
                 }
 
@@ -480,11 +827,7 @@ impl MailStore {
                 {
                     return false;
                 }
-                let in_folder = match folder {
-                    FolderRole::Flagged => thread.flagged && thread.folder != FolderRole::Trash,
-                    other => thread.folder == other,
-                };
-                in_folder && thread.unread
+                thread.unread && thread.in_folder(folder)
             })
             .count()
     }
@@ -492,50 +835,96 @@ impl MailStore {
     pub fn account_unread_count(&self, account_id: &str) -> usize {
         self.threads
             .iter()
-            .filter(|t| t.account_id == account_id && t.folder == FolderRole::Inbox && t.unread)
+            .filter(|t| t.account_id == account_id && t.unread && t.in_folder(FolderRole::Inbox))
             .count()
     }
 
+    /// Our own addresses for `account_id`, for reply helpers.
+    pub fn self_emails(&self, account_id: &str) -> Vec<String> {
+        self.account_by_id(account_id)
+            .map(|a| vec![a.email.clone()])
+            .unwrap_or_default()
+    }
+
+    fn thread_mut(&mut self, thread_id: &str) -> Option<&mut Thread> {
+        self.threads.iter_mut().find(|t| t.id == thread_id)
+    }
+
     pub fn mark_read(&mut self, thread_id: &str) {
-        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+        if let Some(thread) = self.thread_mut(thread_id) {
+            for m in &mut thread.messages {
+                m.unread = false;
+            }
             thread.unread = false;
         }
     }
 
     pub fn toggle_unread(&mut self, thread_id: &str) -> Option<bool> {
-        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
-        thread.unread = !thread.unread;
-        Some(thread.unread)
+        let thread = self.thread_mut(thread_id)?;
+        let unread = !thread.unread;
+        for m in &mut thread.messages {
+            m.unread = unread;
+        }
+        thread.unread = unread;
+        Some(unread)
     }
 
     pub fn toggle_flagged(&mut self, thread_id: &str) -> Option<bool> {
-        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
-        thread.flagged = !thread.flagged;
-        Some(thread.flagged)
-    }
-
-    pub fn archive_thread(&mut self, thread_id: &str) -> bool {
-        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            thread.folder = FolderRole::Archive;
-            thread.unread = false;
-            true
-        } else {
-            false
+        let thread = self.thread_mut(thread_id)?;
+        let flagged = !thread.flagged;
+        for m in &mut thread.messages {
+            m.flagged = flagged;
         }
+        thread.flagged = flagged;
+        Some(flagged)
     }
 
-    pub fn delete_thread(&mut self, thread_id: &str) -> bool {
-        if let Some(pos) = self.threads.iter().position(|t| t.id == thread_id) {
-            if self.threads[pos].folder == FolderRole::Trash {
-                self.threads.remove(pos);
-            } else {
-                self.threads[pos].folder = FolderRole::Trash;
-                self.threads[pos].unread = false;
+    /// Archives the messages of `thread_id` that are in `source` (the folder
+    /// being viewed); messages elsewhere, e.g. your replies in Sent, stay put.
+    pub fn archive_thread(&mut self, thread_id: &str, source: &FolderSelection) -> bool {
+        let Some(thread) = self.thread_mut(thread_id) else {
+            return false;
+        };
+        for m in &mut thread.messages {
+            if m.move_copies(source, FolderRole::Archive) {
+                m.unread = false;
             }
-            true
-        } else {
-            false
         }
+        thread.refresh_state();
+        true
+    }
+
+    /// Moves the messages of `thread_id` that are in `source` to Trash, or,
+    /// when `source` is Trash, permanently drops the trashed messages (and the
+    /// thread once nothing is left).
+    pub fn delete_thread(&mut self, thread_id: &str, source: &FolderSelection) -> bool {
+        let Some(pos) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return false;
+        };
+        let thread = &mut self.threads[pos];
+        if *source == FolderSelection::Role(FolderRole::Trash) {
+            let latest_before = thread.messages.last().map(|m| m.id.clone());
+            thread.messages.retain(|m| !m.is_trashed());
+            let Some(latest) = thread.messages.last() else {
+                self.threads.remove(pos);
+                return true;
+            };
+            if latest_before.as_deref() != Some(latest.id.as_str()) {
+                if !latest.subject.is_empty() {
+                    thread.subject = latest.subject.clone();
+                }
+                thread.snippet = latest.snippet.clone();
+                thread.last_timestamp = latest.timestamp.clone();
+            }
+        } else {
+            for m in &mut thread.messages {
+                if m.move_copies(source, FolderRole::Trash) {
+                    m.unread = false;
+                }
+            }
+        }
+        thread.refresh_state();
+        true
     }
 
     pub fn append_reply(&mut self, thread_id: &str, body_text: &str) -> Option<String> {
@@ -550,11 +939,11 @@ impl MailStore {
             .account_by_id(&account_id)
             .map(|a| Address::new(a.label.clone(), a.email.clone()))
             .unwrap_or_else(|| Address::from_email("me@local"));
+        let self_emails = self.self_emails(&account_id);
         let recipients: Vec<Address> = self.threads[thread_idx]
-            .messages
-            .last()
-            .map(|m| vec![m.from.clone()])
-            .unwrap_or_default();
+            .reply_target(&self_emails)
+            .into_iter()
+            .collect();
 
         self.next_id += 1;
         let msg_id = format!("msg-{}", self.next_id);
@@ -564,23 +953,20 @@ impl MailStore {
         thread.unread = false;
         thread.last_timestamp = "now".to_string();
         thread.snippet = snippet;
+        let subject = thread.subject.clone();
         thread.messages.push(Message {
             id: msg_id.clone(),
             from: sender,
             to: recipients,
-            cc: Vec::new(),
+            subject,
+            snippet: thread.snippet.clone(),
             timestamp: "just now".to_string(),
             body_blocks: trimmed
                 .split("\n\n")
                 .map(|p| BodyBlock::Paragraph(p.trim().to_string()))
                 .collect(),
-            raw_html: None,
-            has_remote_images: false,
-            attachments: Vec::new(),
-            imap_uid: None,
-            imap_mailbox: None,
-            message_id: None,
-            sort_epoch: 0,
+            folder: FolderRole::Sent,
+            ..Default::default()
         });
 
         Some(msg_id)
@@ -632,8 +1018,8 @@ impl MailStore {
                 account_id: account_id.to_string(),
                 folder: FolderRole::Sent,
                 imap_mailbox: None,
-                subject: subj,
-                snippet,
+                subject: subj.clone(),
+                snippet: snippet.clone(),
                 last_timestamp: "now".to_string(),
                 unread: false,
                 flagged: false,
@@ -641,19 +1027,15 @@ impl MailStore {
                     id: msg_id,
                     from: sender,
                     to: recipients,
-                    cc: Vec::new(),
+                    subject: subj,
+                    snippet,
                     timestamp: "just now".to_string(),
                     body_blocks: body_trimmed
                         .split("\n\n")
                         .map(|p| BodyBlock::Paragraph(p.trim().to_string()))
                         .collect(),
-                    raw_html: None,
-                    has_remote_images: false,
-                    attachments: Vec::new(),
-                    imap_uid: None,
-                    imap_mailbox: None,
-                    message_id: None,
-                    sort_epoch: 0,
+                    folder: FolderRole::Sent,
+                    ..Default::default()
                 }],
             },
         );

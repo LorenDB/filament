@@ -68,11 +68,13 @@ pub fn seed_store() -> MailStore {
                         filename: "q4-planning.pdf".to_string(),
                         mime_type: "application/pdf".to_string(),
                         size_bytes: 86_400,
+                        ..Default::default()
                     }],
                     imap_uid: None,
                     imap_mailbox: None,
                     message_id: None,
                     sort_epoch: 10,
+                    ..Default::default()
                 },
                 Message {
                     id: "msg-102".to_string(),
@@ -97,6 +99,7 @@ pub fn seed_store() -> MailStore {
                     imap_mailbox: None,
                     message_id: None,
                     sort_epoch: 20,
+                    ..Default::default()
                 },
             ],
         },
@@ -150,11 +153,13 @@ pub fn seed_store() -> MailStore {
                     filename: "invoice-NS-18422.pdf".to_string(),
                     mime_type: "application/pdf".to_string(),
                     size_bytes: 92_160,
+                    ..Default::default()
                 }],
                 imap_uid: None,
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 19,
+                ..Default::default()
             }],
         },
         Thread {
@@ -191,6 +196,7 @@ pub fn seed_store() -> MailStore {
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 18,
+                ..Default::default()
             }],
         },
         Thread {
@@ -226,6 +232,7 @@ pub fn seed_store() -> MailStore {
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 17,
+                ..Default::default()
             }],
         },
         Thread {
@@ -261,6 +268,7 @@ pub fn seed_store() -> MailStore {
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 16,
+                ..Default::default()
             }],
         },
         Thread {
@@ -289,11 +297,13 @@ pub fn seed_store() -> MailStore {
                     filename: "review.ics".to_string(),
                     mime_type: "text/calendar".to_string(),
                     size_bytes: 1_240,
+                    ..Default::default()
                 }],
                 imap_uid: None,
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 15,
+                ..Default::default()
             }],
         },
         Thread {
@@ -323,6 +333,7 @@ pub fn seed_store() -> MailStore {
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 14,
+                ..Default::default()
             }],
         },
         Thread {
@@ -352,9 +363,28 @@ pub fn seed_store() -> MailStore {
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 13,
+                ..Default::default()
             }],
         },
     ];
+
+    let threads = threads
+        .into_iter()
+        .map(|mut thread| {
+            // Per-message state mirrors the thread: the latest message carries
+            // the unread mark, every message lives in the thread's folder.
+            let last = thread.messages.len().saturating_sub(1);
+            for (idx, msg) in thread.messages.iter_mut().enumerate() {
+                msg.folder = thread.folder;
+                msg.flagged = thread.flagged;
+                msg.unread = thread.unread && idx == last;
+                if msg.subject.is_empty() {
+                    msg.subject = thread.subject.clone();
+                }
+            }
+            thread
+        })
+        .collect();
 
     MailStore::new(accounts, threads)
 }

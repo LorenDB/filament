@@ -623,11 +623,12 @@ impl MailApp {
     fn persist_and_push_move(
         &self,
         thread_id: &str,
+        source: &FolderSelection,
         target: FolderRole,
         permanent_delete: bool,
     ) {
         let Some(db) = &self.db else { return };
-        let Ok(refs) = db.move_thread_folder(thread_id, target, permanent_delete) else {
+        let Ok(refs) = db.move_thread_folder(thread_id, source, target, permanent_delete) else {
             return;
         };
         if refs.is_empty() {
@@ -893,11 +894,12 @@ impl MailApp {
     }
 
     fn archive_selected(&mut self, cx: &mut Context<Self>) {
+        let source = self.folder_selection.clone();
         if let Some(id) = self.selected_thread_id.clone()
-            && self.store.archive_thread(&id)
+            && self.store.archive_thread(&id, &source)
         {
             if !self.demo_mode {
-                self.persist_and_push_move(&id, FolderRole::Archive, false);
+                self.persist_and_push_move(&id, &source, FolderRole::Archive, false);
             }
             self.status_toast = "Archived conversation".to_string();
             self.ensure_valid_selection(cx);
@@ -907,16 +909,11 @@ impl MailApp {
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_thread_id.clone() {
-            let was_trash = self
-                .store
-                .threads
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| t.folder == FolderRole::Trash)
-                .unwrap_or(false);
-            if self.store.delete_thread(&id) {
+            let source = self.folder_selection.clone();
+            let was_trash = source == FolderSelection::Role(FolderRole::Trash);
+            if self.store.delete_thread(&id, &source) {
                 if !self.demo_mode {
-                    self.persist_and_push_move(&id, FolderRole::Trash, was_trash);
+                    self.persist_and_push_move(&id, &source, FolderRole::Trash, was_trash);
                 }
                 self.status_toast = if was_trash {
                     "Deleted conversation".to_string()
@@ -987,12 +984,13 @@ impl MailApp {
 
         let thread_info = self.selected_thread_index().map(|idx| {
             let t = &self.store.threads[idx];
+            let self_emails = self.store.self_emails(&t.account_id);
             let recipient = t
-                .messages
-                .last()
-                .map(|m| m.from.email.clone())
+                .reply_target(&self_emails)
+                .map(|a| a.email)
                 .unwrap_or_default();
-            let in_reply_to = t.messages.last().and_then(|m| m.message_id.clone());
+            // TODO: pass `_references` once SendDraft carries a References list.
+            let (in_reply_to, _references) = t.reply_headers();
             let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
                 t.subject.clone()
             } else {
@@ -1036,6 +1034,7 @@ impl MailApp {
                     &subject,
                     &body,
                     thread_key.as_deref(),
+                    None,
                 );
             }
             self.status_toast = format!("Sending reply via {}…", cfg.label);
@@ -1076,28 +1075,23 @@ impl MailApp {
             return;
         };
         let t = &self.store.threads[idx];
-        let self_email = self
-            .store
-            .account_by_id(&t.account_id)
-            .map(|a| a.email.to_ascii_lowercase())
+        let self_emails = self.store.self_emails(&t.account_id);
+        let to_addr = t
+            .reply_target(&self_emails)
+            .map(|a| a.email)
             .unwrap_or_default();
-        let last = t.messages.last();
-        let to_addr = last.map(|m| m.from.email.clone()).unwrap_or_default();
-        let mut cc_list: Vec<String> = Vec::new();
-        if let Some(m) = last {
-            for addr in m.to.iter().chain(m.cc.iter()) {
-                let lower = addr.email.to_ascii_lowercase();
-                if lower != self_email && lower != to_addr.to_ascii_lowercase() && !cc_list.contains(&addr.email) {
-                    cc_list.push(addr.email.clone());
-                }
-            }
-        }
+        let cc_list: Vec<String> = t
+            .reply_all_recipients(&self_emails)
+            .into_iter()
+            .map(|a| a.email)
+            .collect();
         let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
             t.subject.clone()
         } else {
             format!("Re: {}", t.subject)
         };
-        let in_reply_to = last.and_then(|m| m.message_id.clone());
+        // TODO: carry `_references` into the compose state once SendDraft has it.
+        let (in_reply_to, _references) = t.reply_headers();
         let account_id = t.account_id.clone();
 
         self.palette_open = false;
@@ -1324,6 +1318,7 @@ impl MailApp {
                         addrs,
                         &subj,
                         &body,
+                        None,
                         None,
                     );
                 }
@@ -3139,9 +3134,10 @@ impl MailApp {
             )
             .child(body_el);
 
-        if !msg.attachments.is_empty() {
+        let visible_attachments = msg.visible_attachments();
+        if !visible_attachments.is_empty() {
             let mut att_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
-            for (att_idx, att) in msg.attachments.iter().enumerate() {
+            for (att_idx, att) in visible_attachments.into_iter().enumerate() {
                 let msg_id = msg.id.clone();
                 let fname = att.filename.clone();
                 att_row = att_row.child(
@@ -3465,7 +3461,10 @@ impl MailApp {
         }
 
         let reply_focused = self.active_input == ActiveInput::QuickReply;
-        let reply_to = thread.latest_sender_short().to_string();
+        let reply_to = thread
+            .reply_target(&self.store.self_emails(&thread.account_id))
+            .map(|a| a.display_short().to_string())
+            .unwrap_or_else(|| thread.latest_sender_short().to_string());
         let composer = div()
             .p(px(16.0))
             .border_t_1()
