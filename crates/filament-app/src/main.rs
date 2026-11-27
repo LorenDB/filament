@@ -1,4 +1,7 @@
 mod app;
+// Remove the allow once html_view.rs calls adapt_for_dark.
+#[allow(dead_code)]
+mod html_dark;
 mod html_view;
 
 use app::MailApp;
