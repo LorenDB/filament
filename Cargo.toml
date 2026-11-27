@@ -34,6 +34,8 @@ blitz-dom = "0.3.0-beta.5"
 blitz-html = "0.3.0-beta.5"
 blitz-paint = "0.3.0-beta.5"
 blitz-traits = "0.3.0-beta.5"
+# The version blitz-html parses with: its HTML sink implements this TreeSink.
+html5ever = "0.40.1"
 fontique = { version = "0.13.0", features = ["fontconfig-dlopen"] }
 keyboard-types = "0.8"
 ureq = "3.5.2"

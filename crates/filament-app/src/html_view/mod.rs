@@ -18,7 +18,8 @@ mod bench;
 
 pub use cache::{HtmlViewCache, HtmlViewKey};
 
-use blitz_dom::UserAgentStylesheet;
+use blitz_dom::{BaseDocument, DocumentConfig, UserAgentStylesheet};
+use blitz_html::DocumentHtmlParser;
 use blitz_traits::events::{MouseEventButton, MouseEventButtons};
 use filament_ui::{FilamentTheme, ThemeMode};
 use gpui::{
@@ -119,6 +120,33 @@ pub fn email_ua_css(p: &HtmlPalette) -> String {
 
 fn email_ua_stylesheet(p: &HtmlPalette) -> UserAgentStylesheet {
     UserAgentStylesheet::parse(&email_ua_css(p))
+}
+
+/// Parses an email body into a document.
+///
+/// Email HTML is `text/html`, so it is always parsed as HTML, as browsers and
+/// mail clients do. `HtmlDocument::from_html` sniffs the content instead and
+/// parses as XML a body whose first line is an XHTML doctype (common in email
+/// templates) or whose `<html>` declares the XHTML namespace. Without that
+/// namespace none of its elements are HTML, so the head shows and stylesheets
+/// are printed as text.
+pub(crate) fn parse_email_html(html: &str, config: DocumentConfig) -> BaseDocument {
+    use html5ever::tendril::TendrilSink as _;
+    let mut doc = BaseDocument::new(config);
+    let mut mutator = doc.mutate();
+    // Blitz's own options for HTML: `<noscript>` content shows (scripts never
+    // run) and the doctype is dropped.
+    let opts = html5ever::ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+            scripting_enabled: false,
+            drop_doctype: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    html5ever::parse_document(DocumentHtmlParser::new(&mut mutator), opts).one(html);
+    drop(mutator);
+    doc
 }
 
 fn timing_enabled() -> bool {
@@ -622,6 +650,65 @@ mod tests {
         assert!(!light.dark);
         assert_eq!(light.bg, [0xf3, 0xf2, 0xee]);
         assert_eq!(light.fg, [0x11, 0x11, 0x11]);
+    }
+
+    /// Parses and resolves `html` as the worker does, in the light theme.
+    fn styled(html: &str) -> BaseDocument {
+        use blitz_traits::shell::{ColorScheme, Viewport};
+        let palette = HtmlPalette::from_theme(&FilamentTheme::light());
+        let config = DocumentConfig {
+            viewport: Some(Viewport::new(600, 400, 1.0, ColorScheme::Light)),
+            ua_stylesheets: vec![
+                UserAgentStylesheet::default_sheet(),
+                email_ua_stylesheet(&palette),
+            ],
+            ..Default::default()
+        };
+        let mut doc = parse_email_html(html, config);
+        doc.handle_messages();
+        doc.resolve(0.0);
+        doc
+    }
+
+    /// Whether the element with `id` is rendered, and its text color.
+    fn shown_and_color(doc: &BaseDocument, id: &str) -> (bool, [u8; 4]) {
+        use blitz_dom::{CopyStyleGetters as _, util::ToColorColor as _};
+        let node = doc
+            .get_element_by_id(id)
+            .unwrap_or_else(|| panic!("no #{id}"));
+        let style = doc
+            .get_node(node)
+            .unwrap()
+            .primary_styles()
+            .expect("styled");
+        let color = style.clone_color().as_color_color().components;
+        let color = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        (!style.get_box().display.is_none(), color)
+    }
+
+    #[test]
+    fn xhtml_doctype_is_parsed_as_html() {
+        // An XHTML doctype on the first line and no xmlns, as in some templates.
+        // Blitz's own sniffing parses this as XML, where none of the elements are
+        // HTML: the head shows and the stylesheet is printed as text.
+        let html = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+
+<!doctype html>
+<html lang="en">
+<head id="head">
+<meta charset="UTF-8">
+<title>Sale</title>
+<style type="text/css">
+  p { color: #ff0000; }
+</style>
+</head>
+<body><p id="p">Black Friday</p></body>
+</html>"#;
+        let doc = styled(html);
+        let root = doc.root_element().element_data().unwrap();
+        assert_eq!(root.name.ns, blitz_dom::ns!(html));
+        assert!(!shown_and_color(&doc, "head").0, "head should be hidden");
+        assert_eq!(shown_and_color(&doc, "p"), (true, [255, 0, 0, 255]));
     }
 
     #[test]

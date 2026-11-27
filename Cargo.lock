@@ -2110,6 +2110,7 @@ dependencies = [
  "fontique",
  "futures",
  "gpui",
+ "html5ever",
  "image",
  "keyboard-types",
  "mail-core",

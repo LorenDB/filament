@@ -19,8 +19,7 @@ use crate::html_dark;
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use atomic_refcell::AtomicRefCell;
-use blitz_dom::{Document, DocumentConfig, UserAgentStylesheet, local_name};
-use blitz_html::HtmlDocument;
+use blitz_dom::{BaseDocument, Document, DocumentConfig, UserAgentStylesheet, local_name};
 use blitz_traits::{
     events::{
         BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, Point as BlitzPoint,
@@ -345,7 +344,7 @@ impl Damage {
 }
 
 struct DocSlot {
-    doc: HtmlDocument,
+    doc: BaseDocument,
     events: flume::Sender<ViewEvent>,
     net: Arc<DocNet>,
     opts: HtmlRenderOptions,
@@ -418,7 +417,7 @@ impl DocSlot {
             .opts
             .adapt_dark
             .then(|| html_dark::dark_support(&args.html));
-        let doc = HtmlDocument::from_html(&args.html, config);
+        let doc = super::parse_email_html(&args.html, config);
         let timing = super::timing_enabled();
         if timing {
             eprintln!(
