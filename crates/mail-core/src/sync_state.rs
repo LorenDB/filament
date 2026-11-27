@@ -40,12 +40,13 @@ pub(crate) fn message_row_id(account_id: &str, mailbox: &str, uid: u32) -> Strin
     format!("{account_id}:{mailbox}:{uid}")
 }
 
-/// Deletes the rows (plus FTS and attachment blobs) for the given message ids.
+/// Deletes the rows (plus FTS, attachment parts and threading refs) for the given message ids.
 fn delete_rows_by_id(tx: &Transaction<'_>, ids: &[String]) -> anyhow::Result<usize> {
     let mut removed = 0usize;
     for id in ids {
         tx.execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![id])?;
-        tx.execute("DELETE FROM attachments_blob WHERE message_id = ?1", params![id])?;
+        tx.execute("DELETE FROM attachment_parts WHERE message_id = ?1", params![id])?;
+        tx.execute("DELETE FROM message_refs WHERE row_id = ?1", params![id])?;
         removed += tx.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
     }
     Ok(removed)
@@ -161,7 +162,12 @@ impl MailDb {
             params![account_id, mailbox],
         )?;
         tx.execute(
-            "DELETE FROM attachments_blob WHERE message_id IN
+            "DELETE FROM attachment_parts WHERE message_id IN
+                (SELECT id FROM messages WHERE account_id = ?1 AND imap_mailbox = ?2)",
+            params![account_id, mailbox],
+        )?;
+        tx.execute(
+            "DELETE FROM message_refs WHERE row_id IN
                 (SELECT id FROM messages WHERE account_id = ?1 AND imap_mailbox = ?2)",
             params![account_id, mailbox],
         )?;
@@ -348,7 +354,11 @@ fn rehome_row(
         params![new_id, old_id],
     )?;
     tx.execute(
-        "UPDATE attachments_blob SET message_id = ?1 WHERE message_id = ?2",
+        "UPDATE attachment_parts SET message_id = ?1 WHERE message_id = ?2",
+        params![new_id, old_id],
+    )?;
+    tx.execute(
+        "UPDATE message_refs SET row_id = ?1 WHERE row_id = ?2",
         params![new_id, old_id],
     )?;
     Ok(())
@@ -410,8 +420,8 @@ pub(crate) mod tests {
         let id = message_row_id(account, mailbox, uid);
         db.conn
             .execute(
-                "INSERT INTO attachments_blob (message_id, filename, mime_type, data)
-                 VALUES (?1, 'a.txt', 'text/plain', x'00')",
+                "INSERT INTO attachment_parts (message_id, part_index, filename, mime_type, content_id, inline, data)
+                 VALUES (?1, 0, 'a.txt', 'text/plain', NULL, 0, x'00')",
                 params![id],
             )
             .unwrap();
@@ -478,7 +488,7 @@ pub(crate) mod tests {
         let gone = message_row_id("a", "INBOX", 1);
         assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages_fts WHERE msg_id = ?1", &gone), 0);
         assert_eq!(
-            count(&t.db, "SELECT COUNT(*) FROM attachments_blob WHERE message_id = ?1", &gone),
+            count(&t.db, "SELECT COUNT(*) FROM attachment_parts WHERE message_id = ?1", &gone),
             0
         );
         assert_eq!(
@@ -530,7 +540,7 @@ pub(crate) mod tests {
         let gone = message_row_id("a", "INBOX", 2);
         assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages_fts WHERE msg_id = ?1", &gone), 0);
         assert_eq!(
-            count(&t.db, "SELECT COUNT(*) FROM attachments_blob WHERE message_id = ?1", &gone),
+            count(&t.db, "SELECT COUNT(*) FROM attachment_parts WHERE message_id = ?1", &gone),
             0
         );
         assert_eq!(t.db.mailboxes_with_local_rows("a").unwrap(), vec!["INBOX".to_string()]);
@@ -558,7 +568,7 @@ pub(crate) mod tests {
         assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages_fts WHERE msg_id = ?1", &new_id), 1);
         assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages_fts WHERE msg_id = ?1", &old_id), 0);
         assert_eq!(
-            count(&t.db, "SELECT COUNT(*) FROM attachments_blob WHERE message_id = ?1", &new_id),
+            count(&t.db, "SELECT COUNT(*) FROM attachment_parts WHERE message_id = ?1", &new_id),
             1
         );
         assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages WHERE id = ?1", &new_id), 1);
@@ -576,6 +586,7 @@ pub(crate) mod tests {
                 "Hi",
                 "body",
                 None,
+                Some("<hi@example.com>"),
             )
             .unwrap();
         assert!(t.db.bind_local_row_to_server(&local_id, "a", "Sent", 77).unwrap());

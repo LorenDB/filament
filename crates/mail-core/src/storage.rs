@@ -691,6 +691,10 @@ impl MailDb {
             "DELETE FROM mailboxes WHERE account_id = ?1",
             params![account_id],
         )?;
+        tx.execute(
+            "DELETE FROM mailbox_sync_state WHERE account_id = ?1",
+            params![account_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
