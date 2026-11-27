@@ -183,11 +183,14 @@ impl MailDb {
              ORDER BY sort_epoch ASC, imap_uid ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let imap_mailbox: String = row.get(3)?;
+            let folder = FolderRole::from_db_str(&row.get::<_, String>(2)?)
+                .resolved((!imap_mailbox.is_empty()).then_some(imap_mailbox.as_str()));
             Ok(StoredRow {
                 id: row.get(0)?,
                 account_id: row.get(1)?,
-                folder: FolderRole::from_db_str(&row.get::<_, String>(2)?),
-                imap_mailbox: row.get(3)?,
+                folder,
+                imap_mailbox,
                 imap_uid: row.get(4)?,
                 message_id: row.get(5)?,
                 in_reply_to: row.get(6)?,
@@ -602,7 +605,13 @@ impl MailDb {
             let name: String = row.get(1)?;
             let delimiter: Option<String> = row.get(2)?;
             let role_s: Option<String> = row.get(3)?;
-            let role = role_s.as_deref().map(FolderRole::from_db_str);
+            let stored = role_s.as_deref().map(FolderRole::from_db_str);
+            let role = match stored {
+                Some(FolderRole::Custom) | None => {
+                    FolderRole::classify(&name, delimiter.as_deref(), &[]).or(stored)
+                }
+                Some(role) => Some(role),
+            };
             Ok(MailboxInfo {
                 account_id,
                 name,
@@ -613,7 +622,11 @@ impl MailDb {
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let mb = r?;
+            if FolderRole::is_hidden_mailbox(&mb.name, mb.delimiter.as_deref()) {
+                continue;
+            }
+            out.push(mb);
         }
         Ok(out)
     }

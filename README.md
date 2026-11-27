@@ -13,7 +13,7 @@ filamentmail/
 ```
 
 - **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (Purelymail, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, customizable keyboard shortcuts, and dark/light theme switching.
-- **Phase 2–3 (Next):** Wire `mail-core::MailProvider` to SQLite + FTS5 local cache, OS keyring (`keyring`), and `async-imap` + `lettre`. Gmail and Outlook sign in with OAuth2 PKCE only (`XOAUTH2` in the browser; no mailbox password).
+- **Phase 2–3 (Next):** Wire `mail-core::MailProvider` to SQLite + FTS5 local cache, OS keyring (`keyring`), and `async-imap` + `lettre`. Gmail and Outlook sign in with OAuth2 in the browser (`XOAUTH2`; no mailbox password). Until Filament has its own OAuth clients, sign-in borrows the desktop client ids KMail publishes.
 - **Long-term:** In-app HTML email rendering via an offscreen pure-Rust HTML/CSS layout engine (e.g., Blitz) without embedding WebKit/Chromium.
 
 ---
@@ -66,7 +66,7 @@ cargo run -p filament-app
 
 ## Flatpak
 
-`packaging/flatpak/` compiles a binary inside the Freedesktop 26.08 SDK and packs `dist/filamentmail-<version>-linux-x86_64.tar.gz`. That tarball is the official Linux download. A binary built with host `cargo` links this machine's OpenSSL and will not run in the sandbox.
+`packaging/flatpak/` compiles a binary inside the Freedesktop 26.08 SDK and packs `dist/filamentmail-<version>-linux-x86_64.tar.gz`. That tarball is the official Linux download. A binary built with host `cargo` links this machine's OpenSSL and will not run in the sandbox. Pushing a `vX.Y.Z` tag runs the same build on GitHub Actions and attaches the tarball to the release.
 
 `packaging/flatpark/` is the [FlatPark](https://flatpark.org) package. FlatPark downloads that tarball when someone installs the app. It does not compile this repository, and it is a different remote from Flathub. The pin in that manifest is a placeholder until a real GitHub release exists. See each directory's README. Nothing in this repo opens the FlatPark pull request.
 
@@ -126,19 +126,11 @@ Purelymail uses standard password / App Password authentication (no OAuth2):
 - **SMTP:** `smtp.purelymail.com:465` (TLS) or `587` (STARTTLS)
 - If 2FA is enabled on Purelymail, create an **App Password** in the Purelymail panel.
 
-### 2. Personal Gmail (OAuth2 PKCE only)
-Gmail does not use a mailbox password. In Google Cloud Console:
-1. Create a project and configure the **OAuth consent screen** (External, **Testing** status, add your Gmail address as a Test User).
-2. Create an **OAuth Client ID** of type **Desktop app** (loopback `http://127.0.0.1` redirects are enabled automatically). A client secret is not required.
-3. In Filament, choose **Gmail (OAuth2)**, paste that client ID, and approve access in the browser. The app requests the `https://mail.google.com/` scope and stores the refresh token in the OS keyring.
-4. Turn on IMAP in Gmail settings.
+### 2. Personal Gmail (OAuth2 only)
+Gmail does not use a mailbox password. Filament temporarily borrows the installed-app client KMail publishes in libkgapi (`554041944266.apps.googleusercontent.com`, with the secret from the same source). The sign-in matches that client: loopback on `http://127.0.0.1:<port>` (no trailing slash), the `https://mail.google.com/` and userinfo email scopes, and no PKCE. Choose **Gmail (OAuth2)**, leave the client ID blank, and approve access in the browser. Turn on IMAP in Gmail settings. Paste your own desktop client ID only if you do not want the borrowed one.
 
-### 3. Personal Outlook (OAuth2 PKCE only)
-Personal Outlook (`outlook.com` / `hotmail.com` / `live.com`) and Microsoft 365 mailboxes on `outlook.office365.com` also sign in with OAuth2 only:
-1. In Microsoft Entra ID, register an app for **Personal Microsoft accounts only** (or Accounts in any org + personal).
-2. Under **Authentication → Add a platform → Mobile and desktop applications**, add `http://localhost` as a redirect URI. Leave the app a public client (no secret).
-3. In Filament, choose **Outlook (OAuth2)**, paste the Application (client) ID, and approve access in the browser. The requested scopes are IMAP, SMTP, and offline access.
-4. Turn on IMAP in Outlook settings.
+### 3. Personal Outlook (OAuth2 only)
+Personal Outlook (`outlook.com` / `hotmail.com` / `live.com`) and Microsoft 365 mailboxes on `outlook.office365.com` also sign in with OAuth2 only. Filament temporarily borrows KMail's public client `18da2bc3-146a-4581-8c92-27dc7b9954a0`: PKCE, redirect `http://localhost:<port>`, and the IMAP, SMTP, and offline-access scopes in one consent (KMail requests IMAP and SMTP separately). Choose **Outlook (OAuth2)**, leave the client ID blank, and approve access in the browser. Turn on IMAP in Outlook settings. Paste your own public client ID to override the borrowed one.
 
 Example `~/.config/filamentmail/config.toml`:
 ```toml
@@ -164,7 +156,7 @@ imap_host = "imap.gmail.com"
 imap_port = 993
 smtp_host = "smtp.gmail.com"
 smtp_port = 465
-auth = { method = "o_auth2_pkce", client_id = "YOUR_GOOGLE_DESKTOP_CLIENT_ID" }
+auth = { method = "o_auth2_pkce", client_id = "554041944266.apps.googleusercontent.com" }
 
 [[accounts]]
 id = "outlook"
@@ -175,5 +167,5 @@ imap_host = "outlook.office365.com"
 imap_port = 993
 smtp_host = "smtp-mail.outlook.com"
 smtp_port = 587
-auth = { method = "o_auth2_pkce", client_id = "YOUR_MICROSOFT_CLIENT_ID" }
+auth = { method = "o_auth2_pkce", client_id = "18da2bc3-146a-4581-8c92-27dc7b9954a0" }
 ```

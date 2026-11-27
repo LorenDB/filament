@@ -68,34 +68,52 @@ pub struct Account {
 pub enum FolderRole {
     #[default]
     Inbox,
+    /// Virtual view of the `\Flagged` message flag. Gmail's Starred mailbox
+    /// is this same role, not a second folder.
     Flagged,
+    /// Gmail's Important label and the `\Important` special-use mailbox.
+    Important,
     Sent,
     Drafts,
+    /// Mail waiting to be sent (Outlook's Outbox).
+    Outbox,
     Archive,
+    /// Spam and Junk, whatever the provider calls the mailbox.
+    Junk,
     Trash,
+    /// Outlook's Notes mailbox.
+    Notes,
     /// A mailbox with no special role (a user folder or a provider label). Its
     /// messages are shown under that folder only, never in Archive.
     Custom,
 }
 
 impl FolderRole {
-    pub const SIDEBAR_ROLES: [Self; 6] = [
+    pub const SIDEBAR_ROLES: [Self; 10] = [
         Self::Inbox,
         Self::Flagged,
+        Self::Important,
         Self::Sent,
         Self::Drafts,
+        Self::Outbox,
         Self::Archive,
+        Self::Junk,
         Self::Trash,
+        Self::Notes,
     ];
 
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
             Self::Flagged => "Flagged",
+            Self::Important => "Important",
             Self::Sent => "Sent",
             Self::Drafts => "Drafts",
+            Self::Outbox => "Outbox",
             Self::Archive => "Archive",
+            Self::Junk => "Junk",
             Self::Trash => "Trash",
+            Self::Notes => "Notes",
             Self::Custom => "Folder",
         }
     }
@@ -104,21 +122,35 @@ impl FolderRole {
         match self {
             Self::Inbox => "inbox",
             Self::Flagged => "flagged",
+            Self::Important => "important",
             Self::Sent => "sent",
             Self::Drafts => "drafts",
+            Self::Outbox => "outbox",
             Self::Archive => "archive",
+            Self::Junk => "junk",
             Self::Trash => "trash",
+            Self::Notes => "notes",
             Self::Custom => "custom",
         }
     }
 
     /// Whether this is a "real" location for a message, as opposed to an
-    /// archive-like catch-all (`Archive`, which also covers Gmail's All Mail).
-    /// A message with a copy in a primary folder is shown there and not in
-    /// Archive. `Custom` is neither: a message only in a user folder shows in
-    /// that folder and not in Archive.
+    /// archive-like catch-all (`Archive`, which also covers Gmail's All Mail)
+    /// or a cross-cutting view (`Flagged`, `Important`). A message with a copy
+    /// in a primary folder is shown there and not in Archive. `Custom` is
+    /// neither: a message only in a user folder shows in that folder and not
+    /// in Archive.
     pub fn is_primary_location(self) -> bool {
-        matches!(self, Self::Inbox | Self::Sent | Self::Drafts | Self::Trash)
+        matches!(
+            self,
+            Self::Inbox | Self::Sent | Self::Drafts | Self::Outbox | Self::Junk | Self::Trash | Self::Notes
+        )
+    }
+
+    /// These mailboxes are not part of the regular account sync. Open one
+    /// and its messages are fetched then.
+    pub fn loads_on_open(self) -> bool {
+        matches!(self, Self::Important | Self::Outbox | Self::Junk | Self::Notes)
     }
 
     /// Rank used to pick the representative copy of a message stored in
@@ -128,24 +160,122 @@ impl FolderRole {
             Self::Inbox => 0,
             Self::Sent => 1,
             Self::Drafts => 2,
-            Self::Trash => 3,
-            Self::Flagged => 4,
-            Self::Custom => 5,
-            Self::Archive => 6,
+            Self::Outbox => 3,
+            Self::Notes => 4,
+            Self::Trash => 5,
+            Self::Junk => 6,
+            Self::Important => 7,
+            Self::Flagged => 8,
+            Self::Custom => 9,
+            Self::Archive => 10,
         }
     }
 
     pub fn from_db_str(s: &str) -> Self {
         match s {
             "flagged" => Self::Flagged,
+            "important" => Self::Important,
             "sent" => Self::Sent,
             "drafts" => Self::Drafts,
+            "outbox" => Self::Outbox,
             "archive" => Self::Archive,
+            "junk" => Self::Junk,
             "trash" => Self::Trash,
+            "notes" => Self::Notes,
             "custom" => Self::Custom,
             _ => Self::Inbox,
         }
     }
+
+    /// A `Custom` row whose mailbox is a known special folder takes that role.
+    /// Already-synced Gmail/Outlook mail then shows in the sidebar folder
+    /// without a second download.
+    pub fn resolved(self, mailbox: Option<&str>) -> Self {
+        if self != Self::Custom {
+            return self;
+        }
+        mailbox
+            .and_then(|name| Self::classify(name, None, &[]))
+            .unwrap_or(self)
+    }
+
+    /// Exchange's sync-failure tree. These are not mail and stay out of the
+    /// folder list.
+    pub fn is_hidden_mailbox(name: &str, delimiter: Option<&str>) -> bool {
+        let parts = mailbox_parts(name, delimiter);
+        let sync_issues = parts.iter().any(|part| part.eq_ignore_ascii_case("sync issues"));
+        sync_issues
+            || parts.iter().any(|part| {
+                part.eq_ignore_ascii_case("local failures")
+                    || part.eq_ignore_ascii_case("server failures")
+            })
+    }
+
+    /// Maps a server mailbox onto a shared role. `attrs` are the IMAP LIST
+    /// attributes as their debug text (`Junk`, or `Extension("\\Important")`
+    /// for attributes the IMAP crate does not name). Names cover Gmail and
+    /// Outlook without a special-use flag. `None` is a user folder.
+    pub fn classify(name: &str, delimiter: Option<&str>, attrs: &[String]) -> Option<Self> {
+        if Self::is_hidden_mailbox(name, delimiter) {
+            return None;
+        }
+        let leaf = mailbox_leaf(name, delimiter);
+        let leaf_is = |names: &[&str]| names.iter().any(|n| leaf.eq_ignore_ascii_case(n));
+        let attr = |needle: &str| has_special_use(attrs, needle);
+
+        if name.eq_ignore_ascii_case("INBOX")
+            || (leaf.eq_ignore_ascii_case("inbox") && mailbox_parts(name, delimiter).len() == 1)
+        {
+            return Some(Self::Inbox);
+        }
+        if attr("Sent") || leaf_is(&["sent", "sent mail", "sent messages", "sent items"]) {
+            return Some(Self::Sent);
+        }
+        if attr("Drafts") || leaf_is(&["drafts", "draft"]) {
+            return Some(Self::Drafts);
+        }
+        if attr("Trash") || leaf_is(&["trash", "deleted", "deleted items", "deleted messages", "bin"]) {
+            return Some(Self::Trash);
+        }
+        if attr("Junk") || leaf_is(&["junk", "spam", "junk email", "junk e-mail", "bulk mail"]) {
+            return Some(Self::Junk);
+        }
+        if attr("Archive") || attr("All") || leaf_is(&["archive", "all mail"]) {
+            return Some(Self::Archive);
+        }
+        if attr("Flagged") || leaf_is(&["starred", "flagged"]) {
+            return Some(Self::Flagged);
+        }
+        if attr("Important") || leaf_is(&["important"]) {
+            return Some(Self::Important);
+        }
+        if leaf_is(&["outbox", "outgoing", "unsent messages"]) {
+            return Some(Self::Outbox);
+        }
+        if leaf_is(&["notes"]) {
+            return Some(Self::Notes);
+        }
+        None
+    }
+}
+
+fn mailbox_parts<'a>(name: &'a str, delimiter: Option<&str>) -> Vec<&'a str> {
+    let delim = delimiter.filter(|d| !d.is_empty()).unwrap_or("/");
+    let parts: Vec<&str> = name.split(delim).filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() { vec![name] } else { parts }
+}
+
+fn mailbox_leaf<'a>(name: &'a str, delimiter: Option<&str>) -> &'a str {
+    mailbox_parts(name, delimiter).last().copied().unwrap_or(name)
+}
+
+fn has_special_use(attrs: &[String], name: &str) -> bool {
+    let needle = name.to_ascii_lowercase();
+    let marked = format!("\\{needle}");
+    attrs.iter().any(|attr| {
+        let lower = attr.to_ascii_lowercase();
+        lower == needle || lower.contains(&marked)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1106,6 +1236,106 @@ mod tests {
             imap_mailbox: Some(mailbox.to_string()),
             imap_uid: Some(uid),
         }
+    }
+
+    #[test]
+    fn gmail_and_outlook_special_folders_share_roles() {
+        assert_eq!(
+            FolderRole::classify("[Gmail]/Spam", Some("/"), &[]),
+            Some(FolderRole::Junk)
+        );
+        assert_eq!(FolderRole::classify("Junk", None, &[]), Some(FolderRole::Junk));
+        assert_eq!(
+            FolderRole::classify("Junk Email", None, &["Junk".to_string()]),
+            Some(FolderRole::Junk)
+        );
+        assert_eq!(
+            FolderRole::classify("INBOX.Junk", Some("."), &[]),
+            Some(FolderRole::Junk)
+        );
+        assert_eq!(
+            FolderRole::classify("[Gmail]/Starred", Some("/"), &["Flagged".to_string()]),
+            Some(FolderRole::Flagged)
+        );
+        assert_eq!(
+            FolderRole::classify(
+                "[Gmail]/Important",
+                Some("/"),
+                &[r#"Extension("\\Important")"#.to_string()]
+            ),
+            Some(FolderRole::Important)
+        );
+        assert_eq!(FolderRole::classify("Notes", None, &[]), Some(FolderRole::Notes));
+        assert_eq!(FolderRole::classify("Outbox", None, &[]), Some(FolderRole::Outbox));
+        assert_eq!(
+            FolderRole::classify("[Gmail]/Sent Mail", Some("/"), &["Sent".to_string()]),
+            Some(FolderRole::Sent)
+        );
+        assert_eq!(
+            FolderRole::classify("Sent Items", None, &[]),
+            Some(FolderRole::Sent)
+        );
+        assert_eq!(
+            FolderRole::classify("Deleted Items", None, &[]),
+            Some(FolderRole::Trash)
+        );
+        assert_eq!(
+            FolderRole::classify("[Gmail]/All Mail", Some("/"), &["All".to_string()]),
+            Some(FolderRole::Archive)
+        );
+
+        assert!(FolderRole::is_hidden_mailbox("Sync Issues", Some("/")));
+        assert!(FolderRole::is_hidden_mailbox("Sync Issues/Conflicts", Some("/")));
+        assert!(FolderRole::is_hidden_mailbox(
+            "Sync Issues/Local Failures",
+            Some("/")
+        ));
+        assert!(FolderRole::is_hidden_mailbox(
+            "Sync Issues/Server Failures",
+            Some("/")
+        ));
+        assert_eq!(FolderRole::classify("Sync Issues/Conflicts", Some("/"), &[]), None);
+        // A user folder that happens to be named Conflicts is still a folder.
+        assert!(!FolderRole::is_hidden_mailbox("Conflicts", None));
+        assert_eq!(FolderRole::classify("Conflicts", None, &[]), None);
+
+        for name in ["Harp-L", "KDE", "openSUSE"] {
+            assert_eq!(FolderRole::classify(name, None, &[]), None, "{name}");
+            assert!(!FolderRole::is_hidden_mailbox(name, None), "{name}");
+        }
+
+        assert_eq!(
+            FolderRole::Custom.resolved(Some("[Gmail]/Spam")),
+            FolderRole::Junk
+        );
+        assert_eq!(FolderRole::Custom.resolved(Some("Harp-L")), FolderRole::Custom);
+        assert_eq!(
+            FolderRole::Inbox.resolved(Some("[Gmail]/Spam")),
+            FolderRole::Inbox
+        );
+    }
+
+    #[test]
+    fn junk_stays_out_of_archive_and_important_stays_with_inbox() {
+        let mut junk = msg("1", "a@x", &[ME], &[], FolderRole::Junk);
+        junk.copies = vec![
+            copy("1", FolderRole::Junk, "Junk", 1),
+            copy("2", FolderRole::Archive, "Archive", 2),
+        ];
+        let t = thread(vec![junk]);
+        assert!(t.in_folder(FolderRole::Junk));
+        assert!(!t.in_folder(FolderRole::Archive));
+
+        let mut inbox = msg("2", "a@x", &[ME], &[], FolderRole::Inbox);
+        inbox.copies = vec![
+            copy("1", FolderRole::Inbox, "INBOX", 1),
+            copy("2", FolderRole::Important, "[Gmail]/Important", 2),
+            copy("3", FolderRole::Archive, "[Gmail]/All Mail", 3),
+        ];
+        let t = thread(vec![inbox]);
+        assert!(t.in_folder(FolderRole::Inbox));
+        assert!(t.in_folder(FolderRole::Important));
+        assert!(!t.in_folder(FolderRole::Archive));
     }
 
     fn thread(messages: Vec<Message>) -> Thread {

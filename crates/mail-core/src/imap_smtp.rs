@@ -417,31 +417,8 @@ pub fn select_verified(
     Ok(mb)
 }
 
-fn classify_mailbox_role(name: &str, attrs_debug: &[String]) -> Option<FolderRole> {
-    if name.eq_ignore_ascii_case("INBOX") {
-        return Some(FolderRole::Inbox);
-    }
-    let lower = name.to_ascii_lowercase();
-    let attr_match = |needle: &str| attrs_debug.iter().any(|a| a.eq_ignore_ascii_case(needle));
-
-    if attr_match("Sent") || lower == "sent" || lower == "sent mail" || lower == "sent messages" || lower.ends_with("/sent") || lower.ends_with("/sent mail") {
-        return Some(FolderRole::Sent);
-    }
-    if attr_match("Drafts") || lower == "drafts" || lower.ends_with("/drafts") {
-        return Some(FolderRole::Drafts);
-    }
-    if attr_match("Trash") || lower == "trash" || lower == "deleted" || lower == "deleted items" || lower.ends_with("/trash") {
-        return Some(FolderRole::Trash);
-    }
-    if attr_match("Archive") || attr_match("All") || lower == "archive" || lower == "all mail" || lower.ends_with("/all mail") {
-        return Some(FolderRole::Archive);
-    }
-    None
-}
-
-fn is_junk_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "junk" || lower == "spam" || lower.ends_with("/junk") || lower.ends_with("/spam")
+fn classify_mailbox_role(name: &str, delimiter: Option<&str>, attrs_debug: &[String]) -> Option<FolderRole> {
+    FolderRole::classify(name, delimiter, attrs_debug)
 }
 
 pub fn discover_mailboxes(
@@ -457,7 +434,10 @@ pub fn discover_mailboxes(
         }
         let name = entry.name().to_string();
         let delimiter = entry.delimiter().map(ToString::to_string);
-        let role = classify_mailbox_role(&name, &attrs_debug);
+        if FolderRole::is_hidden_mailbox(&name, delimiter.as_deref()) {
+            continue;
+        }
+        let role = classify_mailbox_role(&name, delimiter.as_deref(), &attrs_debug);
         out.push(MailboxInfo {
             account_id: account_id.to_string(),
             name,
@@ -479,10 +459,14 @@ pub fn resolve_imap_mailbox(
 
     let candidates: &[&str] = match role {
         FolderRole::Inbox => &["INBOX"],
-        FolderRole::Sent => &["Sent", "Sent Mail", "Sent Messages", "[Gmail]/Sent Mail"],
+        FolderRole::Sent => &["Sent", "Sent Mail", "Sent Messages", "Sent Items", "[Gmail]/Sent Mail"],
         FolderRole::Archive => &["Archive", "All Mail", "[Gmail]/All Mail"],
         FolderRole::Trash => &["Trash", "Deleted", "Deleted Items", "[Gmail]/Trash"],
         FolderRole::Drafts => &["Drafts", "[Gmail]/Drafts"],
+        FolderRole::Junk => &["Junk", "Spam", "Junk Email", "[Gmail]/Spam"],
+        FolderRole::Important => &["Important", "[Gmail]/Important"],
+        FolderRole::Outbox => &["Outbox"],
+        FolderRole::Notes => &["Notes"],
         FolderRole::Flagged | FolderRole::Custom => return Ok(None),
     };
 
@@ -847,10 +831,30 @@ pub fn sync_account(
     }
 
     let custom_limit = max_initial_per_folder.min(20);
-    for mb in discovered
-        .iter()
-        .filter(|m| m.role.is_none() && !is_junk_like(&m.name))
-    {
+    // Junk, Important, Outbox, and Notes are real folders but not the first
+    // sync. A short pass fills them; opening the folder fetches the rest.
+    // Flagged is the virtual starred view, so Gmail's Starred mailbox is not
+    // downloaded again.
+    for mb in discovered.iter().filter(|m| {
+        matches!(
+            m.role,
+            Some(FolderRole::Junk | FolderRole::Important | FolderRole::Outbox | FolderRole::Notes)
+        )
+    }) {
+        report.add(sync_mailbox_with_session(
+            &mut session,
+            caps,
+            &cfg.id,
+            &mb.name,
+            mb.role.unwrap_or(FolderRole::Custom),
+            db,
+            custom_limit,
+            true,
+        )?);
+        synced.insert(mb.name.clone());
+    }
+
+    for mb in discovered.iter().filter(|m| m.role.is_none()) {
         report.add(sync_mailbox_with_session(
             &mut session,
             caps,

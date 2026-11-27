@@ -1,9 +1,16 @@
-//! OAuth 2.0 Authorization Code + PKCE for Gmail and Outlook.
+//! OAuth 2.0 Authorization Code for Gmail and Outlook.
 //!
-//! Both providers are public clients: the sign-in uses a loopback redirect
-//! and a code verifier, and it does not require a client secret. Refresh
-//! tokens live in the OS keyring. IMAP and SMTP then present the access
-//! token with XOAUTH2.
+//! An empty client id borrows the desktop client KMail publishes in its
+//! source (temporary). That Google client is the installed-app flow from
+//! libkgapi: loopback on `http://127.0.0.1:<port>`, the published secret,
+//! and no PKCE. The Outlook client is KMailTransport's public PKCE client
+//! on `http://localhost:<port>`. A client id that is set to something else
+//! keeps the public PKCE loopback flow. Refresh tokens live in the OS
+//! keyring. IMAP and SMTP then present the access token with XOAUTH2.
+//!
+//! Sources: `kdepim-runtime` `gmailpasswordrequester.cpp` and
+//! `outlookpasswordrequester.cpp`, `libkgapi` `FullAuthenticationJob`,
+//! `kmailtransport` `OutlookOAuthTokenRequester`.
 
 use crate::config::{AccountConfig, AuthConfig};
 use crate::model::ProviderKind;
@@ -39,12 +46,39 @@ pub enum SessionSecretError {
 struct Endpoints {
     authorize_url: &'static str,
     token_url: &'static str,
-    /// Space-separated scopes. Both providers get a refresh token from this set.
+    /// Space-separated scopes.
     scopes: &'static str,
-    /// Host the browser is sent back to. Google wants loopback on 127.0.0.1;
-    /// Microsoft matches a registered `http://localhost` redirect.
+    /// Host the browser is sent back to. Google's installed client is
+    /// registered on 127.0.0.1; Microsoft's public client matches
+    /// `http://localhost`.
     redirect_host: &'static str,
+    /// KMail's registered redirects have no trailing slash. A custom
+    /// desktop client keeps the slash our earlier flow used.
+    trailing_slash: bool,
+    use_pkce: bool,
+    /// Google's installed-app token call does not repeat the scope.
+    send_scope_on_token: bool,
     extra_authorize: &'static [(&'static str, &'static str)],
+    /// Sent only when there is no login hint. KMail's Outlook client uses
+    /// `select_account` in that case and omits `prompt` when a hint is set.
+    prompt_without_hint: Option<&'static str>,
+}
+
+/// KMail / libkgapi installed-app client. The secret is published in
+/// `gmailpasswordrequester.cpp` (`GOOGLE_API_SECRET`).
+const KMAIL_GOOGLE_CLIENT_ID: &str = "554041944266.apps.googleusercontent.com";
+const KMAIL_GOOGLE_CLIENT_SECRET: &str = "mdT1DjzohxN3npUUzkENT0gO";
+
+/// KMail / KMailTransport public client (`outlookpasswordrequester.cpp`).
+const KMAIL_MICROSOFT_CLIENT_ID: &str = "18da2bc3-146a-4581-8c92-27dc7b9954a0";
+
+/// Client id borrowed from KMail when the account does not set one.
+pub fn builtin_client_id(kind: ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Gmail => Some(KMAIL_GOOGLE_CLIENT_ID),
+        ProviderKind::Outlook => Some(KMAIL_MICROSOFT_CLIENT_ID),
+        ProviderKind::Purelymail => None,
+    }
 }
 
 const GOOGLE: Endpoints = Endpoints {
@@ -52,7 +86,26 @@ const GOOGLE: Endpoints = Endpoints {
     token_url: "https://oauth2.googleapis.com/token",
     scopes: "https://mail.google.com/",
     redirect_host: "127.0.0.1",
+    trailing_slash: true,
+    use_pkce: true,
+    send_scope_on_token: true,
     extra_authorize: &[("access_type", "offline"), ("prompt", "consent")],
+    prompt_without_hint: None,
+};
+
+/// libkgapi `FullAuthenticationJob`: legacy authorize URL, loopback with no
+/// trailing slash, mail scope plus the email scope AuthJob always adds,
+/// and no PKCE. The token call posts the published secret.
+const KMAIL_GOOGLE: Endpoints = Endpoints {
+    authorize_url: "https://accounts.google.com/o/oauth2/auth",
+    token_url: "https://accounts.google.com/o/oauth2/token",
+    scopes: "https://mail.google.com/ https://www.googleapis.com/auth/userinfo.email",
+    redirect_host: "127.0.0.1",
+    trailing_slash: false,
+    use_pkce: false,
+    send_scope_on_token: false,
+    extra_authorize: &[],
+    prompt_without_hint: None,
 };
 
 const MICROSOFT: Endpoints = Endpoints {
@@ -60,26 +113,34 @@ const MICROSOFT: Endpoints = Endpoints {
     token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     scopes: "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
     redirect_host: "localhost",
-    extra_authorize: &[
-        ("response_mode", "query"),
-        ("prompt", "consent"),
-    ],
+    trailing_slash: true,
+    use_pkce: true,
+    send_scope_on_token: true,
+    extra_authorize: &[("response_mode", "query"), ("prompt", "consent")],
+    prompt_without_hint: None,
 };
 
-fn endpoints(kind: ProviderKind) -> anyhow::Result<&'static Endpoints> {
-    match kind {
-        ProviderKind::Gmail => Ok(&GOOGLE),
-        ProviderKind::Outlook => Ok(&MICROSOFT),
-        ProviderKind::Purelymail => {
-            anyhow::bail!("Purelymail uses a password, not OAuth2")
-        }
-    }
-}
+/// `OutlookOAuthTokenRequester` listens on localhost and uses PKCE. KMail
+/// asks for IMAP and SMTP in two sign-ins; one token here requests both
+/// so IMAP and SMTP share it. `prompt=select_account` is only added when
+/// there is no login hint.
+const KMAIL_MICROSOFT: Endpoints = Endpoints {
+    authorize_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    scopes: "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+    redirect_host: "localhost",
+    trailing_slash: false,
+    use_pkce: true,
+    send_scope_on_token: true,
+    extra_authorize: &[("response_mode", "query")],
+    prompt_without_hint: Some("select_account"),
+};
 
 struct OAuthClient<'a> {
     client_id: &'a str,
     client_secret: Option<&'a str>,
     redirect_port: u16,
+    flow: &'static Endpoints,
 }
 
 fn oauth_client(cfg: &AccountConfig) -> anyhow::Result<OAuthClient<'_>> {
@@ -89,26 +150,51 @@ fn oauth_client(cfg: &AccountConfig) -> anyhow::Result<OAuthClient<'_>> {
             client_secret,
             redirect_port,
         } => {
-            let client_id = client_id.trim();
-            if client_id.is_empty() {
-                anyhow::bail!("OAuth2 client_id is empty");
-            }
             if !cfg.provider.oauth_only() {
                 anyhow::bail!("{} does not use OAuth2", cfg.provider.display_name());
             }
-            let client_secret = client_secret
+            let configured = client_id.trim();
+            let (client_id, builtin_secret, flow) = match cfg.provider {
+                ProviderKind::Gmail
+                    if configured.is_empty() || configured == KMAIL_GOOGLE_CLIENT_ID =>
+                {
+                    (
+                        KMAIL_GOOGLE_CLIENT_ID,
+                        Some(KMAIL_GOOGLE_CLIENT_SECRET),
+                        &KMAIL_GOOGLE,
+                    )
+                }
+                ProviderKind::Outlook
+                    if configured.is_empty() || configured == KMAIL_MICROSOFT_CLIENT_ID =>
+                {
+                    (KMAIL_MICROSOFT_CLIENT_ID, None, &KMAIL_MICROSOFT)
+                }
+                ProviderKind::Gmail => (configured, None, &GOOGLE),
+                ProviderKind::Outlook => (configured, None, &MICROSOFT),
+                ProviderKind::Purelymail => {
+                    anyhow::bail!("Purelymail uses a password, not OAuth2")
+                }
+            };
+            let configured_secret = client_secret
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            // The borrowed Google client only works with the secret KMail ships.
+            let client_secret = if builtin_secret.is_some() {
+                builtin_secret
+            } else {
+                configured_secret
+            };
             Ok(OAuthClient {
                 client_id,
                 client_secret,
                 redirect_port: *redirect_port,
+                flow,
             })
         }
         AuthConfig::Password { .. } if cfg.provider.oauth_only() => {
             anyhow::bail!(
-                "{} signs in with OAuth2 in the browser. Add the account again and paste a client ID.",
+                "{} signs in with OAuth2 in the browser. Add the account again and approve access.",
                 cfg.provider.display_name()
             )
         }
@@ -144,13 +230,13 @@ impl AuthSession {
     /// The caller opens [`Self::authorize_url`] in a browser.
     pub fn start(cfg: &AccountConfig) -> anyhow::Result<Self> {
         let client = oauth_client(cfg)?;
-        let endpoints = endpoints(cfg.provider)?;
         let (listeners, port) = bind_loopback(client.redirect_port)?;
-        let redirect_uri = format!("http://{}:{port}/", endpoints.redirect_host);
+        let slash = if client.flow.trailing_slash { "/" } else { "" };
+        let redirect_uri = format!("http://{}:{port}{slash}", client.flow.redirect_host);
         let verifier = random_token(32)?;
         let state = random_token(24)?;
         let authorize_url = build_authorize_url(
-            endpoints,
+            client.flow,
             client.client_id,
             &redirect_uri,
             &code_challenge_s256(&verifier),
@@ -358,16 +444,8 @@ fn exchange_authorization_code(
     code: &str,
 ) -> anyhow::Result<StoredOAuth> {
     let client = oauth_client(cfg)?;
-    let endpoints = endpoints(cfg.provider)?;
-    let mut fields = vec![
-        ("grant_type".to_string(), "authorization_code".to_string()),
-        ("code".to_string(), code.to_string()),
-        ("redirect_uri".to_string(), redirect_uri.to_string()),
-        ("client_id".to_string(), client.client_id.to_string()),
-        ("code_verifier".to_string(), verifier.to_string()),
-    ];
-    push_secret_and_scope(&mut fields, &client, endpoints.scopes);
-    match request_token(endpoints.token_url, &fields, None, true) {
+    let fields = authorization_code_fields(&client, redirect_uri, verifier, code);
+    match request_token(client.flow.token_url, &fields, None, true) {
         Ok(stored) => Ok(stored),
         Err(TokenFailure::Reauth(msg) | TokenFailure::Other(msg)) => anyhow::bail!(msg),
     }
@@ -375,21 +453,46 @@ fn exchange_authorization_code(
 
 fn refresh_access_token(cfg: &AccountConfig, refresh_token: &str) -> Result<StoredOAuth, TokenFailure> {
     let client = oauth_client(cfg).map_err(|err| TokenFailure::Reauth(format!("{err:#}")))?;
-    let endpoints = endpoints(cfg.provider).map_err(|err| TokenFailure::Other(format!("{err:#}")))?;
+    let fields = refresh_fields(&client, refresh_token);
+    request_token(client.flow.token_url, &fields, Some(refresh_token), false)
+}
+
+fn authorization_code_fields(
+    client: &OAuthClient<'_>,
+    redirect_uri: &str,
+    verifier: &str,
+    code: &str,
+) -> Vec<(String, String)> {
+    let mut fields = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), code.to_string()),
+        ("redirect_uri".to_string(), redirect_uri.to_string()),
+        ("client_id".to_string(), client.client_id.to_string()),
+    ];
+    if client.flow.use_pkce {
+        fields.push(("code_verifier".to_string(), verifier.to_string()));
+    }
+    push_secret_and_scope(&mut fields, client);
+    fields
+}
+
+fn refresh_fields(client: &OAuthClient<'_>, refresh_token: &str) -> Vec<(String, String)> {
     let mut fields = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
         ("client_id".to_string(), client.client_id.to_string()),
     ];
-    push_secret_and_scope(&mut fields, &client, endpoints.scopes);
-    request_token(endpoints.token_url, &fields, Some(refresh_token), false)
+    push_secret_and_scope(&mut fields, client);
+    fields
 }
 
-fn push_secret_and_scope(fields: &mut Vec<(String, String)>, client: &OAuthClient<'_>, scopes: &str) {
+fn push_secret_and_scope(fields: &mut Vec<(String, String)>, client: &OAuthClient<'_>) {
     if let Some(secret) = client.client_secret {
         fields.push(("client_secret".to_string(), secret.to_string()));
     }
-    fields.push(("scope".to_string(), scopes.to_string()));
+    if client.flow.send_scope_on_token {
+        fields.push(("scope".to_string(), client.flow.scopes.to_string()));
+    }
 }
 
 fn request_token(
@@ -509,11 +612,15 @@ fn build_authorize_url(
         ("response_type", "code"),
         ("scope", endpoints.scopes),
         ("state", state),
-        ("code_challenge", challenge),
-        ("code_challenge_method", "S256"),
     ];
+    if endpoints.use_pkce {
+        pairs.push(("code_challenge", challenge));
+        pairs.push(("code_challenge_method", "S256"));
+    }
     if !login_hint.is_empty() {
         pairs.push(("login_hint", login_hint));
+    } else if let Some(prompt) = endpoints.prompt_without_hint {
+        pairs.push(("prompt", prompt));
     }
     for (key, value) in endpoints.extra_authorize {
         pairs.push((key, value));
@@ -842,6 +949,61 @@ mod tests {
         assert!(session.authorize_url.contains("localhost"));
         assert!(session.authorize_url.contains("client_id=ms-client"));
         assert!(session.redirect_uri.starts_with("http://localhost:"));
+        assert!(session.redirect_uri.ends_with('/'));
+    }
+
+    #[test]
+    fn empty_client_id_borrows_kmail_clients() {
+        let gmail = AccountConfig::gmail_preset("g", "a@gmail.com", "  ");
+        let session = AuthSession::start(&gmail).unwrap();
+        assert!(session.authorize_url.starts_with("https://accounts.google.com/o/oauth2/auth?"));
+        assert!(session.authorize_url.contains(&format!("client_id={KMAIL_GOOGLE_CLIENT_ID}")));
+        assert!(session.authorize_url.contains("mail.google.com"));
+        assert!(session.authorize_url.contains("userinfo.email"));
+        assert!(session.authorize_url.contains("login_hint=a%40gmail.com"));
+        assert!(!session.authorize_url.contains("code_challenge"));
+        assert!(!session.authorize_url.contains("access_type"));
+        assert!(!session.authorize_url.contains("client_secret"));
+        assert!(session.redirect_uri.starts_with("http://127.0.0.1:"));
+        assert!(!session.redirect_uri.ends_with('/'));
+
+        let client = oauth_client(&gmail).unwrap();
+        let fields = authorization_code_fields(&client, &session.redirect_uri, "verifier", "code");
+        assert!(fields.iter().any(|(k, v)| k == "client_secret" && v == KMAIL_GOOGLE_CLIENT_SECRET));
+        assert!(!fields.iter().any(|(k, _)| k == "code_verifier" || k == "scope"));
+        let refresh = refresh_fields(&client, "refresh-1");
+        assert!(refresh.iter().any(|(k, v)| k == "client_secret" && v == KMAIL_GOOGLE_CLIENT_SECRET));
+        assert!(refresh.iter().any(|(k, v)| k == "refresh_token" && v == "refresh-1"));
+
+        let outlook = AccountConfig::outlook_preset("o", "a@outlook.com", "");
+        let session = AuthSession::start(&outlook).unwrap();
+        assert!(session.authorize_url.contains(&format!("client_id={KMAIL_MICROSOFT_CLIENT_ID}")));
+        assert!(session.authorize_url.contains("code_challenge_method=S256"));
+        assert!(session.authorize_url.contains("IMAP.AccessAsUser.All"));
+        assert!(session.authorize_url.contains("SMTP.Send"));
+        assert!(session.authorize_url.contains("offline_access"));
+        assert!(session.authorize_url.contains("response_mode=query"));
+        assert!(session.authorize_url.contains("login_hint=a%40outlook.com"));
+        assert!(!session.authorize_url.contains("prompt="));
+        assert!(session.redirect_uri.starts_with("http://localhost:"));
+        assert!(!session.redirect_uri.ends_with('/'));
+
+        let hinted = build_authorize_url(
+            &KMAIL_MICROSOFT,
+            KMAIL_MICROSOFT_CLIENT_ID,
+            "http://localhost:9",
+            "challenge",
+            "state",
+            "",
+        );
+        assert!(hinted.contains("prompt=select_account"));
+        assert!(!hinted.contains("login_hint"));
+
+        let client = oauth_client(&outlook).unwrap();
+        let fields = authorization_code_fields(&client, &session.redirect_uri, "verifier", "code");
+        assert!(fields.iter().any(|(k, v)| k == "code_verifier" && v == "verifier"));
+        assert!(fields.iter().any(|(k, _)| k == "scope"));
+        assert!(!fields.iter().any(|(k, _)| k == "client_secret"));
     }
 
     #[test]

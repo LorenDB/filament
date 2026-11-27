@@ -11,10 +11,12 @@ pub enum AuthConfig {
     /// Password or App Password stored in the OS keyring (Secret Service / KWallet).
     /// Never stored in plaintext in config.toml.
     Password { username: String },
-    /// OAuth 2.0 Authorization Code + PKCE (public client, no password).
-    /// Gmail and Outlook use this flow only. A `client_secret` is optional
-    /// and unused for the normal public-client sign-in. Refresh tokens are
-    /// persisted in the OS keyring.
+    /// OAuth 2.0 Authorization Code (no mailbox password).
+    /// Gmail and Outlook use this flow only. An empty `client_id` borrows
+    /// the desktop client KMail publishes; a different id keeps the public
+    /// PKCE loopback. `client_secret` is optional and is not written for
+    /// the borrowed Google client (that secret stays in the binary).
+    /// Refresh tokens are persisted in the OS keyring.
     OAuth2Pkce {
         client_id: String,
         #[serde(default)]

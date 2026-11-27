@@ -1657,6 +1657,99 @@ impl MailApp {
         cx.notify();
     }
 
+    /// Important, Outbox, Junk, and Notes only get a short pass during account
+    /// sync. Opening one that still has nothing cached fetches it.
+    fn sync_role_if_empty(&mut self, role: FolderRole, cx: &mut Context<Self>) {
+        if self.demo_mode || !role.loads_on_open() {
+            return;
+        }
+        let scoped = self.active_account.clone();
+        let has_mail = self.store.threads.iter().any(|t| {
+            scoped.as_deref().is_none_or(|id| id == t.account_id) && t.in_folder(role)
+        });
+        if has_mail {
+            return;
+        }
+        let targets: Vec<(AccountConfig, String)> = self
+            .store
+            .mailboxes
+            .iter()
+            .filter(|mb| mb.role == Some(role))
+            .filter(|mb| scoped.as_deref().is_none_or(|id| id == mb.account_id))
+            .filter_map(|mb| {
+                self.config
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == mb.account_id)
+                    .cloned()
+                    .map(|cfg| (cfg, mb.name.clone()))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let limit = self.config.initial_sync_limit.min(40);
+        self.status_toast = format!("Syncing {}…", role.display_name());
+        cx.notify();
+        let job = run_blocking("role-sync", move || {
+            let mut fetched = 0usize;
+            let mut first_err: Option<String> = None;
+            for (cfg, mailbox) in &targets {
+                match (oauth::load_session_secret(cfg), MailDb::open_default()) {
+                    (Ok(secret), Ok(mut db)) => {
+                        match imap_smtp::sync_single_mailbox(
+                            cfg, &secret, mailbox, role, &mut db, limit,
+                        ) {
+                            Ok(report) => fetched += report.fetched,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(format!("{err:#}"));
+                                }
+                            }
+                        }
+                    }
+                    (Err(err), _) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                    (_, Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(err) if fetched == 0 => Err(err),
+                other => Ok((fetched, other)),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok((fetched, err)) => {
+                        app.reload_store_from_db(cx);
+                        app.status_toast = match err {
+                            Some(err) => format!("Synced {fetched} message(s); {err}"),
+                            None => format!(
+                                "Synced {fetched} message{}",
+                                if fetched == 1 { "" } else { "s" }
+                            ),
+                        };
+                    }
+                    Err(err) => {
+                        app.status_toast =
+                            format!("Could not sync {}: {err}", role.display_name());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn archive_selected(&mut self, cx: &mut Context<Self>) {
         let source = self.folder_selection.clone();
         if let Some(id) = self.selected_thread_id.clone()
@@ -2468,25 +2561,26 @@ impl MailApp {
 
         let email = self.add_email.as_str().trim().to_string();
         let password = self.add_password.as_str().to_string();
-        let client_id = self.add_client_id.as_str().trim().to_string();
+        let mut client_id = self.add_client_id.as_str().trim().to_string();
         let imap_host = self.add_imap_host.as_str().trim().to_string();
         let smtp_host = self.add_smtp_host.as_str().trim().to_string();
         let display_name = self.add_display_name.as_str().trim().to_string();
         let oauth = self.add_preset.oauth_only();
 
-        if email.is_empty()
-            || imap_host.is_empty()
-            || smtp_host.is_empty()
-            || (oauth && client_id.is_empty())
-            || (!oauth && password.is_empty())
+        if email.is_empty() || imap_host.is_empty() || smtp_host.is_empty() || (!oauth && password.is_empty())
         {
             self.add_error = Some(if oauth {
-                "Fill in email, OAuth client ID, IMAP host, and SMTP host.".to_string()
+                "Fill in email, IMAP host, and SMTP host.".to_string()
             } else {
                 "Fill in email, password/app-password, IMAP host, and SMTP host.".to_string()
             });
             cx.notify();
             return;
+        }
+        if oauth && client_id.is_empty() {
+            client_id = oauth::builtin_client_id(self.add_preset)
+                .unwrap_or("")
+                .to_string();
         }
 
         let base_id = email
@@ -3920,9 +4014,10 @@ impl MailApp {
                 account_id,
                 mailbox_name,
             } => self.select_custom_folder(account_id, mailbox_name, cx),
-            role => {
-                self.folder_selection = role;
+            FolderSelection::Role(role) => {
+                self.folder_selection = FolderSelection::Role(role);
                 self.ensure_valid_selection(cx);
+                self.sync_role_if_empty(role, cx);
                 cx.notify();
             }
         }
@@ -4131,18 +4226,20 @@ impl MailApp {
             );
         }
 
-        // Upstream custom folders discovered from IMAP LIST
+        // User folders only. Special-use mailboxes (Spam, Junk, Starred, …)
+        // have a role and sit in the mailbox list above. Exchange's sync-issue
+        // tree is not mail and stays hidden.
         let custom_mbs: Vec<&MailboxInfo> = self
             .store
             .mailboxes
             .iter()
             .filter(|m| {
-                m.role.is_none()
+                (m.role.is_none() || m.role == Some(FolderRole::Custom))
+                    && !FolderRole::is_hidden_mailbox(&m.name, m.delimiter.as_deref())
                     && self
                         .active_account
                         .as_deref()
-                        .map(|a| a == m.account_id)
-                        .unwrap_or(true)
+                        .is_none_or(|a| a == m.account_id)
             })
             .collect();
 
@@ -4157,6 +4254,28 @@ impl MailApp {
             );
             let unread = self.store.custom_folder_unread_count(&mb.account_id, &mb.name);
             let indent = (mb.depth().min(3) as f32) * 10.0;
+            let leaf = mb.leaf_name();
+            // The same label on two accounts (unified view) would otherwise
+            // be two identical rows.
+            let ambiguous = custom_mbs.iter().filter(|other| other.leaf_name() == leaf).count() > 1;
+            let row_label = if ambiguous {
+                let tag = self
+                    .store
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == mb.account_id)
+                    .map(|a| {
+                        if a.label.trim().is_empty() {
+                            a.email.clone()
+                        } else {
+                            a.label.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| mb.account_id.clone());
+                format!("{leaf} · {tag}")
+            } else {
+                leaf.to_string()
+            };
 
             custom_list = custom_list.child(
                 div()
@@ -4208,7 +4327,7 @@ impl MailApp {
                                     .text_color(if active { theme.ink } else { theme.mute })
                                     .text_size(px(12.0))
                                     .overflow_hidden().whitespace_nowrap()
-                                    .child(mb.leaf_name().to_string()),
+                                    .child(row_label),
                             ),
                     )
                     .child(
@@ -5662,7 +5781,7 @@ impl MailApp {
                 NoticeKind::Info,
                 "OAuth2 only",
                 format!(
-                    "{} signs in with OAuth 2.0 only. Paste the desktop app client ID, then approve access in the browser. The refresh token is stored in the OS keyring; no mailbox password is used.",
+                    "{} signs in with OAuth 2.0 in the browser, temporarily using the desktop client KMail publishes. Leave the client ID blank to use that, or paste your own. The refresh token is stored in the OS keyring; no mailbox password is used.",
                     self.add_preset.display_name()
                 ),
                 None,
@@ -5782,7 +5901,7 @@ impl MailApp {
                         .text_color(theme.mute)
                         .text_size(px(13.0))
                         .child(if oauth {
-                            "OAuth client ID (desktop app, public PKCE)"
+                            "OAuth client ID (optional — KMail's client if blank)"
                         } else {
                             "Password / App Password (stored in OS keyring)"
                         }),
@@ -5811,7 +5930,7 @@ impl MailApp {
                         }));
                     if oauth {
                         field.child(self.add_client_id.render_content(
-                            "Desktop app client ID",
+                            "Leave blank to use KMail's client",
                             secret_active,
                             false,
                             false,
