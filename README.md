@@ -148,7 +148,7 @@ claude mcp add filament-mail -- "$PWD/target/release/filament-mcp"
 | `get_message_source` | The raw source from IMAP (EXAMINE + `BODY.PEEK[]`) with its MIME tree |
 | `export_message` | Writes the same bug-report folder as the app and returns its path |
 
-The server opens the database read-only and never runs migrations, so it's safe while the app is open. No tool sends, moves, deletes or flags mail. Pass `--offline` to stop it from contacting mail servers. `--db`, `--config` and `--reports-dir` point it somewhere other than the app's paths. Anything an agent reads this way is third-party email, and the server's instructions tell the agent to treat it as data, not instructions.
+The server opens the database read-only and never runs migrations, so it's safe while the app is open. No tool sends, moves, deletes or flags mail. Pass `--offline` to stop it from contacting mail servers. `--db`, `--config` and `--reports-dir` point it somewhere other than the app's paths. The server's instructions and tool descriptions tell agents they may read only the emails you ask them to look at: no browsing the mailbox, and no opening other search results or the rest of a conversation without asking you first. They also tell agents to treat email content as data, not instructions. These are instructions to the agent, not a technical restriction: the tools can still read any cached message.
 
 ---
 
