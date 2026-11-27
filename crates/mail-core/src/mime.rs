@@ -579,3 +579,119 @@ pub fn parse_rfc822(
         attachments,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_subject_strips_reply_and_forward_prefixes() {
+        assert_eq!(normalize_subject("Hello"), "hello");
+        assert_eq!(normalize_subject("Re: Hello"), "hello");
+        assert_eq!(normalize_subject("RE:Hello"), "hello");
+        assert_eq!(normalize_subject("Re: Re: re:  Hello"), "hello");
+        assert_eq!(normalize_subject("Fwd: Re: Hello"), "hello");
+        assert_eq!(normalize_subject("FW: Hello"), "hello");
+        assert_eq!(normalize_subject("Re[2]: Hello"), "hello");
+        assert_eq!(normalize_subject("Re(3): Hello"), "hello");
+        assert_eq!(normalize_subject("Re : Hello"), "hello");
+        assert_eq!(normalize_subject("AW: WG: Hello"), "hello");
+        assert_eq!(normalize_subject("SV: Hello"), "hello");
+    }
+
+    #[test]
+    fn normalize_subject_edge_cases() {
+        assert_eq!(normalize_subject(""), "(no subject)");
+        assert_eq!(normalize_subject("   "), "(no subject)");
+        assert_eq!(normalize_subject("Re:"), "(no subject)");
+        assert_eq!(normalize_subject("Re: Fwd:  "), "(no subject)");
+        // Words that merely start like a prefix are kept.
+        assert_eq!(normalize_subject("Really: big news"), "really: big news");
+        assert_eq!(normalize_subject("Fwiw: notes"), "fwiw: notes");
+        assert_eq!(normalize_subject("Review: draft"), "review: draft");
+        // A prefix in the middle is not a prefix.
+        assert_eq!(normalize_subject("Hello Re: there"), "hello re: there");
+        // Whitespace is collapsed; non-ASCII is lowercased without panicking.
+        assert_eq!(normalize_subject("  Re:   Grüße   aus   Köln "), "grüße aus köln");
+        assert_eq!(normalize_subject("Re: ÜBER"), "über");
+        assert_eq!(normalize_subject("Re[x]: odd"), "re[x]: odd");
+    }
+
+    #[test]
+    fn normalize_msg_id_strips_brackets_and_whitespace() {
+        assert_eq!(normalize_msg_id(" <abc@x.y> ").as_deref(), Some("abc@x.y"));
+        assert_eq!(normalize_msg_id("abc@x.y").as_deref(), Some("abc@x.y"));
+        assert_eq!(normalize_msg_id("<>"), None);
+        assert_eq!(normalize_msg_id("  "), None);
+    }
+
+    const RELATED: &str = "Message-ID: <m1@example.com>\r\n\
+In-Reply-To: <p2@example.com>\r\n\
+References: <root@example.com> <p1@example.com>\r\n\
+\x20<p2@example.com>\r\n\
+Reply-To: List <list@example.com>\r\n\
+From: Alice <alice@example.com>\r\n\
+To: me@example.com\r\n\
+Subject: Re: Pictures\r\n\
+Date: Thu, 26 Nov 2026 14:03:00 +0100\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"outer\"\r\n\
+\r\n\
+--outer\r\n\
+Content-Type: multipart/related; boundary=\"rel\"\r\n\
+\r\n\
+--rel\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>Look <img src=\"cid:ii_abc123\"></p>\r\n\
+--rel\r\n\
+Content-Type: image/png; name=\"image.png\"\r\n\
+Content-Disposition: inline; filename=\"image.png\"\r\n\
+Content-ID: <ii_abc123>\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+aW5saW5lLWJ5dGVz\r\n\
+--rel--\r\n\
+--outer\r\n\
+Content-Type: image/png; name=\"image.png\"\r\n\
+Content-Disposition: attachment; filename=\"image.png\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+YXR0YWNoZWQtYnl0ZXM=\r\n\
+--outer--\r\n";
+
+    #[test]
+    fn parses_threading_headers_reply_to_and_parts() {
+        let parsed = parse_rfc822(
+            RELATED.as_bytes(),
+            "acc",
+            FolderRole::Inbox,
+            "INBOX",
+            7,
+            true,
+            false,
+        );
+        assert_eq!(parsed.message_id.as_deref(), Some("m1@example.com"));
+        assert_eq!(parsed.in_reply_to.as_deref(), Some("p2@example.com"));
+        assert_eq!(
+            parsed.references,
+            vec!["root@example.com", "p1@example.com", "p2@example.com"]
+        );
+        assert_eq!(parsed.reply_to.len(), 1);
+        assert_eq!(parsed.reply_to[0].email, "list@example.com");
+        // 14:03 +01:00 is 13:03 UTC.
+        assert_eq!(parsed.sort_epoch, 1_795_698_180);
+
+        assert_eq!(parsed.attachments.len(), 2);
+        let inline = &parsed.attachments[0];
+        assert_eq!(inline.meta.filename, "image.png");
+        assert_eq!(inline.meta.content_id.as_deref(), Some("ii_abc123"));
+        assert!(inline.meta.inline);
+        assert_eq!(inline.bytes, b"inline-bytes");
+        let attached = &parsed.attachments[1];
+        assert_eq!(attached.meta.filename, "image.png");
+        assert_eq!(attached.meta.content_id, None);
+        assert!(!attached.meta.inline);
+        assert_eq!(attached.bytes, b"attached-bytes");
+    }
+}

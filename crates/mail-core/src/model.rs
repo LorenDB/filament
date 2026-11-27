@@ -1043,3 +1043,357 @@ impl MailStore {
         Some(thread_id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "me@example.com";
+
+    fn me() -> Vec<String> {
+        vec!["Me@Example.com".to_string()]
+    }
+
+    fn msg(id: &str, from: &str, to: &[&str], cc: &[&str], folder: FolderRole) -> Message {
+        Message {
+            id: id.to_string(),
+            from: Address::from_email(from),
+            to: to.iter().map(|e| Address::from_email(*e)).collect(),
+            cc: cc.iter().map(|e| Address::from_email(*e)).collect(),
+            folder,
+            ..Default::default()
+        }
+    }
+
+    fn copy(row: &str, folder: FolderRole, mailbox: &str, uid: u32) -> MessageCopy {
+        MessageCopy {
+            row_id: row.to_string(),
+            folder,
+            imap_mailbox: Some(mailbox.to_string()),
+            imap_uid: Some(uid),
+        }
+    }
+
+    fn thread(messages: Vec<Message>) -> Thread {
+        let mut t = Thread {
+            id: "acc::t".to_string(),
+            account_id: "acc".to_string(),
+            messages,
+            ..Default::default()
+        };
+        t.refresh_state();
+        t
+    }
+
+    #[test]
+    fn reply_target_prefers_latest_foreign_message_and_reply_to() {
+        let mut first = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        first.reply_to = vec![Address::from_email("list@example.com")];
+        let mine = msg("2", ME, &["alice@example.com"], &[], FolderRole::Sent);
+        let t = thread(vec![first, mine]);
+        assert_eq!(t.reply_target(&me()).unwrap().email, "list@example.com");
+
+        let second = msg("3", "bob@example.com", &[ME], &[], FolderRole::Inbox);
+        let mut t = t;
+        t.messages.insert(1, second);
+        // Latest non-self message is bob's (our own reply comes after it).
+        assert_eq!(t.reply_target(&me()).unwrap().email, "bob@example.com");
+    }
+
+    #[test]
+    fn reply_target_falls_back_to_first_to_when_all_from_self() {
+        let a = msg("1", ME, &["carol@example.com", "dave@example.com"], &[], FolderRole::Sent);
+        let b = msg("2", "ME@example.com", &["erin@example.com"], &[], FolderRole::Sent);
+        let t = thread(vec![a, b]);
+        assert_eq!(t.reply_target(&me()).unwrap().email, "erin@example.com");
+        assert!(thread(Vec::new()).reply_target(&me()).is_none());
+    }
+
+    #[test]
+    fn reply_all_recipients_dedupes_and_drops_self_and_target() {
+        let m = msg(
+            "1",
+            "alice@example.com",
+            &[ME, "bob@example.com", "Alice@Example.com"],
+            &["BOB@example.com", "carol@example.com", "me@EXAMPLE.com"],
+            FolderRole::Inbox,
+        );
+        let t = thread(vec![m]);
+        let emails: Vec<String> = t
+            .reply_all_recipients(&me())
+            .into_iter()
+            .map(|a| a.email)
+            .collect();
+        assert_eq!(emails, vec!["bob@example.com", "carol@example.com"]);
+
+        let mine = msg("2", ME, &["x@example.com", "y@example.com"], &["z@example.com"], FolderRole::Sent);
+        let t = thread(vec![mine]);
+        let emails: Vec<String> = t
+            .reply_all_recipients(&me())
+            .into_iter()
+            .map(|a| a.email)
+            .collect();
+        assert_eq!(emails, vec!["y@example.com", "z@example.com"]);
+    }
+
+    #[test]
+    fn reply_headers_chain_references() {
+        let mut parent = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        parent.message_id = Some("p@x".to_string());
+        parent.references = vec!["root@x".to_string(), "mid@x".to_string()];
+        parent.in_reply_to = Some("mid@x".to_string());
+        let local = msg("2", ME, &["alice@example.com"], &[], FolderRole::Sent);
+        let t = thread(vec![parent.clone(), local]);
+        assert_eq!(
+            t.reply_headers(),
+            (
+                Some("p@x".to_string()),
+                vec!["root@x".to_string(), "mid@x".to_string(), "p@x".to_string()]
+            )
+        );
+
+        // No References: fall back to the parent's In-Reply-To.
+        parent.references.clear();
+        let t = thread(vec![parent]);
+        assert_eq!(
+            t.reply_headers(),
+            (Some("p@x".to_string()), vec!["mid@x".to_string(), "p@x".to_string()])
+        );
+
+        let t = thread(vec![msg("3", "a@x", &[ME], &[], FolderRole::Inbox)]);
+        assert_eq!(t.reply_headers(), (None, Vec::new()));
+    }
+
+    #[test]
+    fn folder_membership_counts_any_message() {
+        let inbox = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        let reply = msg("2", ME, &["alice@example.com"], &[], FolderRole::Sent);
+        let t = thread(vec![inbox, reply]);
+        assert!(t.in_folder(FolderRole::Inbox));
+        assert!(t.in_folder(FolderRole::Sent));
+        assert!(!t.in_folder(FolderRole::Archive));
+        assert!(!t.in_folder(FolderRole::Trash));
+        assert_eq!(t.folder, FolderRole::Sent);
+    }
+
+    #[test]
+    fn all_mail_copies_do_not_put_inbox_threads_in_archive() {
+        let mut m = msg("r1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        m.copies = vec![
+            copy("r1", FolderRole::Inbox, "INBOX", 5),
+            copy("r2", FolderRole::Archive, "[Gmail]/All Mail", 99),
+        ];
+        let t = thread(vec![m.clone()]);
+        assert!(t.in_folder(FolderRole::Inbox));
+        assert!(!t.in_folder(FolderRole::Archive));
+        assert!(t.in_mailbox("[Gmail]/All Mail"));
+
+        // Archived on Gmail: only the All Mail copy is left.
+        m.copies.remove(0);
+        m.folder = FolderRole::Archive;
+        let t = thread(vec![m]);
+        assert!(!t.in_folder(FolderRole::Inbox));
+        assert!(t.in_folder(FolderRole::Archive));
+    }
+
+    #[test]
+    fn trashed_messages_only_count_for_trash() {
+        let mut m = msg("1", "alice@example.com", &[ME], &[], FolderRole::Trash);
+        m.flagged = true;
+        m.copies = vec![
+            copy("1", FolderRole::Trash, "INBOX", 5),
+            copy("2", FolderRole::Archive, "[Gmail]/All Mail", 9),
+        ];
+        let t = thread(vec![m]);
+        assert!(t.in_folder(FolderRole::Trash));
+        assert!(!t.in_folder(FolderRole::Archive));
+        assert!(!t.in_folder(FolderRole::Flagged));
+        assert!(!t.in_mailbox("[Gmail]/All Mail"));
+        assert_eq!(t.folder, FolderRole::Trash);
+    }
+
+    fn store_with(t: Thread) -> MailStore {
+        let account = Account {
+            id: "acc".to_string(),
+            label: "Me".to_string(),
+            email: ME.to_string(),
+            provider: ProviderKind::Purelymail,
+            status: AccountStatus::Connected,
+        };
+        MailStore::new(vec![account], vec![t])
+    }
+
+    #[test]
+    fn archive_from_inbox_leaves_sent_replies() {
+        let mut inbox = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        inbox.unread = true;
+        let reply = msg("2", ME, &["alice@example.com"], &[], FolderRole::Sent);
+        let mut store = store_with(thread(vec![inbox, reply]));
+        assert_eq!(store.unread_count(None, FolderRole::Inbox), 1);
+        assert_eq!(store.account_unread_count("acc"), 1);
+
+        let inbox_sel = FolderSelection::Role(FolderRole::Inbox);
+        assert!(store.archive_thread("acc::t", &inbox_sel));
+        let t = &store.threads[0];
+        assert!(!t.in_folder(FolderRole::Inbox));
+        assert!(t.in_folder(FolderRole::Archive));
+        assert!(t.in_folder(FolderRole::Sent));
+        assert!(!t.unread);
+        assert!(
+            store
+                .filtered_threads_for_selection(None, &inbox_sel, FilterMode::All, "", None)
+                .is_empty()
+        );
+        assert_eq!(
+            store.filtered_threads(None, FolderRole::Sent, FilterMode::All, ""),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn delete_moves_viewed_copies_then_purges_from_trash() {
+        let inbox = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        let reply = msg("2", ME, &["alice@example.com"], &[], FolderRole::Sent);
+        let mut store = store_with(thread(vec![inbox, reply]));
+
+        assert!(store.delete_thread("acc::t", &FolderSelection::Role(FolderRole::Inbox)));
+        let t = &store.threads[0];
+        assert!(t.in_folder(FolderRole::Trash));
+        assert!(t.in_folder(FolderRole::Sent));
+        assert!(!t.in_folder(FolderRole::Inbox));
+
+        let trash = FolderSelection::Role(FolderRole::Trash);
+        assert!(store.delete_thread("acc::t", &trash));
+        let t = &store.threads[0];
+        assert_eq!(t.messages.len(), 1);
+        assert!(!t.in_folder(FolderRole::Trash));
+        assert!(t.in_folder(FolderRole::Sent));
+
+        assert!(store.delete_thread("acc::t", &FolderSelection::Role(FolderRole::Sent)));
+        assert!(store.delete_thread("acc::t", &trash));
+        assert!(store.threads.is_empty());
+    }
+
+    #[test]
+    fn custom_mailbox_membership_and_delete() {
+        let mut m = msg("1", "alice@example.com", &[ME], &[], FolderRole::Archive);
+        m.imap_mailbox = Some("Lists".to_string());
+        m.unread = true;
+        let mut store = store_with(thread(vec![m]));
+        assert_eq!(store.custom_folder_unread_count("acc", "Lists"), 1);
+        let sel = FolderSelection::Custom {
+            account_id: "acc".to_string(),
+            mailbox_name: "Lists".to_string(),
+        };
+        assert_eq!(
+            store.filtered_threads_for_selection(None, &sel, FilterMode::All, "", None),
+            vec![0]
+        );
+        assert!(store.delete_thread("acc::t", &sel));
+        assert!(
+            store
+                .filtered_threads_for_selection(None, &sel, FilterMode::All, "", None)
+                .is_empty()
+        );
+        assert!(store.threads[0].in_folder(FolderRole::Trash));
+    }
+
+    #[test]
+    fn per_message_flags_roll_up_to_thread() {
+        let mut a = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        a.unread = true;
+        let b = msg("2", "bob@example.com", &[ME], &[], FolderRole::Inbox);
+        let mut store = store_with(thread(vec![a, b]));
+        assert!(store.threads[0].unread);
+        store.mark_read("acc::t");
+        assert!(store.threads[0].messages.iter().all(|m| !m.unread));
+        assert_eq!(store.toggle_flagged("acc::t"), Some(true));
+        assert!(store.threads[0].messages.iter().all(|m| m.flagged));
+        assert!(store.threads[0].in_folder(FolderRole::Flagged));
+        assert_eq!(store.toggle_unread("acc::t"), Some(true));
+        assert!(store.threads[0].messages.iter().all(|m| m.unread));
+    }
+
+    #[test]
+    fn visible_attachments_hide_referenced_inline_parts() {
+        let mut m = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        m.raw_html = Some("<p><img src=\"CID:ii_ABC\"></p>".to_string());
+        m.attachments = vec![
+            Attachment {
+                filename: "image.png".to_string(),
+                content_id: Some("ii_abc".to_string()),
+                inline: true,
+                ..Default::default()
+            },
+            Attachment {
+                filename: "unused.png".to_string(),
+                content_id: Some("ii_zzz".to_string()),
+                inline: true,
+                ..Default::default()
+            },
+            Attachment {
+                filename: "report.pdf".to_string(),
+                ..Default::default()
+            },
+        ];
+        let names: Vec<&str> = m
+            .visible_attachments()
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(names, vec!["unused.png", "report.pdf"]);
+
+        m.raw_html = None;
+        assert_eq!(m.visible_attachments().len(), 3);
+    }
+
+    #[test]
+    fn attachment_meta_deserializes_old_json() {
+        let old = r#"[{"filename":"a.pdf","mime_type":"application/pdf","size_bytes":3}]"#;
+        let parsed: Vec<Attachment> = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed[0].content_id, None);
+        assert!(!parsed[0].inline);
+    }
+
+    fn at(tz: &jiff::tz::TimeZone, y: i16, mo: i8, d: i8, h: i8, mi: i8) -> jiff::Zoned {
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, 0, 0)
+            .to_zoned(tz.clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn timestamps_are_relative_and_local() {
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        // Thursday 2026-11-26 15:00 local.
+        let now = at(&tz, 2026, 11, 26, 15, 0);
+        let epoch = |y, mo, d, h, mi| at(&tz, y, mo, d, h, mi).timestamp().as_second();
+
+        assert_eq!(format_list_timestamp(epoch(2026, 11, 26, 14, 3), &now), "14:03");
+        assert_eq!(format_list_timestamp(epoch(2026, 11, 26, 0, 5), &now), "00:05");
+        assert_eq!(format_list_timestamp(epoch(2026, 11, 23, 9, 15), &now), "Mon 09:15");
+        assert_eq!(format_list_timestamp(epoch(2026, 11, 20, 8, 0), &now), "Fri 08:00");
+        assert_eq!(format_list_timestamp(epoch(2026, 11, 19, 8, 0), &now), "Nov 19");
+        assert_eq!(format_list_timestamp(epoch(2026, 1, 3, 8, 0), &now), "Jan 3");
+        assert_eq!(format_list_timestamp(epoch(2024, 11, 3, 14, 3), &now), "2024-11-03");
+        // Later today / clock skew into tomorrow.
+        assert_eq!(format_list_timestamp(epoch(2026, 11, 27, 9, 0), &now), "Nov 27");
+
+        // 02:00 UTC on the 27th is still the 26th, 21:00, in UTC-5.
+        let utc = jiff::civil::date(2026, 11, 27)
+            .at(2, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_second();
+        assert_eq!(format_list_timestamp(utc, &now), "21:00");
+
+        assert_eq!(format_message_timestamp(epoch(2026, 11, 26, 14, 3), &now), "14:03");
+        assert_eq!(format_message_timestamp(epoch(2026, 11, 23, 9, 15), &now), "Mon 09:15");
+        assert_eq!(format_message_timestamp(epoch(2026, 11, 19, 8, 0), &now), "Nov 19 08:00");
+        assert_eq!(
+            format_message_timestamp(epoch(2024, 11, 3, 14, 3), &now),
+            "2024-11-03 14:03"
+        );
+    }
+}

@@ -294,6 +294,7 @@ impl MailDb {
         };
         let mut refs = Vec::new();
         let mut move_rows: Vec<String> = Vec::new();
+        let mut read_rows: Vec<String> = Vec::new();
         let mut delete_rows: Vec<String> = Vec::new();
         for copies in self.thread_copies(account_id, thread_key)? {
             let selected = copies_to_move(&copies, source, target);
@@ -306,15 +307,20 @@ impl MailDb {
                 delete_rows.extend(copies.iter().map(|c| c.row_id.clone()));
             } else {
                 move_rows.extend(selected.iter().map(|&i| copies[i].row_id.clone()));
+                // Moved messages are marked read, on every copy.
+                read_rows.extend(copies.iter().map(|c| c.row_id.clone()));
             }
         }
 
         let tx = self.conn.unchecked_transaction()?;
         for row_id in &move_rows {
             tx.execute(
-                "UPDATE messages SET folder = ?1, unread = 0 WHERE id = ?2",
+                "UPDATE messages SET folder = ?1 WHERE id = ?2",
                 params![target.as_db_str(), row_id],
             )?;
+        }
+        for row_id in &read_rows {
+            tx.execute("UPDATE messages SET unread = 0 WHERE id = ?1", params![row_id])?;
         }
         for row_id in &delete_rows {
             delete_message_row(&tx, row_id)?;
@@ -1509,4 +1515,662 @@ fn flatten_blocks_for_fts(blocks: &[BodyBlock]) -> String {
         }
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mime::parse_rfc822;
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "filamentmail-test-{tag}-{}-{nanos}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn db(&self) -> MailDb {
+            MailDb::open(&self.0.join("mail.db")).unwrap()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const ACC: &str = "acc";
+
+    fn mail(
+        mailbox: &str,
+        role: FolderRole,
+        uid: u32,
+        headers: &[(&str, &str)],
+        epoch_day: u32,
+    ) -> ParsedEmail {
+        let mut raw = String::new();
+        for (name, value) in headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !headers.iter().any(|(n, _)| *n == "From") {
+            raw.push_str("From: Alice <alice@example.com>\r\n");
+        }
+        raw.push_str(&format!(
+            "To: me@example.com\r\nDate: {epoch_day:02} Nov 2026 10:00:00 +0000\r\n\r\nbody {uid}\r\n"
+        ));
+        parse_rfc822(raw.as_bytes(), ACC, role, mailbox, uid, true, false)
+    }
+
+    fn inbox(uid: u32, headers: &[(&str, &str)], day: u32) -> ParsedEmail {
+        mail("INBOX", FolderRole::Inbox, uid, headers, day)
+    }
+
+    fn key_of(db: &MailDb, row_id: &str) -> String {
+        db.conn
+            .query_row(
+                "SELECT thread_key FROM messages WHERE id = ?1",
+                params![row_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn row(uid: u32) -> String {
+        format!("{ACC}:INBOX:{uid}")
+    }
+
+    #[test]
+    fn replies_join_their_parent_thread() {
+        let tmp = TempDir::new("reply");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>"), ("Subject", "Plan")], 1))
+            .unwrap();
+        db.upsert_parsed_email(&inbox(
+            2,
+            &[
+                ("Message-ID", "<b@x>"),
+                ("In-Reply-To", "<a@x>"),
+                ("References", "<a@x>"),
+                ("Subject", "Re: Plan"),
+            ],
+            2,
+        ))
+        .unwrap();
+        // Only In-Reply-To, different subject.
+        db.upsert_parsed_email(&inbox(
+            3,
+            &[("Message-ID", "<c@x>"), ("In-Reply-To", "<b@x>"), ("Subject", "changed")],
+            3,
+        ))
+        .unwrap();
+        assert_eq!(key_of(&db, &row(1)), "mid:a@x");
+        assert_eq!(key_of(&db, &row(2)), "mid:a@x");
+        assert_eq!(key_of(&db, &row(3)), "mid:a@x");
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].messages.len(), 3);
+        assert_eq!(threads[0].messages[2].references, Vec::<String>::new());
+        assert_eq!(threads[0].messages[1].references, vec!["a@x".to_string()]);
+    }
+
+    #[test]
+    fn out_of_order_arrival_and_thread_merging() {
+        let tmp = TempDir::new("order");
+        let mut db = tmp.db();
+        // Reply arrives first, referencing a parent we don't have yet.
+        db.upsert_parsed_email(&inbox(
+            2,
+            &[("Message-ID", "<b@x>"), ("References", "<a@x>"), ("Subject", "Re: Plan")],
+            2,
+        ))
+        .unwrap();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>"), ("Subject", "Plan")], 1))
+            .unwrap();
+        assert_eq!(key_of(&db, &row(1)), key_of(&db, &row(2)));
+
+        // Two separate threads: {c} and {e -> d (missing)}.
+        db.upsert_parsed_email(&inbox(3, &[("Message-ID", "<c@x>"), ("Subject", "Topic")], 3))
+            .unwrap();
+        db.upsert_parsed_email(&inbox(
+            5,
+            &[("Message-ID", "<e@x>"), ("In-Reply-To", "<d@x>"), ("Subject", "Re: Topic")],
+            5,
+        ))
+        .unwrap();
+        assert_ne!(key_of(&db, &row(3)), key_of(&db, &row(5)));
+        let before = db.search_fts_thread_ids("body").unwrap();
+        assert_eq!(before.len(), 3);
+
+        // d replies to c and is the missing parent of e: the threads merge.
+        db.upsert_parsed_email(&inbox(
+            4,
+            &[("Message-ID", "<d@x>"), ("In-Reply-To", "<c@x>"), ("Subject", "Re: Topic")],
+            4,
+        ))
+        .unwrap();
+        let k = key_of(&db, &row(3));
+        assert_eq!(k, "mid:c@x");
+        assert_eq!(key_of(&db, &row(4)), k);
+        assert_eq!(key_of(&db, &row(5)), k);
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 2);
+        // FTS thread ids follow the merge.
+        let hits = db.search_fts_thread_ids("body").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.contains(&format!("{ACC}::mid:c@x")));
+    }
+
+    #[test]
+    fn siblings_with_a_missing_parent_share_a_thread() {
+        let tmp = TempDir::new("siblings");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(
+            1,
+            &[("Message-ID", "<b@x>"), ("References", "<root@x> <a@x>"), ("Subject", "Re: x")],
+            1,
+        ))
+        .unwrap();
+        db.upsert_parsed_email(&inbox(
+            2,
+            &[("Message-ID", "<c@x>"), ("In-Reply-To", "<a@x>"), ("Subject", "Re: x")],
+            2,
+        ))
+        .unwrap();
+        assert_eq!(key_of(&db, &row(1)), "mid:root@x");
+        assert_eq!(key_of(&db, &row(2)), "mid:root@x");
+    }
+
+    #[test]
+    fn unrelated_same_subject_mails_stay_separate() {
+        let tmp = TempDir::new("receipts");
+        let mut db = tmp.db();
+        for uid in 1..=3 {
+            let mid = format!("<receipt{uid}@shop>");
+            db.upsert_parsed_email(&inbox(uid, &[("Message-ID", &mid), ("Subject", "Your receipt")], uid))
+                .unwrap();
+        }
+        db.upsert_parsed_email(&inbox(4, &[("Message-ID", "<n1@x>")], 4)).unwrap();
+        db.upsert_parsed_email(&inbox(5, &[("Message-ID", "<n2@x>")], 5)).unwrap();
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 5);
+        assert!(threads.iter().all(|t| t.messages.len() == 1));
+    }
+
+    #[test]
+    fn subject_fallback_only_without_any_ids() {
+        let tmp = TempDir::new("subject");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Subject", "Lunch?")], 1)).unwrap();
+        db.upsert_parsed_email(&inbox(2, &[("Subject", "Re: lunch?")], 2)).unwrap();
+        db.upsert_parsed_email(&inbox(3, &[("Subject", "Dinner")], 3)).unwrap();
+        db.upsert_parsed_email(&inbox(4, &[("Subject", "Lunch?"), ("Message-ID", "<l@x>")], 4))
+            .unwrap();
+        assert_eq!(key_of(&db, &row(1)), "subj:lunch?");
+        assert_eq!(key_of(&db, &row(2)), "subj:lunch?");
+        assert_eq!(key_of(&db, &row(3)), "subj:dinner");
+        assert_eq!(key_of(&db, &row(4)), "mid:l@x");
+    }
+
+    #[test]
+    fn copies_are_deduplicated_and_threads_belong_to_every_folder() {
+        let tmp = TempDir::new("copies");
+        let mut db = tmp.db();
+        let original = [("Message-ID", "<a@x>"), ("Subject", "Trip")];
+        db.upsert_parsed_email(&inbox(1, &original, 1)).unwrap();
+        db.upsert_parsed_email(&mail("[Gmail]/All Mail", FolderRole::Archive, 50, &original, 1))
+            .unwrap();
+        let reply = [
+            ("Message-ID", "<b@x>"),
+            ("In-Reply-To", "<a@x>"),
+            ("References", "<a@x>"),
+            ("Subject", "Re: Trip"),
+            ("From", "Me <me@example.com>"),
+        ];
+        db.upsert_parsed_email(&mail("[Gmail]/Sent Mail", FolderRole::Sent, 7, &reply, 2))
+            .unwrap();
+        db.upsert_parsed_email(&mail("[Gmail]/All Mail", FolderRole::Archive, 51, &reply, 2))
+            .unwrap();
+
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        let t = &threads[0];
+        assert_eq!(t.messages.len(), 2);
+        let first = &t.messages[0];
+        assert_eq!(first.folder, FolderRole::Inbox);
+        assert_eq!(first.imap_mailbox.as_deref(), Some("INBOX"));
+        assert_eq!(first.copies.len(), 2);
+        assert_eq!(t.messages[1].folder, FolderRole::Sent);
+        assert!(t.in_folder(FolderRole::Inbox));
+        assert!(t.in_folder(FolderRole::Sent));
+        assert!(!t.in_folder(FolderRole::Archive));
+        assert!(t.unread);
+
+        // Archiving from Inbox only moves the INBOX copy.
+        let refs = db
+            .move_thread_folder(&t.id, &FolderSelection::Role(FolderRole::Inbox), FolderRole::Archive, false)
+            .unwrap();
+        assert_eq!(refs, vec![(ACC.to_string(), "INBOX".to_string(), 1)]);
+        let t = &db.load_threads().unwrap()[0];
+        assert!(!t.in_folder(FolderRole::Inbox));
+        assert!(t.in_folder(FolderRole::Archive));
+        assert!(t.in_folder(FolderRole::Sent));
+        assert!(!t.messages[0].unread);
+
+        // Flag updates still cover every copy.
+        let refs = db.update_thread_flags(&t.id, false, true).unwrap();
+        assert_eq!(refs.len(), 4);
+    }
+
+    #[test]
+    fn delete_from_trash_removes_trashed_messages_only() {
+        let tmp = TempDir::new("trash");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 1)).unwrap();
+        db.upsert_parsed_email(&mail(
+            "Sent",
+            FolderRole::Sent,
+            3,
+            &[("Message-ID", "<b@x>"), ("In-Reply-To", "<a@x>")],
+            2,
+        ))
+        .unwrap();
+        let id = db.load_threads().unwrap()[0].id.clone();
+        let refs = db
+            .move_thread_folder(&id, &FolderSelection::Role(FolderRole::Inbox), FolderRole::Trash, false)
+            .unwrap();
+        assert_eq!(refs, vec![(ACC.to_string(), "INBOX".to_string(), 1)]);
+        let refs = db
+            .move_thread_folder(&id, &FolderSelection::Role(FolderRole::Trash), FolderRole::Trash, true)
+            .unwrap();
+        assert_eq!(refs, vec![(ACC.to_string(), "INBOX".to_string(), 1)]);
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].messages.len(), 1);
+        assert_eq!(threads[0].messages[0].folder, FolderRole::Sent);
+        assert_eq!(db.search_fts_thread_ids("body").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_ids_are_unique_and_local_rows_do_not_collide() {
+        let tmp = TempDir::new("local");
+        let mut db = tmp.db();
+        let me = Address::new("Me", "me@example.com");
+        let to = vec![Address::from_email("alice@example.com")];
+        let a = db.record_local_sent(ACC, me.clone(), to.clone(), "Hi", "one", None, None).unwrap();
+        let b = db.record_local_sent(ACC, me.clone(), to.clone(), "Hi", "two", None, None).unwrap();
+        let c = db
+            .record_local_draft(ACC, me.clone(), to.clone(), Vec::new(), "", "draft")
+            .unwrap();
+        let d = db
+            .record_local_draft(ACC, me.clone(), to.clone(), Vec::new(), "", "draft 2")
+            .unwrap();
+        let ids: HashSet<&String> = [&a, &b, &c, &d].into_iter().collect();
+        assert_eq!(ids.len(), 4);
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+        // Both sends without ids fall back to the subject thread; drafts stay apart.
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 3);
+        assert!(threads.iter().all(|t| t.messages.iter().all(|m| m.imap_uid.is_none())));
+    }
+
+    #[test]
+    fn local_sent_with_override_and_message_id_dedupes_with_synced_copy() {
+        let tmp = TempDir::new("localsent");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>"), ("Subject", "Plan")], 1))
+            .unwrap();
+        let me = Address::new("Me", "me@example.com");
+        let local = db
+            .record_local_sent(
+                ACC,
+                me.clone(),
+                vec![Address::from_email("alice@example.com")],
+                "Re: Plan",
+                "sounds good",
+                Some("mid:a@x"),
+                Some("<sent1@example.com>"),
+            )
+            .unwrap();
+        assert_eq!(key_of(&db, &local), "mid:a@x");
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads[0].messages.len(), 2);
+        assert!(threads[0].in_folder(FolderRole::Sent));
+
+        // The synced Sent copy arrives later with the same Message-ID.
+        db.upsert_parsed_email(&mail(
+            "Sent",
+            FolderRole::Sent,
+            9,
+            &[
+                ("Message-ID", "<sent1@example.com>"),
+                ("In-Reply-To", "<a@x>"),
+                ("From", "Me <me@example.com>"),
+            ],
+            2,
+        ))
+        .unwrap();
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        let t = &threads[0];
+        assert_eq!(t.messages.len(), 2);
+        let sent = &t.messages[1];
+        assert_eq!(sent.imap_uid, Some(9), "synced copy is preferred over the local record");
+        assert_eq!(sent.copies.len(), 2);
+
+        // A plain new compose with a Message-ID starts its own thread.
+        let fresh = db
+            .record_local_sent(ACC, me, Vec::new(), "New", "x", None, Some("n@example.com"))
+            .unwrap();
+        assert_eq!(key_of(&db, &fresh), "mid:n@example.com");
+    }
+
+    fn multipart_with_inline(uid: u32) -> ParsedEmail {
+        let raw = "Message-ID: <cid@x>\r\n\
+From: a@example.com\r\n\
+Subject: pics\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"o\"\r\n\
+\r\n\
+--o\r\n\
+Content-Type: multipart/related; boundary=\"r\"\r\n\
+\r\n\
+--r\r\n\
+Content-Type: text/html\r\n\
+\r\n\
+<img src=\"cid:ii_abc123\"><img src=\"cid:part2.x@y\">\r\n\
+--r\r\n\
+Content-Type: image/png\r\n\
+Content-Disposition: inline; filename=\"image.png\"\r\n\
+Content-ID: <ii_abc123>\r\n\
+\r\n\
+INLINE1\r\n\
+--r\r\n\
+Content-Type: image/gif\r\n\
+Content-Disposition: inline; filename=\"image.png\"\r\n\
+Content-ID: <part2.x@y>\r\n\
+\r\n\
+INLINE2\r\n\
+--r--\r\n\
+--o\r\n\
+Content-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+\r\n\
+PDF\r\n\
+--o--\r\n";
+        parse_rfc822(raw.as_bytes(), ACC, FolderRole::Inbox, "INBOX", uid, false, false)
+    }
+
+    #[test]
+    fn cid_lookup_prefers_content_id_and_keeps_same_named_parts() {
+        let tmp = TempDir::new("cid");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&multipart_with_inline(1)).unwrap();
+        let id = row(1);
+        let get = |key: &str| {
+            db.load_attachment_bytes(&id, key)
+                .unwrap()
+                .map(|(mime, bytes)| (mime, String::from_utf8(bytes).unwrap()))
+        };
+        assert_eq!(get("cid:ii_abc123"), Some(("image/png".into(), "INLINE1".into())));
+        assert_eq!(get("<ii_abc123>"), Some(("image/png".into(), "INLINE1".into())));
+        assert_eq!(get("CID:II_ABC123"), Some(("image/png".into(), "INLINE1".into())));
+        assert_eq!(get("cid:part2.x@y"), Some(("image/gif".into(), "INLINE2".into())));
+        assert_eq!(get("cid:part2.x%40y"), Some(("image/gif".into(), "INLINE2".into())));
+        // Same filename twice: both parts survive, the first wins by name.
+        assert_eq!(get("image.png"), Some(("image/png".into(), "INLINE1".into())));
+        assert_eq!(get("report.pdf"), Some(("application/pdf".into(), "PDF".into())));
+        // Fuzzy fallback on the part before '@'.
+        assert_eq!(get("cid:part2.x@other"), Some(("image/gif".into(), "INLINE2".into())));
+        assert_eq!(get("cid:"), None);
+        assert_eq!(get("missing"), None);
+        assert_eq!(db.load_all_attachments_for_message(&id).unwrap().len(), 3);
+
+        let threads = db.load_threads().unwrap();
+        let msg = &threads[0].messages[0];
+        let visible: Vec<&str> = msg
+            .visible_attachments()
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(visible, vec!["report.pdf"]);
+    }
+
+    const OLD_SCHEMA: &str = "CREATE TABLE messages (
+            id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder TEXT NOT NULL,
+            imap_mailbox TEXT NOT NULL, imap_uid INTEGER NOT NULL, message_id TEXT,
+            in_reply_to TEXT, references_hdr TEXT, thread_key TEXT NOT NULL,
+            subject TEXT NOT NULL, snippet TEXT NOT NULL, from_json TEXT NOT NULL,
+            to_json TEXT NOT NULL, cc_json TEXT NOT NULL, timestamp TEXT NOT NULL,
+            sort_epoch INTEGER NOT NULL, unread INTEGER NOT NULL, flagged INTEGER NOT NULL,
+            body_blocks_json TEXT NOT NULL, raw_html TEXT, has_remote_images INTEGER NOT NULL,
+            attachments_json TEXT NOT NULL, UNIQUE(account_id, imap_mailbox, imap_uid));
+        CREATE INDEX idx_messages_account_folder ON messages(account_id, folder, sort_epoch DESC);
+        CREATE INDEX idx_messages_thread ON messages(account_id, thread_key, sort_epoch ASC);
+        CREATE VIRTUAL TABLE messages_fts USING fts5(msg_id UNINDEXED, thread_id UNINDEXED,
+            subject, sender, body_text);
+        CREATE TABLE attachments_blob (message_id TEXT NOT NULL, filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(message_id, filename));
+        CREATE TABLE mailboxes (account_id TEXT NOT NULL, name TEXT NOT NULL, delimiter TEXT,
+            role TEXT, PRIMARY KEY(account_id, name));";
+
+    #[allow(clippy::too_many_arguments)]
+    fn old_row(
+        conn: &Connection,
+        id: &str,
+        folder: &str,
+        mailbox: &str,
+        uid: i64,
+        message_id: Option<&str>,
+        refs: Option<&str>,
+        key: &str,
+        subject: &str,
+        epoch: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 'acc', ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, 'snip',
+                '{\"name\":null,\"email\":\"alice@example.com\"}', '[]', '[]', '2026-11-01 10:00',
+                ?9, 1, 0, '[{\"Paragraph\":\"hello\"}]', NULL, 0,
+                '[{\"filename\":\"a.pdf\",\"mime_type\":\"application/pdf\",\"size_bytes\":3}]')",
+            params![id, folder, mailbox, uid, message_id, refs, key, subject, epoch],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages_fts VALUES (?1, ?2, ?3, 'alice', 'hello')",
+            params![id, format!("acc::{key}"), subject],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migrates_old_schema_preserving_data() {
+        let tmp = TempDir::new("migrate");
+        let path = tmp.0.join("mail.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(OLD_SCHEMA).unwrap();
+            let k = "subj:your receipt";
+            old_row(&conn, "acc:INBOX:1", "inbox", "INBOX", 1, Some("a@x"), None, k, "Your receipt", 100);
+            old_row(&conn, "acc:INBOX:2", "inbox", "INBOX", 2, Some("b@x"), None, k, "Your receipt", 200);
+            old_row(&conn, "acc:INBOX:3", "inbox", "INBOX", 3, Some("c@x"), Some("a@x"), k, "Re: Your receipt", 300);
+            old_row(&conn, "local:acc:350", "sent", "", 0, None, None, k, "Re: Your receipt", 350);
+            old_row(&conn, "acc:INBOX:4", "inbox", "INBOX", 4, Some("d@x"), None, k, "Your receipt", 400);
+            old_row(&conn, "draft:acc:5", "drafts", "", -1, None, None, "draft:5", "(no subject)", 500);
+            conn.execute_batch(
+                "INSERT INTO attachments_blob VALUES ('acc:INBOX:1', 'a.pdf', 'application/pdf', X'504446');
+                 INSERT INTO attachments_blob VALUES ('acc:INBOX:1', 'ii_old@x', 'image/png', X'494D47');
+                 INSERT INTO mailboxes VALUES ('acc', 'INBOX', '/', 'inbox');",
+            )
+            .unwrap();
+        }
+
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 3);
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(key_of(&db, "acc:INBOX:1"), "mid:a@x");
+        assert_eq!(key_of(&db, "acc:INBOX:3"), "mid:a@x");
+        assert_eq!(key_of(&db, "local:acc:350"), "mid:a@x", "legacy local reply follows its thread");
+        assert_eq!(key_of(&db, "acc:INBOX:2"), "mid:b@x");
+        assert_eq!(key_of(&db, "acc:INBOX:4"), "mid:d@x");
+        assert_eq!(key_of(&db, "draft:acc:5"), "draft:5");
+
+        let fts: String = db
+            .conn
+            .query_row(
+                "SELECT thread_id FROM messages_fts WHERE msg_id = 'acc:INBOX:3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts, "acc::mid:a@x");
+
+        // Attachments moved to the new table; old table gone.
+        assert_eq!(
+            db.load_attachment_bytes("acc:INBOX:1", "a.pdf").unwrap(),
+            Some(("application/pdf".to_string(), b"PDF".to_vec()))
+        );
+        assert_eq!(
+            db.load_attachment_bytes("acc:INBOX:1", "cid:ii_old@x").unwrap(),
+            Some(("image/png".to_string(), b"IMG".to_vec()))
+        );
+        let old_table: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE name = 'attachments_blob'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(old_table, None);
+        assert_eq!(db.load_mailboxes().unwrap().len(), 1);
+
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 4);
+        let receipt = threads.iter().find(|t| t.id == "acc::mid:a@x").unwrap();
+        assert_eq!(receipt.messages.len(), 3);
+        assert!(receipt.messages.iter().all(|m| m.reply_to.is_empty()));
+        assert_eq!(receipt.messages[0].attachments[0].content_id, None);
+        assert!(receipt.in_folder(FolderRole::Inbox) && receipt.in_folder(FolderRole::Sent));
+        drop(threads);
+        drop(db);
+
+        // Idempotent: reopening changes nothing.
+        let mut db = MailDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(key_of(&db, "local:acc:350"), "mid:a@x");
+        assert_eq!(db.load_threads().unwrap().len(), 4);
+
+        // New mail threads against migrated rows; local rows get fresh uids.
+        db.upsert_parsed_email(&inbox(9, &[("Message-ID", "<e@x>"), ("In-Reply-To", "<b@x>")], 9))
+            .unwrap();
+        assert_eq!(key_of(&db, &row(9)), "mid:b@x");
+        let me = Address::from_email("me@example.com");
+        db.record_local_sent(ACC, me.clone(), Vec::new(), "x", "y", None, None).unwrap();
+        db.record_local_sent(ACC, me, Vec::new(), "x", "y", None, None).unwrap();
+    }
+
+    #[test]
+    fn fresh_db_reaches_latest_schema() {
+        let tmp = TempDir::new("fresh");
+        let db = tmp.db();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.last().unwrap().0);
+        assert!(db.load_threads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn timestamps_are_formatted_at_load() {
+        let tmp = TempDir::new("ts");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 20)).unwrap();
+        db.upsert_parsed_email(&inbox(2, &[("Message-ID", "<b@x>"), ("In-Reply-To", "<a@x>")], 26))
+            .unwrap();
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
+        let now = jiff::civil::date(2026, 11, 26)
+            .at(18, 0, 0, 0)
+            .to_zoned(tz)
+            .unwrap();
+        let threads = db.load_threads_at(&now).unwrap();
+        let t = &threads[0];
+        // 10:00 UTC is 12:00 at +02:00.
+        assert_eq!(t.last_timestamp, "12:00");
+        assert_eq!(t.messages[0].timestamp, "Fri 12:00");
+        assert_eq!(t.messages[1].timestamp, "12:00");
+    }
+
+    #[test]
+    fn downloads_never_overwrite() {
+        let tmp = TempDir::new("dl");
+        let a = write_new_file(&tmp.0, "report.pdf", b"1").unwrap();
+        let b = write_new_file(&tmp.0, "report.pdf", b"2").unwrap();
+        let c = write_new_file(&tmp.0, "report.pdf", b"3").unwrap();
+        let d = write_new_file(&tmp.0, "README", b"4").unwrap();
+        let e = write_new_file(&tmp.0, "README", b"5").unwrap();
+        assert_eq!(a.file_name().unwrap(), "report.pdf");
+        assert_eq!(b.file_name().unwrap(), "report (1).pdf");
+        assert_eq!(c.file_name().unwrap(), "report (2).pdf");
+        assert_eq!(d.file_name().unwrap(), "README");
+        assert_eq!(e.file_name().unwrap(), "README (1)");
+        assert_eq!(std::fs::read(&a).unwrap(), b"1");
+        assert_eq!(sanitize_filename(".."), "attachment.bin");
+        assert_eq!(sanitize_filename("a b/c.txt"), "a_b_c.txt");
+    }
+
+    #[test]
+    fn download_dir_resolution() {
+        let tmp = TempDir::new("xdg");
+        let home = tmp.0.join("home");
+        let config = tmp.0.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+
+        // No env, no user-dirs: $HOME/Downloads.
+        assert_eq!(
+            resolve_download_dir(None, Some(home.clone()), Some(config.clone())),
+            home.join("Downloads")
+        );
+        // user-dirs.dirs entry, with $HOME expansion.
+        std::fs::write(
+            config.join("user-dirs.dirs"),
+            "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Herunterladen\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_download_dir(None, Some(home.clone()), Some(config.clone())),
+            home.join("Herunterladen")
+        );
+        // The environment wins.
+        assert_eq!(
+            resolve_download_dir(
+                Some(OsString::from("/srv/dl")),
+                Some(home.clone()),
+                Some(config.clone())
+            ),
+            PathBuf::from("/srv/dl")
+        );
+        // Relative values are ignored.
+        assert_eq!(
+            resolve_download_dir(Some(OsString::from("dl")), Some(home.clone()), None),
+            home.join("Downloads")
+        );
+    }
 }
