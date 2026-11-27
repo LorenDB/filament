@@ -281,38 +281,77 @@ impl MailDb {
             let Some(old_id) = row_id_for_uid(&tx, account_id, src_mailbox, src_uid)? else {
                 continue;
             };
-            let new_id = message_row_id(account_id, dest_mailbox, dest_uid);
-            let dest_taken = row_id_for_uid(&tx, account_id, dest_mailbox, dest_uid)?.is_some()
-                || (new_id != old_id
-                    && tx
-                        .query_row(
-                            "SELECT 1 FROM messages WHERE id = ?1",
-                            params![new_id],
-                            |_| Ok(()),
-                        )
-                        .optional()?
-                        .is_some());
-            if dest_taken {
-                delete_rows_by_id(&tx, std::slice::from_ref(&old_id))?;
-            } else {
-                tx.execute(
-                    "UPDATE messages SET id = ?1, imap_mailbox = ?2, imap_uid = ?3 WHERE id = ?4",
-                    params![new_id, dest_mailbox, dest_uid as i64, old_id],
-                )?;
-                tx.execute(
-                    "UPDATE messages_fts SET msg_id = ?1 WHERE msg_id = ?2",
-                    params![new_id, old_id],
-                )?;
-                tx.execute(
-                    "UPDATE attachments_blob SET message_id = ?1 WHERE message_id = ?2",
-                    params![new_id, old_id],
-                )?;
-            }
+            rehome_row(&tx, &old_id, account_id, dest_mailbox, dest_uid)?;
             handled += 1;
         }
         tx.commit()?;
         Ok(handled)
     }
+
+    /// Ties a locally recorded message (e.g. the Sent copy written by
+    /// `record_local_sent`, which has no server UID) to the server copy at
+    /// `mailbox`/`uid`, so the next sync does not download a duplicate.
+    /// Returns false when no row with `local_id` exists.
+    pub fn bind_local_row_to_server(
+        &mut self,
+        local_id: &str,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> anyhow::Result<bool> {
+        let tx = self.conn.transaction()?;
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM messages WHERE id = ?1 AND account_id = ?2",
+                params![local_id, account_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if exists {
+            rehome_row(&tx, local_id, account_id, mailbox, uid)?;
+        }
+        tx.commit()?;
+        Ok(exists)
+    }
+}
+
+/// Points row `old_id` at `dest_mailbox`/`dest_uid` (new row id, FTS and
+/// attachment keys follow). If the destination row already exists (a sync
+/// got there first), the stale row is dropped instead.
+fn rehome_row(
+    tx: &Transaction<'_>,
+    old_id: &str,
+    account_id: &str,
+    dest_mailbox: &str,
+    dest_uid: u32,
+) -> anyhow::Result<()> {
+    let new_id = message_row_id(account_id, dest_mailbox, dest_uid);
+    if new_id == old_id {
+        return Ok(());
+    }
+    let dest_taken = row_id_for_uid(tx, account_id, dest_mailbox, dest_uid)?.is_some()
+        || tx
+            .query_row("SELECT 1 FROM messages WHERE id = ?1", params![new_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+    if dest_taken {
+        delete_rows_by_id(tx, &[old_id.to_string()])?;
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE messages SET id = ?1, imap_mailbox = ?2, imap_uid = ?3 WHERE id = ?4",
+        params![new_id, dest_mailbox, dest_uid as i64, old_id],
+    )?;
+    tx.execute(
+        "UPDATE messages_fts SET msg_id = ?1 WHERE msg_id = ?2",
+        params![new_id, old_id],
+    )?;
+    tx.execute(
+        "UPDATE attachments_blob SET message_id = ?1 WHERE message_id = ?2",
+        params![new_id, old_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -523,5 +562,26 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages WHERE id = ?1", &new_id), 1);
+    }
+
+    #[test]
+    fn bind_local_sent_row_to_appended_uid() {
+        let mut t = temp_db();
+        let local_id = t
+            .db
+            .record_local_sent(
+                "a",
+                crate::model::Address::from_email("me@example.com"),
+                vec![crate::model::Address::from_email("b@example.com")],
+                "Hi",
+                "body",
+                None,
+            )
+            .unwrap();
+        assert!(t.db.bind_local_row_to_server(&local_id, "a", "Sent", 77).unwrap());
+        assert_eq!(t.db.local_uids("a", "Sent").unwrap(), vec![77]);
+        assert!(!t.db.bind_local_row_to_server(&local_id, "a", "Sent", 78).unwrap());
+        let new_id = message_row_id("a", "Sent", 77);
+        assert_eq!(count(&t.db, "SELECT COUNT(*) FROM messages_fts WHERE msg_id = ?1", &new_id), 1);
     }
 }

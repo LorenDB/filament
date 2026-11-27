@@ -817,8 +817,9 @@ pub fn store_flags(
 pub struct MoveOutcome {
     /// Destination mailbox, when messages were moved/copied.
     pub dest: Option<String>,
-    /// Source→destination UID pairs from COPYUID (UIDPLUS servers).
-    pub copyuid: Option<Vec<(u32, u32)>>,
+    /// COPYUID response (UIDPLUS servers): destination UIDVALIDITY and
+    /// source→destination UID pairs.
+    pub copyuid: Option<CopyUid>,
     /// Messages are left flagged `\Deleted` (not expunged) because this many
     /// other messages were `\Deleted` too and the server lacks UIDPLUS.
     pub expunge_skipped_for_foreign: Option<usize>,
@@ -842,12 +843,12 @@ pub fn move_selected_uids(
         let (data, _) = session
             .run(format!("UID MOVE {set} {quoted}"))
             .with_context(|| format!("moving messages to {dest}"))?;
-        outcome.copyuid = parse_copyuid(&data).map(|c| c.mapping);
+        outcome.copyuid = parse_copyuid(&data);
     } else {
         let (data, _) = session
             .run(format!("UID COPY {set} {quoted}"))
             .with_context(|| format!("copying messages to {dest}"))?;
-        outcome.copyuid = parse_copyuid(&data).map(|c| c.mapping);
+        outcome.copyuid = parse_copyuid(&data);
         outcome.expunge_skipped_for_foreign = delete_and_expunge_ours(session, caps, uids)?;
     }
     Ok(outcome)
@@ -867,12 +868,14 @@ pub fn delete_selected_uids(
 }
 
 /// IMAP APPENDs a formatted message to `mailbox` with the given flags.
+/// Returns `(uidvalidity, uid)` of the new message when the server reports
+/// APPENDUID (UIDPLUS).
 pub fn append_message(
     session: &mut Session<Connection>,
     mailbox: &str,
     raw: &[u8],
     seen: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<(u32, u32)>> {
     if mailbox.contains(['\r', '\n']) {
         anyhow::bail!("invalid mailbox name {mailbox:?}");
     }
@@ -882,9 +885,18 @@ pub fn append_message(
     if seen {
         cmd.flag(Flag::Seen);
     }
-    cmd.finish()
+    let appended = cmd
+        .finish()
         .with_context(|| format!("appending message to {mailbox}"))?;
-    Ok(())
+    let uid = appended
+        .uids
+        .as_deref()
+        .and_then(|members| match members {
+            [imap_proto::UidSetMember::Uid(uid)] => Some(*uid),
+            [imap_proto::UidSetMember::UidRange(r)] if r.start() == r.end() => Some(*r.start()),
+            _ => None,
+        });
+    Ok(appended.uid_validity.zip(uid))
 }
 
 fn guess_content_type(path: &std::path::Path) -> ContentType {

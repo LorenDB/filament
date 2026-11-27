@@ -1,6 +1,7 @@
 pub mod config;
 pub mod html_preview;
 pub mod imap_smtp;
+pub mod imap_worker;
 pub mod mime;
 pub mod mock;
 pub mod model;
@@ -17,6 +18,7 @@ pub use model::{
     FolderSelection, MailStore, MailboxInfo, Message, MessageCopy, ProviderKind, Thread,
     format_list_timestamp, format_message_timestamp,
 };
+pub use imap_worker::{EventSink, ImapCommand, ImapWorker, WorkerEvent};
 pub use provider::{MailProvider, SendDraft, SyncEvent};
 pub use storage::MailDb;
 pub use sync_state::{MailboxSyncState, ServerFlags, UidValidityCheck};
