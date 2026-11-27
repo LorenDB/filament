@@ -1,6 +1,6 @@
 use keyring::v1::{Entry, Error};
 
-const SERVICE_NAME: &str = "filamentmail";
+pub(crate) const SERVICE_NAME: &str = "filamentmail";
 
 /// Stores an account password or app password in the OS keyring
 /// (Secret Service / KWallet on Linux, Keychain on macOS, Credential Manager on Windows).

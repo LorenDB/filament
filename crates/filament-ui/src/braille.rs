@@ -468,24 +468,34 @@ fn paint_field(
     let colors = lit_colors(&theme);
     let dot = px(geom.dot as f32 / scale);
     if let Some((_, dots)) = &cache.lit {
-        for d in dots {
-            window.paint_quad(fill(
-                Bounds {
-                    origin: point(
-                        px((ox + d.x as f32) / scale),
-                        px((oy + d.y as f32) / scale),
-                    ),
-                    size: size(dot, dot),
-                },
-                colors[d.level as usize],
-            ));
+        if dots.is_empty() {
+            return;
         }
+        // Lit dots do not overlap. Painted individually, each quad is inserted into
+        // GPUI's bounds tree to pick a draw order, and that walk is superlinear in the
+        // dot count, so a maximized field stalls the UI thread every frame. One layer
+        // gives them a shared order and the tree is touched once.
+        window.paint_layer(bounds, |window| {
+            for d in dots {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(
+                            px((ox + d.x as f32) / scale),
+                            px((oy + d.y as f32) / scale),
+                        ),
+                        size: size(dot, dot),
+                    },
+                    colors[d.level as usize],
+                ));
+            }
+        });
     }
 }
 
 /// Interactive Bayer-dithered Braille dot field. The resting grid is one cached texture;
-/// lit dots are device-pixel-aligned quads. The animation timer only runs while the field
-/// is active, animated and has something moving; Static and Off modes never wake it.
+/// lit dots are device-pixel-aligned quads painted in a single layer (see `paint_field`).
+/// The animation timer only runs while the field is active, animated and has something
+/// moving; Static and Off modes never wake it.
 pub struct BrailleField {
     pub theme_mode: ThemeMode,
     pub pattern: BraillePattern,
@@ -877,23 +887,35 @@ mod tests {
         }
     }
 
-    /// CPU cost of one animated frame's lit-dot pass (the paint-quad submission itself is
-    /// GPU-side). Run with `cargo test -p filament-ui --release -- --ignored --nocapture`.
+    /// CPU cost of one animated frame's lit-dot pass (quad submission is a single layer;
+    /// see `paint_field`). Run with
+    /// `cargo test -p filament-ui --release -- --ignored --nocapture measure_lit_dot_pass`.
     #[test]
     #[ignore]
     fn measure_lit_dot_pass() {
-        for (w, h, scale) in [(1280.0_f32, 800.0_f32, 1.0_f32), (1920.0, 1080.0, 2.0)] {
+        for (w, h, scale) in [
+            (1280.0_f32, 800.0_f32, 1.0_f32),
+            (1920.0, 1080.0, 1.0),
+            (2560.0, 1440.0, 1.0),
+            (1920.0, 1080.0, 2.0),
+        ] {
             let g = DeviceGeometry::for_scale(scale);
             let (bw, bh) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
-            let frame = frame_with_lens(w * 0.5, h * 0.5);
+            let mut frame = frame_with_lens(w * 0.5, h * 0.5);
+            frame.pattern = BraillePattern::Drift;
+            frame.mask = BrailleMask::Center;
+            frame.t = 12.0;
             let mut dots = Vec::new();
-            let n = 200;
+            let n = 30;
             let t0 = std::time::Instant::now();
             for _ in 0..n {
                 frame.lit_dots(w, h, scale, g, bw, bh, &mut dots);
             }
             let per = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            println!("{w}x{h} @{scale}x: {per:.3} ms/frame, {} lit dots", dots.len());
+            println!(
+                "{w}x{h} @{scale}x: {per:.3} ms/frame, {} lit dots",
+                dots.len()
+            );
         }
     }
 

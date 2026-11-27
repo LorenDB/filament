@@ -1,6 +1,10 @@
-use crate::tokens::{FONT_BRAILLE, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
+use crate::icons::{ICON_SIZE, Icon, fl_icon};
+use crate::tokens::{
+    BRACKET_LEN, FONT_BRAILLE, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
+};
 use gpui::{
-    AnyElement, Div, Hsla, SharedString, Stateful, div, prelude::*, px,
+    AnyElement, AnyView, App, Bounds, Context, Div, Hsla, Pixels, Render, SharedString, Stateful,
+    Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 /// Line height of a button label. Leading elements (icons, the Braille spinner) use the
@@ -32,89 +36,45 @@ pub enum NoticeKind {
     Error,
 }
 
-/// Adds Filament's 10px x 1px crop-mark corner brackets to a `relative()` panel.
+/// Adds Filament's 10px x 1px crop-mark corner brackets to a panel, just inside its border.
 /// Resting brackets are `line2`; focused brackets are `sig`; hovered brackets are `ink`.
+///
+/// The arms are painted from one canvas's bounds rather than laid out as eight
+/// `bottom: 0` / `right: 0` children. GPUI rounds a child's position relative to its
+/// parent but its size against the running total, so in a panel with a fractional
+/// height (wrapped text, a centred dialog) a 1px arm laid out at the bottom can land
+/// on the border row, which GPUI paints over the children.
 pub fn with_crop_brackets(panel: Div, bracket_color: Hsla) -> Div {
-    let arm = px(10.0);
+    panel.relative().child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for arm in crop_bracket_arms(bounds) {
+                    window.paint_quad(fill(arm, bracket_color));
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+/// The eight arms of the corner brackets inside `b` (the panel's padding box).
+fn crop_bracket_arms(b: Bounds<Pixels>) -> [Bounds<Pixels>; 8] {
+    let arm = px(BRACKET_LEN).min(b.size.width).min(b.size.height);
     let t = px(1.0);
-    panel
-        .relative()
-        // Top-left
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .w(arm)
-                .h(t)
-                .bg(bracket_color),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .w(t)
-                .h(arm)
-                .bg(bracket_color),
-        )
-        // Top-right
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .w(arm)
-                .h(t)
-                .bg(bracket_color),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .w(t)
-                .h(arm)
-                .bg(bracket_color),
-        )
-        // Bottom-left
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w(arm)
-                .h(t)
-                .bg(bracket_color),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w(t)
-                .h(arm)
-                .bg(bracket_color),
-        )
-        // Bottom-right
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .right_0()
-                .w(arm)
-                .h(t)
-                .bg(bracket_color),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .right_0()
-                .w(t)
-                .h(arm)
-                .bg(bracket_color),
-        )
+    let (l, r, top, bot) = (b.left(), b.right(), b.top(), b.bottom());
+    let rect = |x, y, w, h| Bounds::new(point(x, y), size(w, h));
+    [
+        rect(l, top, arm, t),
+        rect(l, top, t, arm),
+        rect(r - arm, top, arm, t),
+        rect(r - t, top, t, arm),
+        rect(l, bot - t, arm, t),
+        rect(l, bot - arm, t, arm),
+        rect(r - arm, bot - t, arm, t),
+        rect(r - t, bot - arm, t, arm),
+    ]
 }
 
 /// Basic Filament Panel (`surf` fill, 1px `line` border, `radius-0`, optional crop-mark brackets).
@@ -134,7 +94,7 @@ pub fn fl_kbd(key: impl Into<SharedString>, theme: &FilamentTheme) -> Div {
         .py(px(2.0))
         .bg(theme.surf)
         .border_1()
-        .border_color(theme.line2)
+        .border_color(theme.line)
         .text_color(theme.mute)
         .text_size(px(12.0))
         .line_height(px(14.0))
@@ -193,33 +153,18 @@ pub fn fl_spinner(frame: usize, line_height: f32, theme: &FilamentTheme) -> Div 
         .child(glyph)
 }
 
-pub fn fl_button(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    kbd_hint: Option<&'static str>,
-    variant: ButtonVariant,
-    theme: &FilamentTheme,
-) -> Stateful<Div> {
-    fl_button_with_leading(id, None, label, kbd_hint, variant, theme)
-}
-
-/// `fl_button` with an optional leading element (an icon or `fl_spinner`) drawn in its own
-/// box before the label. Give the leading element `BUTTON_LINE_HEIGHT` as its height.
-pub fn fl_button_with_leading(
-    id: impl Into<gpui::ElementId>,
-    leading: Option<AnyElement>,
-    label: impl Into<SharedString>,
-    kbd_hint: Option<&'static str>,
-    variant: ButtonVariant,
-    theme: &FilamentTheme,
-) -> Stateful<Div> {
-    let (bg, fg, border, hover_bg, hover_border) = match variant {
+/// (fill, text, border, hover fill, hover border) for a button variant.
+///
+/// Outlined buttons rest on `line` and step up to `line2` on hover, the same gray as
+/// inputs and panels, so a row of buttons never flashes an `ink` outline.
+fn button_variant_colors(variant: ButtonVariant, theme: &FilamentTheme) -> (Hsla, Hsla, Hsla, Hsla, Hsla) {
+    match variant {
         ButtonVariant::Secondary => (
             gpui::transparent_black(),
             theme.ink,
-            theme.line2,
+            theme.line,
             theme.hover,
-            theme.ink,
+            theme.line2,
         ),
         ButtonVariant::Primary => (
             theme.ink,
@@ -242,7 +187,139 @@ pub fn fl_button_with_leading(
             theme.hover,
             theme.line,
         ),
-    };
+    }
+}
+
+struct FlTooltip {
+    label: SharedString,
+    kbd: Option<&'static str>,
+    theme: FilamentTheme,
+}
+
+impl Render for FlTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut tip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SPACE_8))
+            .px(px(SPACE_8))
+            .py(px(SPACE_4))
+            .bg(self.theme.surf)
+            .border_1()
+            .border_color(self.theme.line)
+            .text_color(self.theme.ink)
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .whitespace_nowrap()
+            .child(self.label.clone());
+
+        if let Some(kbd) = self.kbd {
+            tip = tip.child(fl_kbd(kbd, &self.theme));
+        }
+
+        tip
+    }
+}
+
+/// Builds a Filament-themed tooltip view showing an action label and optional keyboard shortcut.
+pub fn fl_tooltip(
+    label: impl Into<SharedString>,
+    kbd: Option<&'static str>,
+    theme: &FilamentTheme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    let theme = *theme;
+    move |_window: &mut Window, cx: &mut App| {
+        let label = label.clone();
+        cx.new(move |_| FlTooltip { label, kbd, theme }).into()
+    }
+}
+
+pub fn fl_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    kbd_hint: Option<&'static str>,
+    variant: ButtonVariant,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    fl_button_with_leading(id, None, label, kbd_hint, variant, theme)
+}
+
+/// `fl_button` with a custom Filament vector icon leading the label.
+pub fn fl_button_with_icon(
+    id: impl Into<gpui::ElementId>,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    kbd_hint: Option<&'static str>,
+    variant: ButtonVariant,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    let (_, fg, _, _, _) = button_variant_colors(variant, theme);
+    fl_button_with_leading(
+        id,
+        Some(fl_icon(icon, ICON_SIZE, fg)),
+        label,
+        kbd_hint,
+        variant,
+        theme,
+    )
+}
+
+/// Compact square icon-only button with a Filament tooltip showing the action label and shortcut.
+pub fn fl_icon_button(
+    id: impl Into<gpui::ElementId>,
+    icon: Icon,
+    tooltip_label: impl Into<SharedString>,
+    tooltip_kbd: Option<&'static str>,
+    variant: ButtonVariant,
+    icon_color: Option<Hsla>,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    fl_icon_button_untipped(id, icon, variant, icon_color, theme)
+        .tooltip(fl_tooltip(tooltip_label, tooltip_kbd, theme))
+}
+
+/// `fl_icon_button` without its tooltip, for a caller that attaches one itself (and
+/// can leave it off, e.g. while the button's context menu is open over it).
+pub fn fl_icon_button_untipped(
+    id: impl Into<gpui::ElementId>,
+    icon: Icon,
+    variant: ButtonVariant,
+    icon_color: Option<Hsla>,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    let (bg, fg, border, hover_bg, hover_border) = button_variant_colors(variant, theme);
+    let color = icon_color.unwrap_or(fg);
+
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .w(px(32.0))
+        .h(px(32.0))
+        .bg(bg)
+        .text_color(color)
+        .border_1()
+        .border_color(border)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .child(fl_icon(icon, ICON_SIZE, color))
+}
+
+/// `fl_button` with an optional leading element (an icon or `fl_spinner`) drawn in its own
+/// box before the label. Give the leading element `BUTTON_LINE_HEIGHT` as its height.
+pub fn fl_button_with_leading(
+    id: impl Into<gpui::ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    kbd_hint: Option<&'static str>,
+    variant: ButtonVariant,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    let (bg, fg, border, hover_bg, hover_border) = button_variant_colors(variant, theme);
 
     let mut btn = div()
         .id(id)
@@ -270,7 +347,7 @@ pub fn fl_button_with_leading(
         let hint_border = match variant {
             ButtonVariant::Signal => theme.on_sig.opacity(0.45),
             ButtonVariant::Primary => theme.bg.opacity(0.45),
-            _ => theme.line2,
+            _ => theme.line,
         };
         let hint_fg = match variant {
             ButtonVariant::Signal => theme.on_sig,
@@ -305,7 +382,7 @@ pub fn fl_notice(
         NoticeKind::Error => theme.sig,
     };
     let border_color = match kind {
-        NoticeKind::Info => theme.line2,
+        NoticeKind::Info => theme.line,
         NoticeKind::Error => theme.sig,
     };
 
@@ -364,4 +441,26 @@ pub fn fl_divider_h(theme: &FilamentTheme) -> Div {
 
 pub fn fl_divider_v(theme: &FilamentTheme) -> Div {
     div().h_full().w(px(1.0)).bg(theme.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_bracket_arms_hug_every_corner_inside_the_box() {
+        let b = Bounds::new(point(px(10.0), px(20.0)), size(px(300.0), px(200.0)));
+        let arms = crop_bracket_arms(b);
+        for arm in arms {
+            assert!(arm.left() >= b.left() && arm.right() <= b.right(), "{arm:?}");
+            assert!(arm.top() >= b.top() && arm.bottom() <= b.bottom(), "{arm:?}");
+        }
+        // The bottom horizontal arms sit on the last row of the box, flush with the
+        // ends of the vertical arms, not one row lower on the panel border.
+        assert_eq!(arms[4].bottom(), b.bottom());
+        assert_eq!(arms[5].bottom(), b.bottom());
+        assert_eq!(arms[6].bottom(), b.bottom());
+        assert_eq!(arms[7].bottom(), b.bottom());
+        assert_eq!(arms[6].right(), b.right());
+    }
 }

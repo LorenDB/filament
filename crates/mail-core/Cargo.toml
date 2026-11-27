@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+getrandom = "0.2"
 imap.workspace = true
 imap-proto = "0.16"
 jiff = "0.2.43"
@@ -16,5 +18,8 @@ native-tls = "0.2"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+socket2 = "0.6.5"
 thiserror.workspace = true
 toml.workspace = true
+ureq.workspace = true

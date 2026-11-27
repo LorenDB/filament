@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" version="1.2" baseProfile="tiny">
+  <title>Filament Mail</title>
+  <!-- 24px drawing on the pixel grid. The full design is filamentmail.svg. -->
+  <rect x="1" y="1" width="22" height="22" rx="5" ry="5" fill="#111214"/>
+  <rect x="1.5" y="1.5" width="21" height="21" rx="4.5" ry="4.5" fill="none" stroke="#3a3d43" stroke-width="1"/>
+  <polyline points="6.0,8.0 12.0,13.0 18.0,8.0" fill="none" stroke="#ff5b37" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter"/>
+  <rect x="11" y="12" width="2" height="2" fill="#ff5b37"/>
+  <rect x="5" y="7" width="14" height="10" fill="none" stroke="#ecebe7" stroke-width="2" stroke-linejoin="miter"/>
+</svg>

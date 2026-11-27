@@ -39,6 +39,9 @@ impl MailDb {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // Syncs, the IMAP worker, scrollback and the UI each hold a connection;
+        // wait out another writer instead of failing with "database is locked".
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -278,6 +281,48 @@ impl MailDb {
             .flat_map(|group| group.iter())
             .filter_map(|copy| imap_ref(account_id, copy))
             .collect())
+    }
+
+    /// Marks every message of these threads read, leaving flags alone. Returns
+    /// the IMAP refs of the copies that were unread.
+    pub fn mark_threads_read(
+        &self,
+        thread_ids: &[String],
+    ) -> anyhow::Result<Vec<(String, String, u32)>> {
+        let mut refs = Vec::new();
+        let mut select = self.conn.prepare(
+            "SELECT imap_mailbox, imap_uid FROM messages
+             WHERE account_id = ?1 AND thread_key = ?2 AND unread = 1",
+        )?;
+        for thread_id in thread_ids {
+            let Some((account_id, thread_key)) = thread_id.split_once("::") else {
+                continue;
+            };
+            let rows = select.query_map(params![account_id, thread_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (mailbox, uid) = row?;
+                if let (false, Ok(uid @ 1..)) = (mailbox.is_empty(), u32::try_from(uid)) {
+                    refs.push((account_id.to_string(), mailbox, uid));
+                }
+            }
+            self.conn.execute(
+                "UPDATE messages SET unread = 0
+                 WHERE account_id = ?1 AND thread_key = ?2 AND unread = 1",
+                params![account_id, thread_key],
+            )?;
+        }
+        Ok(refs)
+    }
+
+    /// Marks every cached message in `mailbox` read. Returns how many changed.
+    pub fn mark_mailbox_read(&self, account_id: &str, mailbox: &str) -> anyhow::Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET unread = 0
+             WHERE account_id = ?1 AND imap_mailbox = ?2 AND unread = 1",
+            params![account_id, mailbox],
+        )?)
     }
 
     /// Moves (or, from Trash, permanently deletes) the messages of a thread
@@ -711,6 +756,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (1, "reply-to, full references and reference index", migrate_v1_headers),
     (2, "attachment parts keyed by part index, with content-id", migrate_v2_attachment_parts),
     (3, "re-key threads from Message-ID / References", migrate_v3_rekey_threads),
+    (4, "messages in user folders are not archived", migrate_v4_custom_folders),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -733,6 +779,23 @@ fn table_exists(tx: &Transaction<'_>, table: &str) -> anyhow::Result<bool> {
         )
         .optional()?
         .is_some())
+}
+
+/// Messages synced from user folders used to be stored with the `archive`
+/// role, so the Archive view listed every filed message. Relabel the rows in
+/// mailboxes that have no role on the server. Rows still waiting for a move
+/// (role `archive` in INBOX, say) are left alone.
+fn migrate_v4_custom_folders(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE messages SET folder = 'custom'
+         WHERE folder = 'archive'
+           AND EXISTS (SELECT 1 FROM mailboxes mb
+                       WHERE mb.account_id = messages.account_id
+                         AND mb.name = messages.imap_mailbox
+                         AND mb.role IS NULL)",
+        [],
+    )?;
+    Ok(())
 }
 
 fn migrate_v1_headers(tx: &Transaction<'_>) -> anyhow::Result<()> {
@@ -1730,6 +1793,92 @@ mod tests {
     }
 
     #[test]
+    fn mark_threads_read_returns_unread_copies_and_keeps_flags() {
+        let tmp = TempDir::new("markread");
+        let mut db = tmp.db();
+        let a = [("Message-ID", "<a@x>"), ("Subject", "One")];
+        db.upsert_parsed_email(&inbox(1, &a, 1)).unwrap();
+        db.upsert_parsed_email(&mail("[Gmail]/All Mail", FolderRole::Archive, 50, &a, 1))
+            .unwrap();
+        db.upsert_parsed_email(&inbox(2, &[("Message-ID", "<b@x>"), ("Subject", "Two")], 2))
+            .unwrap();
+        let one = db
+            .load_threads()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.subject == "One")
+            .unwrap();
+        db.update_thread_flags(&one.id, true, true).unwrap();
+
+        let mut refs = db.mark_threads_read(std::slice::from_ref(&one.id)).unwrap();
+        refs.sort();
+        assert_eq!(
+            refs,
+            vec![
+                (ACC.to_string(), "INBOX".to_string(), 1),
+                (ACC.to_string(), "[Gmail]/All Mail".to_string(), 50),
+            ]
+        );
+        let threads = db.load_threads().unwrap();
+        let one = threads.iter().find(|t| t.subject == "One").unwrap();
+        assert!(!one.unread);
+        assert!(one.flagged, "flags are left alone");
+        assert!(threads.iter().find(|t| t.subject == "Two").unwrap().unread);
+        // Already read: nothing to push.
+        assert!(db.mark_threads_read(std::slice::from_ref(&one.id)).unwrap().is_empty());
+
+        assert_eq!(db.mark_mailbox_read(ACC, "INBOX").unwrap(), 1);
+        assert!(db.load_threads().unwrap().iter().all(|t| !t.unread));
+    }
+
+    #[test]
+    fn user_folder_messages_are_not_archived() {
+        let tmp = TempDir::new("custom");
+        let mut db = tmp.db();
+        let mbox = |name: &str, role: Option<FolderRole>| MailboxInfo {
+            account_id: ACC.to_string(),
+            name: name.to_string(),
+            delimiter: Some("/".to_string()),
+            role,
+            unread_count: 0,
+        };
+        db.replace_account_mailboxes(
+            ACC,
+            &[mbox("INBOX", Some(FolderRole::Inbox)), mbox("Archive", Some(FolderRole::Archive)), mbox("Receipts", None)],
+        )
+        .unwrap();
+        // How rows used to be stored: user folders under the archive role.
+        db.upsert_parsed_email(&mail("Receipts", FolderRole::Archive, 1, &[("Message-ID", "<r@x>"), ("Subject", "Receipt")], 1))
+            .unwrap();
+        db.upsert_parsed_email(&mail("Archive", FolderRole::Archive, 2, &[("Message-ID", "<a@x>"), ("Subject", "Old")], 2))
+            .unwrap();
+        // Archived from the Inbox, server move still pending.
+        db.upsert_parsed_email(&mail("INBOX", FolderRole::Archive, 3, &[("Message-ID", "<p@x>"), ("Subject", "Pending")], 3))
+            .unwrap();
+
+        let tx = db.conn.unchecked_transaction().unwrap();
+        migrate_v4_custom_folders(&tx).unwrap();
+        tx.commit().unwrap();
+
+        let threads = db.load_threads().unwrap();
+        let by_subject = |s: &str| threads.iter().find(|t| t.subject == s).unwrap();
+        let receipt = by_subject("Receipt");
+        assert_eq!(receipt.messages[0].folder, FolderRole::Custom);
+        assert!(!receipt.in_folder(FolderRole::Archive));
+        assert!(receipt.in_mailbox("Receipts"));
+        assert!(by_subject("Old").in_folder(FolderRole::Archive));
+        assert!(by_subject("Pending").in_folder(FolderRole::Archive));
+
+        // New syncs store user folders as Custom directly.
+        db.upsert_parsed_email(&mail("Receipts", FolderRole::Custom, 4, &[("Message-ID", "<n@x>"), ("Subject", "New receipt")], 4))
+            .unwrap();
+        let threads = db.load_threads().unwrap();
+        let fresh = threads.iter().find(|t| t.subject == "New receipt").unwrap();
+        assert!(!fresh.in_folder(FolderRole::Archive));
+        assert!(fresh.in_mailbox("Receipts"));
+    }
+
+    #[test]
     fn copies_are_deduplicated_and_threads_belong_to_every_folder() {
         let tmp = TempDir::new("copies");
         let mut db = tmp.db();
@@ -2026,7 +2175,7 @@ PDF\r\n\
         }
 
         let db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
         let count: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
@@ -2082,7 +2231,7 @@ PDF\r\n\
 
         // Idempotent: reopening changes nothing.
         let mut db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), 4);
         assert_eq!(key_of(&db, "local:acc:350"), "mid:a@x");
         assert_eq!(db.load_threads().unwrap().len(), 4);
 

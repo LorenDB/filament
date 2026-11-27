@@ -1,0 +1,55 @@
+# Builds Filament Mail inside org.freedesktop.Sdk//26.08 so the binary links
+# the runtime's libraries (libssl.so.3, libxcb, libxkbcommon), not the host's.
+# FlatPark does not accept this manifest: it installs the tarball produced by
+# packaging/flatpak/make-tarball.sh. See packaging/flatpark/.
+id: dev.lorendb.FilamentMail
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+command: filament-app
+separate-locales: false
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm23
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # GPUI draws with Vulkan.
+  - --device=dri
+  # IMAP, SMTP, and OAuth loopback.
+  - --share=network
+  # The keyring crate talks to Secret Service. It has no portal backend.
+  - --talk-name=org.freedesktop.secrets
+build-options:
+  no-debuginfo: true
+  strip: true
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm23/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm23/lib
+  env:
+    CARGO_HOME: /run/build/filamentmail/cargo
+    CARGO_NET_OFFLINE: "true"
+    LIBCLANG_PATH: /usr/lib/sdk/llvm23/lib
+    OPENSSL_NO_VENDOR: "1"
+modules:
+  - name: filamentmail
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
+      - cargo --offline build --release --locked -p filament-app
+      - strip --strip-unneeded target/release/filament-app
+      - install -Dm755 target/release/filament-app ${FLATPAK_DEST}/bin/filament-app
+      - install -Dm644 assets/dev.lorendb.FilamentMail.desktop ${FLATPAK_DEST}/share/applications/dev.lorendb.FilamentMail.desktop
+      - install -Dm644 assets/dev.lorendb.FilamentMail.metainfo.xml ${FLATPAK_DEST}/share/metainfo/dev.lorendb.FilamentMail.metainfo.xml
+      - install -Dm644 assets/icons/filamentmail.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 assets/icons/filamentmail-16.svg ${FLATPAK_DEST}/share/icons/hicolor/16x16/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 assets/icons/filamentmail-22.svg ${FLATPAK_DEST}/share/icons/hicolor/22x22/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 assets/icons/filamentmail-24.svg ${FLATPAK_DEST}/share/icons/hicolor/24x24/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 assets/icons/filamentmail-32.svg ${FLATPAK_DEST}/share/icons/hicolor/32x32/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/LICENSE
+      - install -Dm644 patches/xattr/LICENSE-MIT ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-MIT
+      - install -Dm644 patches/xattr/LICENSE-APACHE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-APACHE
+    sources:
+      - type: dir
+        path: stage
+      - cargo-sources.json

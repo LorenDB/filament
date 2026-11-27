@@ -3,3 +3,9 @@
 *.db-wal
 *.db-shm
 .env
+/.flatpak-builder/
+/packaging/flatpak/stage/
+/packaging/flatpak/_build/
+/packaging/flatpak/repo/
+/packaging/flatpark/_local/
+/dist/

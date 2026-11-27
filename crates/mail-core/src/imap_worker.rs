@@ -42,6 +42,10 @@ pub enum ImapCommand {
     },
     /// Permanently delete (expunging only these UIDs).
     Delete { mailbox: String, uids: Vec<u32> },
+    /// Add `\Seen` to these UIDs, leaving `\Flagged` as it is.
+    MarkRead { mailbox: String, uids: Vec<u32> },
+    /// Add `\Seen` to every message in the mailbox, cached or not.
+    MarkAllRead { mailbox: String },
     /// APPEND a sent message to the Sent mailbox with `\Seen`. When the
     /// server reports APPENDUID, the local Sent row `local_row_id` is tied to
     /// the server copy so the next sync does not duplicate it.
@@ -64,6 +68,8 @@ impl ImapCommand {
                 format!("move {} message(s) to {}", uids.len(), target.display_name())
             }
             Self::Delete { uids, .. } => format!("delete {} message(s)", uids.len()),
+            Self::MarkRead { uids, .. } => format!("mark {} message(s) read", uids.len()),
+            Self::MarkAllRead { mailbox } => format!("mark everything in {mailbox} read"),
             Self::AppendSent { .. } => "save a copy to Sent".to_string(),
         }
     }
@@ -82,6 +88,9 @@ pub enum WorkerEvent {
     Warning { account_id: String, detail: String },
     /// Cached rows were rewritten or removed; reload threads from the DB.
     CacheChanged { account_id: String },
+    /// The account's INBOX changed on the server (new mail, flags, expunge);
+    /// from an [`crate::InboxWatcher`]. The cache is untouched: sync to see it.
+    InboxChanged { account_id: String },
 }
 
 /// Callback receiving worker events (called on the worker thread).
@@ -138,9 +147,9 @@ pub struct ImapWorker {
 }
 
 impl ImapWorker {
-    /// Starts the production worker for `cfg`, reading the password from
-    /// the OS keyring on each (re)connect and updating the cache at
-    /// `db_path`.
+    /// Starts the production worker for `cfg`, reading the keyring
+    /// credential (password, or an OAuth2 access token) on each (re)connect
+    /// and updating the cache at `db_path`.
     pub fn spawn(cfg: AccountConfig, db_path: PathBuf, sink: EventSink) -> std::io::Result<Self> {
         let account_id = cfg.id.clone();
         let backend = ImapBackend::new(cfg, db_path);
@@ -413,8 +422,7 @@ impl ImapBackend {
             cfg,
             db_path,
             Box::new(|cfg: &AccountConfig| {
-                crate::secrets::load_password(&cfg.id)?
-                    .ok_or_else(|| anyhow::anyhow!("password missing in OS keyring"))
+                crate::oauth::load_session_secret(cfg).map_err(|err| anyhow::anyhow!("{err}"))
             }),
         )
     }
@@ -452,7 +460,8 @@ impl ImapBackend {
         Ok(found)
     }
 
-    fn select(&mut self, mailbox: &str) -> anyhow::Result<()> {
+    /// Selects `mailbox` after checking its UIDVALIDITY; returns its message count.
+    fn select(&mut self, mailbox: &str) -> anyhow::Result<u32> {
         let account_id = self.cfg.id.clone();
         if self.db.is_none() {
             self.db = Some(MailDb::open(&self.db_path)?);
@@ -460,8 +469,7 @@ impl ImapBackend {
         let (Some(session), Some(db)) = (self.session.as_mut(), self.db.as_ref()) else {
             anyhow::bail!("not connected");
         };
-        imap_smtp::select_verified(session, db, &account_id, mailbox)?;
-        Ok(())
+        Ok(imap_smtp::select_verified(session, db, &account_id, mailbox)?.exists)
     }
 }
 
@@ -498,6 +506,24 @@ impl WorkerBackend for ImapBackend {
                 let session = self.session.as_mut().expect("connected");
                 imap_smtp::store_flags(session, uids, *unread, *flagged)?;
                 Ok(CommandOutcome::default())
+            }
+            ImapCommand::MarkRead { mailbox, uids } => {
+                self.select(mailbox)?;
+                let session = self.session.as_mut().expect("connected");
+                imap_smtp::add_seen(session, Some(uids))?;
+                Ok(CommandOutcome::default())
+            }
+            ImapCommand::MarkAllRead { mailbox } => {
+                if self.select(mailbox)? == 0 {
+                    return Ok(CommandOutcome::default());
+                }
+                let session = self.session.as_mut().expect("connected");
+                imap_smtp::add_seen(session, None)?;
+                let changed = self.db()?.mark_mailbox_read(&account_id, mailbox)?;
+                Ok(CommandOutcome {
+                    warning: None,
+                    cache_changed: changed > 0,
+                })
             }
             ImapCommand::Delete { mailbox, uids } => {
                 self.select(mailbox)?;

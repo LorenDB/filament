@@ -25,6 +25,11 @@ impl ProviderKind {
             Self::Outlook => "outlook",
         }
     }
+
+    /// Gmail and Outlook accept an OAuth 2.0 browser sign-in and no password.
+    pub fn oauth_only(self) -> bool {
+        matches!(self, Self::Gmail | Self::Outlook)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +73,9 @@ pub enum FolderRole {
     Drafts,
     Archive,
     Trash,
+    /// A mailbox with no special role (a user folder or a provider label). Its
+    /// messages are shown under that folder only, never in Archive.
+    Custom,
 }
 
 impl FolderRole {
@@ -88,6 +96,7 @@ impl FolderRole {
             Self::Drafts => "Drafts",
             Self::Archive => "Archive",
             Self::Trash => "Trash",
+            Self::Custom => "Folder",
         }
     }
 
@@ -99,13 +108,15 @@ impl FolderRole {
             Self::Drafts => "drafts",
             Self::Archive => "archive",
             Self::Trash => "trash",
+            Self::Custom => "custom",
         }
     }
 
     /// Whether this is a "real" location for a message, as opposed to an
-    /// archive-like catch-all (`Archive`, which also covers Gmail's All Mail
-    /// and custom mailboxes). A message with a copy in a primary folder is
-    /// shown there and not in Archive.
+    /// archive-like catch-all (`Archive`, which also covers Gmail's All Mail).
+    /// A message with a copy in a primary folder is shown there and not in
+    /// Archive. `Custom` is neither: a message only in a user folder shows in
+    /// that folder and not in Archive.
     pub fn is_primary_location(self) -> bool {
         matches!(self, Self::Inbox | Self::Sent | Self::Drafts | Self::Trash)
     }
@@ -119,7 +130,8 @@ impl FolderRole {
             Self::Drafts => 2,
             Self::Trash => 3,
             Self::Flagged => 4,
-            Self::Archive => 5,
+            Self::Custom => 5,
+            Self::Archive => 6,
         }
     }
 
@@ -130,6 +142,7 @@ impl FolderRole {
             "drafts" => Self::Drafts,
             "archive" => Self::Archive,
             "trash" => Self::Trash,
+            "custom" => Self::Custom,
             _ => Self::Inbox,
         }
     }
@@ -340,7 +353,12 @@ fn location_in_role(locs: &[(FolderRole, Option<&str>)], role: FolderRole, flagg
         FolderRole::Trash => trashed,
         _ if trashed => false,
         FolderRole::Flagged => flagged,
-        FolderRole::Archive => !locs.iter().any(|(f, _)| f.is_primary_location()),
+        // In the archive mailbox (Gmail: All Mail) and nowhere primary. A copy
+        // only in a user folder is not archived.
+        FolderRole::Archive => {
+            locs.iter().any(|(f, _)| *f == FolderRole::Archive)
+                && !locs.iter().any(|(f, _)| f.is_primary_location())
+        }
         other => locs.iter().any(|(f, _)| *f == other),
     }
 }
@@ -867,6 +885,22 @@ impl MailStore {
         }
         thread.unread = unread;
         Some(unread)
+    }
+
+    /// Marks every message of these threads read. Returns how many threads
+    /// were unread.
+    pub fn mark_threads_read(&mut self, thread_ids: &[String]) -> usize {
+        let mut changed = 0;
+        for id in thread_ids {
+            if let Some(thread) = self.thread_mut(id) {
+                changed += usize::from(thread.unread);
+                for m in &mut thread.messages {
+                    m.unread = false;
+                }
+                thread.unread = false;
+            }
+        }
+        changed
     }
 
     pub fn toggle_flagged(&mut self, thread_id: &str) -> Option<bool> {

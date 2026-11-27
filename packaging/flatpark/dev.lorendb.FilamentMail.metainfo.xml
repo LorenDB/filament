@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Loren Burkholder -->
+<component type="desktop-application">
+  <id>dev.lorendb.FilamentMail</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Filament Mail</name>
+  <summary>Keyboard-first desktop email client</summary>
+  <developer id="dev.lorendb">
+    <name>Loren Burkholder</name>
+  </developer>
+  <launchable type="desktop-id">dev.lorendb.FilamentMail.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#c23211</color>
+    <color type="primary" scheme_preference="dark">#ff5b37</color>
+  </branding>
+  <url type="homepage">https://lorendb.dev</url>
+  <url type="vcs-browser">https://github.com/LorenDB/filamentmail</url>
+  <url type="bugtracker">https://github.com/LorenDB/filamentmail/issues</url>
+  <description>
+    <p>Filament Mail is a keyboard-first desktop email client. It syncs mail over IMAP, sends with SMTP, keeps a local SQLite copy for search, and stores account passwords in the system keyring.</p>
+    <p>Features:</p>
+    <ul>
+      <li>Three-pane reading with keyboard triage, a command palette, and a dark and light theme</li>
+      <li>Compose, reply, and open links in your browser</li>
+      <li>HTML mail rendered in the app, with remote images blocked until you allow them</li>
+      <li>Attachments saved into the app's own Downloads folder</li>
+    </ul>
+    <p>Mail, the database, and settings stay inside the Flatpak sandbox. Account passwords are the exception: they are stored in the desktop keyring (Secret Service or KWallet).</p>
+    <p>This package installs the official Linux build of Filament Mail and runs that binary unmodified.</p>
+  </description>
+  <releases>
+    <release version="0.1.0" date="2026-11-26">
+      <description>
+        <p>First release of Filament Mail.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-cartoon">none</content_attribute>
+    <content_attribute id="violence-fantasy">none</content_attribute>
+    <content_attribute id="violence-realistic">none</content_attribute>
+    <content_attribute id="violence-bloodshed">none</content_attribute>
+    <content_attribute id="violence-sexual">none</content_attribute>
+    <content_attribute id="violence-desecration">none</content_attribute>
+    <content_attribute id="violence-slavery">none</content_attribute>
+    <content_attribute id="violence-worship">none</content_attribute>
+    <content_attribute id="drugs-alcohol">none</content_attribute>
+    <content_attribute id="drugs-narcotics">none</content_attribute>
+    <content_attribute id="drugs-tobacco">none</content_attribute>
+    <content_attribute id="sex-nudity">none</content_attribute>
+    <content_attribute id="sex-themes">none</content_attribute>
+    <content_attribute id="sex-homosexuality">none</content_attribute>
+    <content_attribute id="sex-prostitution">none</content_attribute>
+    <content_attribute id="sex-adultery">none</content_attribute>
+    <content_attribute id="sex-appearance">none</content_attribute>
+    <content_attribute id="language-profanity">none</content_attribute>
+    <content_attribute id="language-humor">none</content_attribute>
+    <content_attribute id="language-discrimination">none</content_attribute>
+    <content_attribute id="social-chat">mild</content_attribute>
+    <content_attribute id="social-info">intense</content_attribute>
+    <content_attribute id="social-audio">none</content_attribute>
+    <content_attribute id="social-location">none</content_attribute>
+    <content_attribute id="social-contacts">intense</content_attribute>
+    <content_attribute id="money-purchasing">none</content_attribute>
+    <content_attribute id="money-gambling">none</content_attribute>
+  </content_rating>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>

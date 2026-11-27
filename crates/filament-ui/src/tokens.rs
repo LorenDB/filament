@@ -52,7 +52,11 @@ pub struct FilamentTheme {
     /// at or above 4.5:1 on it in both themes.
     pub hover: Hsla,
     pub selection_bg: Hsla,
+    /// Resting edge of every control and surface: buttons, inputs, panels, dialogs,
+    /// menus, chips, keycaps and dividers.
     pub line: Hsla,
+    /// A step brighter than `line`: hovered control edges, resting crop marks and
+    /// scrollbar thumbs. Not a resting border; focus is `sig`, and `ink` is never a border.
     pub line2: Hsla,
     pub ink: Hsla,
     pub mute: Hsla,

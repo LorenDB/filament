@@ -6,12 +6,12 @@ use crate::storage::MailDb;
 use crate::sync_state::{ServerFlags, UidValidityCheck};
 use anyhow::Context;
 use imap::types::{Flag, Mailbox as ImapMailbox};
-use imap::{Client, Connection, Session};
+use imap::{Authenticator, Client, Connection, Session};
 use lettre::message::{
-    Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart,
-    header::{self, ContentType},
+    Attachment as LettreAttachment, Body, Mailbox, MultiPart, SinglePart,
+    header::{self, ContentTransferEncoding, ContentType},
 };
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -83,6 +83,14 @@ fn connect_tcp(host: &str, port: u16) -> anyhow::Result<TcpStream> {
             Ok(tcp) => {
                 tcp.set_read_timeout(Some(IMAP_IO_TIMEOUT))?;
                 tcp.set_write_timeout(Some(IMAP_IO_TIMEOUT))?;
+                // IDLE clears the read timeout when it ends, and ending it reads
+                // the server's reply. Keepalive probes make a connection that died
+                // silently (sleep, network change) fail within minutes instead of
+                // blocking that read forever.
+                let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                let keepalive = keepalive.with_interval(Duration::from_secs(15));
+                let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
                 return Ok(tcp);
             }
             Err(err) => last_err = Some(err),
@@ -150,7 +158,43 @@ fn open_imap_client(host: &str, port: u16) -> anyhow::Result<Client<Connection>>
     Ok(client)
 }
 
-pub fn connect_imap(cfg: &AccountConfig, password: &str) -> anyhow::Result<Session<Connection>> {
+/// SASL XOAUTH2 initial response (`user=…^Aauth=Bearer …^A^A`).
+fn xoauth2_sasl(user: &str, access_token: &str) -> String {
+    format!("user={user}\x01auth=Bearer {access_token}\x01\x01")
+}
+
+struct XOAuth2 {
+    user: String,
+    access_token: String,
+}
+
+impl Authenticator for XOAuth2 {
+    type Response = String;
+
+    fn process(&self, challenge: &[u8]) -> Self::Response {
+        if challenge.is_empty() {
+            xoauth2_sasl(&self.user, &self.access_token)
+        } else {
+            // The server sent an error payload. An empty reply finishes the exchange.
+            String::new()
+        }
+    }
+}
+
+fn login_error(user: &str, err: imap::Error) -> anyhow::Error {
+    let detail = err.to_string();
+    match err {
+        imap::Error::No(_) | imap::Error::Bad(_) => anyhow::Error::new(ImapFailure::Auth {
+            user: user.to_string(),
+            detail,
+        }),
+        other => anyhow::Error::new(other).context(format!("IMAP login for {user}")),
+    }
+}
+
+/// `secret` is the mailbox password, or an OAuth2 access token when
+/// `cfg.auth` is `OAuth2Pkce` (XOAUTH2).
+pub fn connect_imap(cfg: &AccountConfig, secret: &str) -> anyhow::Result<Session<Connection>> {
     let client = open_imap_client(&cfg.imap_host, cfg.imap_port).map_err(|err| {
         anyhow::Error::new(ImapFailure::Connect(format!(
             "{}:{}: {err:#}",
@@ -158,16 +202,17 @@ pub fn connect_imap(cfg: &AccountConfig, password: &str) -> anyhow::Result<Sessi
         )))
     })?;
     let user = username_for_account(cfg);
-    client.login(user, password).map_err(|(err, _)| {
-        let detail = err.to_string();
-        match err {
-            imap::Error::No(_) | imap::Error::Bad(_) => anyhow::Error::new(ImapFailure::Auth {
+    let logged_in = match &cfg.auth {
+        AuthConfig::Password { .. } => client.login(user, secret),
+        AuthConfig::OAuth2Pkce { .. } => {
+            let auth = XOAuth2 {
                 user: user.to_string(),
-                detail,
-            }),
-            other => anyhow::Error::new(other).context(format!("IMAP login for {user}")),
+                access_token: secret.to_string(),
+            };
+            client.authenticate("XOAUTH2", &auth)
         }
-    })
+    };
+    logged_in.map_err(|(err, _)| login_error(user, err))
 }
 
 pub fn test_account_connection(cfg: &AccountConfig, password: &str) -> anyhow::Result<()> {
@@ -438,7 +483,7 @@ pub fn resolve_imap_mailbox(
         FolderRole::Archive => &["Archive", "All Mail", "[Gmail]/All Mail"],
         FolderRole::Trash => &["Trash", "Deleted", "Deleted Items", "[Gmail]/Trash"],
         FolderRole::Drafts => &["Drafts", "[Gmail]/Drafts"],
-        FolderRole::Flagged => return Ok(None),
+        FolderRole::Flagged | FolderRole::Custom => return Ok(None),
     };
 
     let names = session.list(Some(""), Some("*"))?;
@@ -652,7 +697,22 @@ fn sync_mailbox_with_session(
         return Ok(report);
     }
 
-    for chunk in new_uids.chunks(15) {
+    report.fetched += download_uids(session, account_id, mailbox_name, role, db, &new_uids)?;
+    Ok(report)
+}
+
+/// Downloads `uids` from the selected mailbox into the cache, without marking
+/// them read. Returns how many were stored.
+fn download_uids(
+    session: &mut Session<Connection>,
+    account_id: &str,
+    mailbox_name: &str,
+    role: FolderRole,
+    db: &mut MailDb,
+    uids: &[u32],
+) -> anyhow::Result<usize> {
+    let mut stored = 0;
+    for chunk in uids.chunks(15) {
         let fetches = session.uid_fetch(compress_uid_set(chunk), "(UID FLAGS BODY.PEEK[])")?;
         for fetch in fetches.iter() {
             let Some(uid) = fetch.uid else {
@@ -672,11 +732,82 @@ fn sync_mailbox_with_session(
                 flags.flagged,
             );
             db.upsert_parsed_email(&parsed)?;
-            report.fetched += 1;
+            stored += 1;
         }
     }
+    Ok(stored)
+}
 
-    Ok(report)
+/// What a scrollback fetch found in one mailbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OlderBatch {
+    pub fetched: usize,
+    /// Nothing older is left on the server.
+    pub exhausted: bool,
+}
+
+/// The `count` UIDs to fetch next for scrollback: the newest of those older than
+/// everything cached (`oldest_cached`), or the newest overall when nothing is.
+/// Also says whether that empties the mailbox.
+pub fn older_uids_to_fetch(
+    on_server: &[u32],
+    oldest_cached: Option<u32>,
+    count: usize,
+) -> (Vec<u32>, bool) {
+    let mut older: Vec<u32> = on_server
+        .iter()
+        .copied()
+        .filter(|&u| oldest_cached.is_none_or(|oldest| u < oldest))
+        .collect();
+    older.sort_unstable_by(|a, b| b.cmp(a));
+    older.dedup();
+    let exhausted = older.len() <= count;
+    older.truncate(count);
+    (older, exhausted)
+}
+
+/// Scrollback: downloads up to `count` messages older than the oldest cached
+/// one in `mailbox_name` (or the newest `count` if nothing is cached).
+pub fn fetch_older_messages(
+    cfg: &AccountConfig,
+    secret: &str,
+    mailbox_name: &str,
+    role: FolderRole,
+    db: &mut MailDb,
+    count: usize,
+) -> anyhow::Result<OlderBatch> {
+    let mut session = connect_imap(cfg, secret)?;
+    let selected = match session.select(mailbox_name) {
+        Ok(mb) => mb,
+        Err(imap::Error::No(_) | imap::Error::Bad(_)) => {
+            let _ = session.logout();
+            return Ok(OlderBatch {
+                fetched: 0,
+                exhausted: true,
+            });
+        }
+        Err(err) => return Err(err).with_context(|| format!("selecting {mailbox_name}")),
+    };
+    if let Some(validity) = selected.uid_validity {
+        // A changed UIDVALIDITY purges the stale cache; scrollback then starts over.
+        db.check_uid_validity(&cfg.id, mailbox_name, validity)?;
+    }
+    let oldest = db.local_uids(&cfg.id, mailbox_name)?.first().copied();
+    let on_server: Vec<u32> = match oldest {
+        _ if selected.exists == 0 => Vec::new(),
+        Some(0 | 1) => Vec::new(),
+        Some(oldest) => session
+            .uid_search(format!("UID 1:{}", oldest - 1))?
+            .into_iter()
+            .collect(),
+        None => session.uid_search("ALL")?.into_iter().collect(),
+    };
+    let (uids, mut exhausted) = older_uids_to_fetch(&on_server, oldest, count);
+    let fetched = download_uids(&mut session, &cfg.id, mailbox_name, role, db, &uids)?;
+    // Nothing usable came back: stop rather than ask again forever.
+    exhausted |= fetched == 0;
+    let _ = session.logout();
+    Ok(OlderBatch { fetched, exhausted })
 }
 
 pub fn sync_account(
@@ -725,7 +856,7 @@ pub fn sync_account(
             caps,
             &cfg.id,
             &mb.name,
-            FolderRole::Archive,
+            FolderRole::Custom,
             db,
             custom_limit,
             true,
@@ -747,7 +878,7 @@ pub fn sync_account(
                 caps,
                 &cfg.id,
                 &mb.name,
-                mb.role.unwrap_or(FolderRole::Archive),
+                mb.role.unwrap_or(FolderRole::Custom),
                 db,
                 0,
                 false,
@@ -784,6 +915,40 @@ pub fn sync_single_mailbox(
     Ok(report)
 }
 
+/// Downloads the full source of one message, read-only (it stays unread).
+/// `expected_message_id`, when known, guards against a UID that now names a
+/// different message (UIDVALIDITY changed since it was cached).
+pub fn fetch_raw_message(
+    cfg: &AccountConfig,
+    secret: &str,
+    mailbox: &str,
+    uid: u32,
+    expected_message_id: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut session = connect_imap(cfg, secret)?;
+    session
+        .examine(mailbox)
+        .with_context(|| format!("opening {mailbox}"))?;
+    let fetches = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
+    let raw = fetches
+        .iter()
+        .find(|f| f.uid == Some(uid))
+        .and_then(|f| f.body())
+        .map(<[u8]>::to_vec);
+    let _ = session.logout();
+    let raw = raw.with_context(|| format!("the message is no longer in {mailbox}"))?;
+    if let Some(expected) = expected_message_id {
+        let found = mail_parser::MessageParser::new()
+            .parse_headers(&raw)
+            .and_then(|m| m.message_id().map(str::to_string));
+        let norm = |s: &str| s.trim().trim_matches(['<', '>']).to_ascii_lowercase();
+        if found.as_deref().map(norm) != Some(norm(expected)) {
+            anyhow::bail!("{mailbox} changed on the server; sync and try again");
+        }
+    }
+    Ok(raw)
+}
+
 /// Sets `\Seen` / `\Flagged` on `uids` in the currently selected mailbox.
 pub fn store_flags(
     session: &mut Session<Connection>,
@@ -808,6 +973,25 @@ pub fn store_flags(
             "-FLAGS.SILENT (\\Flagged)"
         };
         session.uid_store(&set, flag_cmd)?;
+    }
+    Ok(())
+}
+
+/// Adds `\Seen` to `uids` in the selected mailbox, or to every message in it
+/// when `uids` is `None`. `\Flagged` is untouched.
+pub fn add_seen(session: &mut Session<Connection>, uids: Option<&[u32]>) -> anyhow::Result<()> {
+    match uids {
+        None => {
+            session.uid_store("1:*", "+FLAGS.SILENT (\\Seen)")?;
+        }
+        Some(uids) => {
+            for chunk in uids.chunks(UID_CHUNK) {
+                let set = compress_uid_set(chunk);
+                if !set.is_empty() {
+                    session.uid_store(&set, "+FLAGS.SILENT (\\Seen)")?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -915,6 +1099,7 @@ fn guess_content_type(path: &std::path::Path) -> ContentType {
         "html" | "htm" => "text/html; charset=utf-8",
         "json" => "application/json",
         "zip" => "application/zip",
+        "eml" => "message/rfc822",
         _ => "application/octet-stream",
     };
     ContentType::parse(mime_str).unwrap_or(ContentType::TEXT_PLAIN)
@@ -1087,7 +1272,12 @@ pub fn build_outgoing_message(
                 .unwrap_or("attachment.bin")
                 .to_string();
             let ct = guess_content_type(path);
-            mixed = mixed.singlepart(LettreAttachment::new(filename).body(bytes, ct));
+            let part = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml")) {
+                LettreAttachment::new(filename).body(forwarded_message_body(bytes), ct)
+            } else {
+                LettreAttachment::new(filename).body(bytes, ct)
+            };
+            mixed = mixed.singlepart(part);
         }
 
         builder
@@ -1095,6 +1285,45 @@ pub fn build_outgoing_message(
             .context("building multipart/mixed message")?
     };
     Ok(email)
+}
+
+/// Body of a forwarded `message/rfc822` part. RFC 2046 allows only 7bit, 8bit or
+/// binary there, so the source goes out unencoded whenever it meets RFC 5322's
+/// limits (no NUL, CRLF line endings, lines of at most 998 octets), which mail
+/// fetched over IMAP does. lettre's own chooser would base64 any non-ASCII bytes
+/// and any line over 76 characters. A source that breaks the limits falls back to
+/// lettre's encoding.
+fn forwarded_message_body(raw: Vec<u8>) -> Body {
+    let mut line_len = 0usize;
+    let mut prev = 0u8;
+    let mut fits = true;
+    for &b in &raw {
+        match b {
+            0 => fits = false,
+            b'\n' => {
+                fits &= prev == b'\r';
+                line_len = 0;
+            }
+            _ => {
+                fits &= prev != b'\r';
+                line_len += 1;
+                fits &= line_len <= 999; // 998 octets plus the CR
+            }
+        }
+        if !fits {
+            break;
+        }
+        prev = b;
+    }
+    if !fits || prev == b'\r' {
+        return Body::new(raw);
+    }
+    let encoding = if raw.is_ascii() {
+        ContentTransferEncoding::SevenBit
+    } else {
+        ContentTransferEncoding::EightBit
+    };
+    Body::dangerous_pre_encoded(raw, encoding)
 }
 
 /// The copy handed to SMTP: identical, minus the Bcc header (the envelope
@@ -1105,27 +1334,42 @@ pub fn wire_copy(message: &LettreMessage) -> LettreMessage {
     wire
 }
 
+/// SMTP auth mechanisms for this account. `None` keeps lettre's password
+/// defaults (PLAIN, then LOGIN). OAuth accounts offer XOAUTH2 only.
+pub fn smtp_auth_mechanisms(cfg: &AccountConfig) -> Option<Vec<Mechanism>> {
+    match cfg.auth {
+        AuthConfig::OAuth2Pkce { .. } => Some(vec![Mechanism::Xoauth2]),
+        AuthConfig::Password { .. } => None,
+    }
+}
+
 /// Sends `draft` over SMTP with the account's display name and a fresh
 /// Message-ID, returning that ID and the formatted message.
+///
+/// `secret` is the mailbox password, or an OAuth2 access token when
+/// `cfg.auth` is `OAuth2Pkce`.
 pub fn send_smtp(
     cfg: &AccountConfig,
-    password: &str,
+    secret: &str,
     draft: &SendDraft,
 ) -> anyhow::Result<SentMessage> {
     let message_id = generate_message_id(&cfg.email);
     let email = build_outgoing_message(cfg, draft, &message_id)?;
 
-    let creds = Credentials::new(username_for_account(cfg).to_string(), password.to_string());
+    let creds = Credentials::new(username_for_account(cfg).to_string(), secret.to_string());
     let transport_builder = if cfg.smtp_port == 465 {
         SmtpTransport::relay(&cfg.smtp_host)?.port(cfg.smtp_port)
     } else {
         SmtpTransport::starttls_relay(&cfg.smtp_host)?.port(cfg.smtp_port)
     };
 
-    let mailer = transport_builder
+    let mut mailer = transport_builder
         .credentials(creds)
-        .timeout(Some(SMTP_TIMEOUT))
-        .build();
+        .timeout(Some(SMTP_TIMEOUT));
+    if let Some(mechanisms) = smtp_auth_mechanisms(cfg) {
+        mailer = mailer.authentication(mechanisms);
+    }
+    let mailer = mailer.build();
     mailer
         .send(&wire_copy(&email))
         .context("sending message over SMTP")?;
@@ -1159,6 +1403,43 @@ mod tests {
             in_reply_to: Some("parent@example.org".to_string()),
             references: vec!["root@example.org".to_string(), "<parent@example.org>".to_string()],
         }
+    }
+
+    #[test]
+    fn oauth_accounts_send_with_xoauth2_and_passwords_do_not() {
+        let gmail = AccountConfig::gmail_preset("g", "a@gmail.com", "cid");
+        let outlook = AccountConfig::outlook_preset("o", "a@outlook.com", "cid");
+        let purely = AccountConfig::purelymail_preset("p", "a@example.com");
+        assert_eq!(
+            smtp_auth_mechanisms(&gmail),
+            Some(vec![Mechanism::Xoauth2])
+        );
+        assert_eq!(smtp_auth_mechanisms(&outlook), smtp_auth_mechanisms(&gmail));
+        assert_eq!(smtp_auth_mechanisms(&purely), None);
+
+        let creds = Credentials::new("a@gmail.com".to_string(), "tok".to_string());
+        let raw = Mechanism::Xoauth2.response(&creds, None).unwrap();
+        assert_eq!(raw, xoauth2_sasl("a@gmail.com", "tok"));
+    }
+
+    #[test]
+    fn scrollback_takes_the_newest_uids_below_the_cache() {
+        // Cached 50..; server also has 1..49 (with a gap). Take the newest 10 below 50.
+        let server: Vec<u32> = (1..=49).filter(|u| *u != 45).collect();
+        let (uids, exhausted) = older_uids_to_fetch(&server, Some(50), 10);
+        assert_eq!(uids, vec![49, 48, 47, 46, 44, 43, 42, 41, 40, 39]);
+        assert!(!exhausted);
+        // The last few: everything left, and the mailbox is done.
+        let (uids, exhausted) = older_uids_to_fetch(&[3, 1, 2], Some(4), 10);
+        assert_eq!(uids, vec![3, 2, 1]);
+        assert!(exhausted);
+        // A UID at or above the oldest cached one is never refetched.
+        let (uids, _) = older_uids_to_fetch(&[50, 60, 7], Some(50), 10);
+        assert_eq!(uids, vec![7]);
+        // Nothing cached yet: the newest overall.
+        let (uids, exhausted) = older_uids_to_fetch(&[5, 9, 7], None, 2);
+        assert_eq!(uids, vec![9, 7]);
+        assert!(!exhausted);
     }
 
     #[test]
@@ -1280,6 +1561,49 @@ mod tests {
                 .iter()
                 .any(|a| a.to_string() == "secret@example.org")
         );
+    }
+
+    #[test]
+    fn forwarded_eml_is_attached_as_an_unencoded_message_part() {
+        let dir = std::env::temp_dir().join(format!("filament-fwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Lunch plans.eml");
+        let original = "From: Carol <carol@example.net>\r\nTo: me@example.com\r\n\
+                        Subject: Lunch plans\r\nMessage-ID: <orig@example.net>\r\n\r\n\
+                        Caf\u{e9} at noon?\r\n";
+        std::fs::write(&path, original).unwrap();
+        let mut d = draft();
+        d.attachments = vec![path];
+        let msg = build_outgoing_message(&account(None), &d, "id3@example.com").unwrap();
+        let out = String::from_utf8(msg.formatted()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let part = out
+            .split("Content-Type: message/rfc822")
+            .nth(1)
+            .expect("message/rfc822 part");
+        let headers = part.split("\r\n\r\n").next().unwrap();
+        assert!(!headers.contains("base64"), "{headers}");
+        assert!(out.contains("filename=\"Lunch plans.eml\""), "{out}");
+        // The original travels verbatim, 8-bit text included.
+        assert!(part.contains("Message-ID: <orig@example.net>"));
+        assert!(part.contains("Caf\u{e9} at noon?"));
+        assert!(headers.contains("Content-Transfer-Encoding: 8bit"), "{headers}");
+    }
+
+    #[test]
+    fn forwarded_message_body_encoding() {
+        let enc = |raw: &[u8]| forwarded_message_body(raw.to_vec()).encoding();
+        assert_eq!(enc(b"Subject: hi\r\n\r\nplain\r\n"), ContentTransferEncoding::SevenBit);
+        assert_eq!(enc("Subject: hi\r\n\r\nCaf\u{e9}\r\n".as_bytes()), ContentTransferEncoding::EightBit);
+        // A long but legal line (real HTML mail has these) stays unencoded.
+        let long = format!("Subject: x\r\n\r\n{}\r\n", "a".repeat(990));
+        assert_eq!(enc(long.as_bytes()), ContentTransferEncoding::SevenBit);
+        // Over 998 octets, a bare LF, or a NUL: encoded after all.
+        let too_long = format!("Subject: x\r\n\r\n{}\r\n", "a".repeat(1000));
+        assert_ne!(enc(too_long.as_bytes()), ContentTransferEncoding::SevenBit);
+        assert_ne!(enc(b"Subject: x\n\nbare lf\n"), ContentTransferEncoding::SevenBit);
+        assert_ne!(enc(b"Subject: x\r\n\r\nnul\0\r\n"), ContentTransferEncoding::SevenBit);
     }
 
     #[test]

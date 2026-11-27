@@ -8,15 +8,17 @@ use crate::html_view::{
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
-    FilamentTheme, InputKeyOutcome, NoticeKind, SPINNER_FRAMES, SelectableText, StatusKind,
-    TextBuffer, ThemeMode, fl_button, fl_button_with_leading, fl_chip, fl_divider_h, fl_kbd,
-    fl_notice, fl_panel, fl_spinner, fl_status_square,
+    FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE, SPINNER_FRAMES,
+    SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
+    fl_button_with_leading, fl_chip, fl_divider_h, fl_icon, fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_notice,
+    clamped_scroll_offset, fl_panel, fl_scrollbar, fl_spinner, fl_status_square, fl_tooltip,
+    fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, FocusHandle,
     FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder, PathPromptOptions, Pixels,
-    Point, Render, ResizeEdge, ScrollStrategy, SharedString, Size, UniformListScrollHandle, Window,
-    canvas, div, point, prelude::*, px, uniform_list,
+    Point, Render, ResizeEdge, ScrollHandle, ScrollStrategy, SharedString, Size,
+    UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, uniform_list,
 };
 use futures::StreamExt;
 use mail_core::imap_smtp::{SentMessage, SyncReport};
@@ -24,8 +26,8 @@ use mail_core::imap_worker::group_by_mailbox;
 use mail_core::{
     Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, EventSink,
     FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, MailDb, MailStore,
-    MailboxInfo, Message, ProviderKind, SendDraft, WorkerEvent, imap_smtp,
-    markdown_to_simple_html, mock, open_sanitized_html_preview, secrets,
+    InboxWatcher, MailboxInfo, Message, ProviderKind, SendDraft, WorkerEvent, imap_smtp,
+    markdown_to_simple_html, mock, oauth, open_sanitized_html_preview, secrets,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -51,6 +53,7 @@ enum ActiveInput {
     AddDisplayName,
     AddEmail,
     AddPassword,
+    AddClientId,
     AddImapHost,
     AddSmtpHost,
     SettingsDisplayName,
@@ -175,12 +178,51 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
 ];
 
 /// Fits "⠋ Syncing" at the 13px label size with room for font fallback differences.
-const SYNC_BUTTON_MIN_WIDTH: f32 = 100.0;
+const SYNC_BUTTON_MIN_WIDTH: f32 = 108.0;
+/// A quiet full sync (every folder) runs this often; INBOX changes arrive
+/// sooner through the per-account IDLE watchers.
+const FULL_SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Messages fetched per mailbox each time the thread list reaches its end.
+const OLDER_BATCH: usize = 50;
+
+/// What a sync covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncScope {
+    /// Every folder of every account.
+    All,
+    /// One account's INBOX, after its watcher saw a change.
+    Inbox(String),
+}
+
+/// Syncs requested while another was running; started when it finishes.
+#[derive(Debug, Default)]
+struct PendingSyncs {
+    all: bool,
+    inboxes: Vec<String>,
+    /// The user asked for one of them (show the spinner and the summary).
+    visible: bool,
+}
+
+/// The last row of the thread list, for folders backed by server mailboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListFooter {
+    /// Older mail may be on the server; scrolling here fetches it.
+    More,
+    Loading,
+    /// The last fetch failed; click to retry.
+    Failed,
+    /// Everything on the server is cached.
+    Start,
+}
 
 /// Left-rail status line: two 15px lines plus padding, so wrapping toasts never resize
 /// the rail.
 const RAIL_STATUS_LINES: usize = 2;
 const RAIL_STATUS_LINE_HEIGHT: f32 = 15.0;
+
+/// Horizontal inset of the reading pane. The pinned message header uses the same
+/// inset so its text lines up with the scrolling body.
+const READER_PAD_X: f32 = 24.0;
 
 pub struct MailApp {
     focus_handle: FocusHandle,
@@ -218,6 +260,9 @@ pub struct MailApp {
     add_preset: ProviderKind,
     add_email: TextBuffer,
     add_password: TextBuffer,
+    add_client_id: TextBuffer,
+    /// Authorize URL shown while a Gmail or Outlook browser sign-in is in progress.
+    add_oauth_url: Option<String>,
     add_imap_host: TextBuffer,
     add_smtp_host: TextBuffer,
     add_display_name: TextBuffer,
@@ -230,6 +275,15 @@ pub struct MailApp {
     is_syncing: bool,
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
+    rail_scroll: ScrollHandle,
+    reader_scroll: ScrollHandle,
+    reply_scroll: ScrollHandle,
+    compose_body_scroll: ScrollHandle,
+    compose_fields_scroll: ScrollHandle,
+    palette_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    add_account_scroll: ScrollHandle,
+    onboard_scroll: ScrollHandle,
     empty_field: Entity<BrailleField>,
     html_views: HtmlViewCache,
     /// Messages the user asked to see without dark adaptation.
@@ -244,6 +298,18 @@ pub struct MailApp {
     /// task started in `new`).
     worker_events: EventSink,
     spinner_running: bool,
+    /// A sync job is running, visible (`is_syncing`) or quiet.
+    sync_running: bool,
+    pending_syncs: PendingSyncs,
+    /// One INBOX watcher per connected account (IDLE, or polling).
+    inbox_watchers: HashMap<String, InboxWatcher>,
+    /// Scrollback fetch in progress.
+    older_loading: bool,
+    /// (account, mailbox) pairs with nothing older left on the server.
+    older_exhausted: HashSet<(String, String)>,
+    /// The last scrollback failure and the folder it was for; stops the list end
+    /// from retrying on every frame until the user asks again.
+    older_error: Option<(FolderSelection, String)>,
     /// Account whose display name is being edited in Settings → Accounts.
     settings_name_edit: Option<String>,
     settings_name_buffer: TextBuffer,
@@ -287,9 +353,13 @@ fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
                     Ok(None) => AccountStatus::NeedsAuth("Password missing in keyring".to_string()),
                     Err(e) => AccountStatus::Error(format!("Keyring error: {e}")),
                 },
-                AuthConfig::OAuth2Pkce { .. } => {
-                    AccountStatus::NeedsAuth("OAuth2 PKCE lands in Phase 3".to_string())
-                }
+                AuthConfig::OAuth2Pkce { .. } => match oauth::has_refresh_token(&acc.id) {
+                    Ok(true) => AccountStatus::Connected,
+                    Ok(false) => {
+                        AccountStatus::NeedsAuth("OAuth2 sign-in required".to_string())
+                    }
+                    Err(e) => AccountStatus::Error(format!("Keyring error: {e}")),
+                },
             };
             Account {
                 id: acc.id.clone(),
@@ -302,8 +372,48 @@ fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
         .collect()
 }
 
+/// One message in the reading-pane scroller. `header_child` and `end_child` are
+/// indexes of that message's direct children, so a pinned header can be pushed
+/// up by the next message's top edge.
+struct ReaderSpan {
+    msg_index: usize,
+    header_child: usize,
+    end_child: usize,
+    expanded: bool,
+}
+
+fn pinned_reader_header(handle: &ScrollHandle, spans: &[ReaderSpan]) -> Option<(usize, Pixels)> {
+    let viewport = handle.bounds();
+    if viewport.size.height <= px(0.0) {
+        return None;
+    }
+    let offset_y = clamped_scroll_offset(handle).y;
+    let mut chosen = None;
+    for span in spans {
+        if !span.expanded {
+            continue;
+        }
+        let Some(header) = handle.bounds_for_item(span.header_child) else {
+            continue;
+        };
+        let Some(end) = handle.bounds_for_item(span.end_child) else {
+            continue;
+        };
+        if let Some(translate) = sticky_header_translate(
+            header.top(),
+            header.size.height,
+            end.bottom(),
+            offset_y,
+            viewport.top(),
+        ) {
+            chosen = Some((span.msg_index, translate));
+        }
+    }
+    chosen
+}
+
 impl MailApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, demo_mode: bool) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
@@ -312,13 +422,18 @@ impl MailApp {
         let (config, config_error) =
             AppConfig::load_or_read_only_default(&AppConfig::config_path());
         let db = MailDb::open_default().ok();
-        let show_onboarding = config.accounts.is_empty();
-        let demo_mode = show_onboarding;
+        // First run asks for an account. The sample inbox is only `--demo`.
+        let show_onboarding = config.accounts.is_empty() && !demo_mode;
 
-        let (store, status_toast) = if show_onboarding {
+        let (store, status_toast) = if demo_mode {
             (
                 mock::seed_store(),
-                "Welcome · connect Purelymail or Gmail, or explore sample mail".to_string(),
+                "Sample inbox · open Settings anytime to connect an account".to_string(),
+            )
+        } else if show_onboarding {
+            (
+                MailStore::new(Vec::new(), Vec::new()),
+                "Welcome · connect Purelymail or Gmail".to_string(),
             )
         } else {
             let accounts = build_accounts_from_config(&config);
@@ -433,6 +548,8 @@ impl MailApp {
             add_preset: ProviderKind::Purelymail,
             add_email: TextBuffer::new(),
             add_password: TextBuffer::new(),
+            add_client_id: TextBuffer::new(),
+            add_oauth_url: None,
             add_imap_host: TextBuffer::from_text("imap.purelymail.com"),
             add_smtp_host: TextBuffer::from_text("smtp.purelymail.com"),
             add_display_name: TextBuffer::new(),
@@ -445,6 +562,15 @@ impl MailApp {
             is_syncing: false,
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
+            rail_scroll: ScrollHandle::new(),
+            reader_scroll: ScrollHandle::new(),
+            reply_scroll: ScrollHandle::new(),
+            compose_body_scroll: ScrollHandle::new(),
+            compose_fields_scroll: ScrollHandle::new(),
+            palette_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            add_account_scroll: ScrollHandle::new(),
+            onboard_scroll: ScrollHandle::new(),
             empty_field,
             html_views: HtmlViewCache::new(HTML_VIEW_CACHE),
             html_original_colors: HashSet::new(),
@@ -454,12 +580,34 @@ impl MailApp {
             imap_workers: RefCell::new(HashMap::new()),
             worker_events,
             spinner_running: false,
+            sync_running: false,
+            pending_syncs: PendingSyncs::default(),
+            inbox_watchers: HashMap::new(),
+            older_loading: false,
+            older_exhausted: HashSet::new(),
+            older_error: None,
             settings_name_edit: None,
             settings_name_buffer: TextBuffer::new(),
         };
 
-        if !app.demo_mode {
+        if !app.demo_mode && !app.config.accounts.is_empty() {
             app.trigger_sync(cx);
+        }
+        if !app.demo_mode {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(FULL_SYNC_EVERY).await;
+                    let alive = this.update(cx, |app, cx| {
+                        if !app.config.accounts.is_empty() {
+                            app.request_sync(SyncScope::All, false, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         app
     }
@@ -897,9 +1045,6 @@ impl MailApp {
         let Some(cfg) = self.config.accounts.iter().find(|a| a.id == account_id) else {
             return;
         };
-        if !matches!(cfg.auth, AuthConfig::Password { .. }) {
-            return;
-        }
         match ImapWorker::spawn(cfg.clone(), MailDb::db_path(), self.worker_events.clone()) {
             Ok(worker) => {
                 worker.submit(cmd);
@@ -935,8 +1080,43 @@ impl MailApp {
                 self.status_toast = format!("{label}: {detail}");
             }
             WorkerEvent::CacheChanged { .. } => self.reload_store_from_db(cx),
+            WorkerEvent::InboxChanged { account_id } => {
+                // A stopped watcher's last wait can still report.
+                if self.inbox_watchers.contains_key(&account_id) {
+                    self.request_sync(SyncScope::Inbox(account_id), false, cx);
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// Starts an INBOX watcher for every account that can sign in, and stops the
+    /// watchers of accounts that are gone or need to sign in again.
+    fn ensure_inbox_watchers(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        let wanted: Vec<&AccountConfig> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|cfg| {
+                !matches!(
+                    self.store.account_by_id(&cfg.id).map(|a| &a.status),
+                    Some(AccountStatus::NeedsAuth(_))
+                )
+            })
+            .collect();
+        self.inbox_watchers
+            .retain(|id, _| wanted.iter().any(|cfg| cfg.id == *id));
+        for cfg in wanted {
+            if self.inbox_watchers.contains_key(&cfg.id) {
+                continue;
+            }
+            if let Ok(watcher) = InboxWatcher::spawn(cfg.clone(), self.worker_events.clone()) {
+                self.inbox_watchers.insert(cfg.id.clone(), watcher);
+            }
+        }
     }
 
     /// Reloads mailboxes and threads from the local cache.
@@ -969,7 +1149,7 @@ impl MailApp {
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {
-                        if !app.is_syncing {
+                        if !app.is_syncing && !app.older_loading {
                             app.spinner_running = false;
                             return false;
                         }
@@ -986,38 +1166,86 @@ impl MailApp {
         .detach();
     }
 
+    /// A sync the user asked for: every folder, with the spinner and a summary.
     fn trigger_sync(&mut self, cx: &mut Context<Self>) {
-        if self.is_syncing {
+        self.request_sync(SyncScope::All, true, cx);
+    }
+
+    /// Runs a sync now, or queues it behind the one running. A `visible` sync shows
+    /// the spinner and a summary; a quiet one (timer, IDLE) speaks up only when new
+    /// mail arrives.
+    fn request_sync(&mut self, scope: SyncScope, visible: bool, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            if visible && !self.is_syncing {
+                self.is_syncing = true;
+                self.status_toast = "Demo sync · add an account for live IMAP".to_string();
+                self.ensure_spinner(cx);
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(960))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.is_syncing = false;
+                        app.status_toast =
+                            "Sample inbox ready · open Settings to connect your account"
+                                .to_string();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             return;
         }
-
-        if self.demo_mode {
+        if visible && self.is_syncing {
+            // Already syncing (or queued) for the user.
+            return;
+        }
+        if visible {
             self.is_syncing = true;
-            self.status_toast = "Demo sync · add an account for live IMAP".to_string();
+            self.status_toast = "Syncing accounts & upstream folders…".to_string();
             self.ensure_spinner(cx);
             cx.notify();
-
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(960))
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    app.is_syncing = false;
-                    app.status_toast =
-                        "Sample inbox ready · open Settings to connect your account".to_string();
-                    cx.notify();
-                });
-            })
-            .detach();
+        }
+        if self.sync_running {
+            let pending = &mut self.pending_syncs;
+            match scope {
+                SyncScope::All => pending.all = true,
+                SyncScope::Inbox(id) => {
+                    if !pending.inboxes.contains(&id) {
+                        pending.inboxes.push(id);
+                    }
+                }
+            }
+            pending.visible |= visible;
             return;
         }
+        self.start_sync(scope, visible, cx);
+    }
 
-        self.is_syncing = true;
-        self.status_toast = "Syncing accounts & upstream folders…".to_string();
-        self.ensure_spinner(cx);
-        cx.notify();
-
-        let accounts = self.config.accounts.clone();
+    fn start_sync(&mut self, scope: SyncScope, visible: bool, cx: &mut Context<Self>) {
+        self.sync_running = true;
+        let accounts: Vec<AccountConfig> = match &scope {
+            SyncScope::All => self.config.accounts.clone(),
+            SyncScope::Inbox(id) => self
+                .config
+                .accounts
+                .iter()
+                .filter(|a| a.id == *id)
+                .cloned()
+                .collect(),
+        };
+        let inbox_name = match &scope {
+            SyncScope::Inbox(id) => self
+                .store
+                .mailboxes
+                .iter()
+                .find(|mb| mb.account_id == *id && mb.role == Some(FolderRole::Inbox))
+                .map(|mb| mb.name.clone())
+                .unwrap_or_else(|| "INBOX".to_string()),
+            SyncScope::All => String::new(),
+        };
+        let inbox_only = matches!(scope, SyncScope::Inbox(_));
         let sync_limit = self.config.initial_sync_limit.max(10);
         let job = run_blocking("sync", move || {
             let mut statuses = Vec::new();
@@ -1030,44 +1258,43 @@ impl MailApp {
             };
 
             for cfg in &accounts {
-                match &cfg.auth {
-                    AuthConfig::Password { .. } => match secrets::load_password(&cfg.id) {
-                        Ok(Some(pw)) => {
-                            match imap_smtp::sync_account(cfg, &pw, &mut db, sync_limit) {
-                                Ok(report) => {
-                                    total.add(report);
-                                    statuses.push((cfg.id.clone(), AccountStatus::Connected));
-                                }
-                                Err(err) => {
-                                    let msg = format!("{err:#}");
-                                    if first_err.is_none() {
-                                        first_err = Some(format!("{}: {msg}", cfg.label));
-                                    }
-                                    statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
-                                }
-                            }
+                let secret = match oauth::load_session_secret(cfg) {
+                    Ok(secret) => secret,
+                    Err(oauth::SessionSecretError::NeedsAuth(msg)) => {
+                        statuses.push((cfg.id.clone(), AccountStatus::NeedsAuth(msg)));
+                        continue;
+                    }
+                    Err(oauth::SessionSecretError::Failed(msg)) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{}: {msg}", cfg.label));
                         }
-                        Ok(None) => {
-                            statuses.push((
-                                cfg.id.clone(),
-                                AccountStatus::NeedsAuth(
-                                    "Password missing in keyring".to_string(),
-                                ),
-                            ));
+                        statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
+                        continue;
+                    }
+                };
+                let result = if inbox_only {
+                    imap_smtp::sync_single_mailbox(
+                        cfg,
+                        &secret,
+                        &inbox_name,
+                        FolderRole::Inbox,
+                        &mut db,
+                        sync_limit,
+                    )
+                } else {
+                    imap_smtp::sync_account(cfg, &secret, &mut db, sync_limit)
+                };
+                match result {
+                    Ok(report) => {
+                        total.add(report);
+                        statuses.push((cfg.id.clone(), AccountStatus::Connected));
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        if first_err.is_none() {
+                            first_err = Some(format!("{}: {msg}", cfg.label));
                         }
-                        Err(err) => {
-                            let msg = format!("Keyring: {err}");
-                            if first_err.is_none() {
-                                first_err = Some(msg.clone());
-                            }
-                            statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
-                        }
-                    },
-                    AuthConfig::OAuth2Pkce { .. } => {
-                        statuses.push((
-                            cfg.id.clone(),
-                            AccountStatus::NeedsAuth("OAuth2 PKCE lands in Phase 3".to_string()),
-                        ));
+                        statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
                     }
                 }
             }
@@ -1078,38 +1305,203 @@ impl MailApp {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |app, cx| {
-                app.is_syncing = false;
+                app.finish_sync(result, visible, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_sync(
+        &mut self,
+        result: Result<(Vec<(String, AccountStatus)>, SyncReport, Option<String>), String>,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_running = false;
+        match result {
+            Ok((statuses, report, first_err)) => {
+                for (acc_id, status) in statuses {
+                    if let Some(acc) = self.store.accounts.iter_mut().find(|a| a.id == acc_id) {
+                        acc.status = status;
+                    }
+                }
+                if report.uidvalidity_resets > 0 {
+                    // Purged caches start scrollback over.
+                    self.older_exhausted.clear();
+                }
+                let changed = report.fetched
+                    + report.flags_updated
+                    + report.removed
+                    + report.uidvalidity_resets
+                    > 0;
+                if visible || changed {
+                    self.reload_store_from_db(cx);
+                }
+                if visible {
+                    let mut summary = format!(
+                        "{} new · {} updated · {} removed",
+                        report.fetched, report.flags_updated, report.removed
+                    );
+                    if report.uidvalidity_resets > 0 {
+                        summary.push_str(&format!(
+                            " · {} folder(s) reset by server (UIDVALIDITY)",
+                            report.uidvalidity_resets
+                        ));
+                    }
+                    self.status_toast = match first_err {
+                        Some(err) => format!("Sync finished with error: {err} · {summary}"),
+                        None => format!(
+                            "Synced · {summary} · {} thread(s), {} folder(s)",
+                            self.store.threads.len(),
+                            self.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
+                        ),
+                    };
+                } else if report.fetched > 0 {
+                    self.status_toast = format!(
+                        "{} new message{}",
+                        report.fetched,
+                        if report.fetched == 1 { "" } else { "s" }
+                    );
+                }
+            }
+            Err(err) => {
+                if visible {
+                    self.status_toast = format!("Sync failed: {err}");
+                }
+            }
+        }
+        self.ensure_inbox_watchers();
+
+        // Next queued sync; a full sync covers any queued INBOX syncs.
+        let mut pending = std::mem::take(&mut self.pending_syncs);
+        let next = if pending.all {
+            Some(SyncScope::All)
+        } else if !pending.inboxes.is_empty() {
+            let id = pending.inboxes.remove(0);
+            self.pending_syncs.inboxes = std::mem::take(&mut pending.inboxes);
+            Some(SyncScope::Inbox(id))
+        } else {
+            None
+        };
+        let next_visible = next.is_some() && pending.visible;
+        self.is_syncing = next_visible;
+        if let Some(scope) = next {
+            self.start_sync(scope, next_visible, cx);
+        }
+        cx.notify();
+    }
+
+    /// Server mailboxes behind the open folder that may hold older mail than the
+    /// cache. Empty for demo mode, a search, or the virtual Flagged folder.
+    fn older_sources(&self) -> Vec<(String, String, FolderRole)> {
+        if self.demo_mode || !self.search_query.as_str().trim().is_empty() {
+            return Vec::new();
+        }
+        self.mailboxes_for_selection(&self.folder_selection)
+            .into_iter()
+            .filter(|(account, mailbox, _)| {
+                !self
+                    .older_exhausted
+                    .contains(&(account.clone(), mailbox.clone()))
+            })
+            .collect()
+    }
+
+    /// The thread list's last row for the open folder, if it has one.
+    fn list_footer(&self) -> Option<ListFooter> {
+        if self.demo_mode
+            || !self.search_query.as_str().trim().is_empty()
+            || self.mailboxes_for_selection(&self.folder_selection).is_empty()
+        {
+            return None;
+        }
+        Some(if self.older_loading {
+            ListFooter::Loading
+        } else if self
+            .older_error
+            .as_ref()
+            .is_some_and(|(sel, _)| *sel == self.folder_selection)
+        {
+            ListFooter::Failed
+        } else if self.older_sources().is_empty() {
+            ListFooter::Start
+        } else {
+            ListFooter::More
+        })
+    }
+
+    /// Scrollback: fetches the next batch of older messages for the open folder.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.older_loading {
+            return;
+        }
+        let sources = self.older_sources();
+        if sources.is_empty() {
+            return;
+        }
+        let selection = self.folder_selection.clone();
+        let accounts = self.config.accounts.clone();
+        self.older_loading = true;
+        self.older_error = None;
+        self.ensure_spinner(cx);
+        cx.notify();
+        let job = run_blocking("scrollback", move || {
+            let mut db = MailDb::open_default().map_err(|e| format!("SQLite error: {e}"))?;
+            let mut results = Vec::new();
+            let mut first_err: Option<String> = None;
+            for (account_id, mailbox, role) in sources {
+                let Some(cfg) = accounts.iter().find(|a| a.id == account_id) else {
+                    continue;
+                };
+                let batch = oauth::load_session_secret(cfg)
+                    .map_err(|e| e.to_string())
+                    .and_then(|secret| {
+                        imap_smtp::fetch_older_messages(
+                            cfg,
+                            &secret,
+                            &mailbox,
+                            role,
+                            &mut db,
+                            OLDER_BATCH,
+                        )
+                        .map_err(|e| format!("{e:#}"))
+                    });
+                match batch {
+                    Ok(batch) => results.push((account_id, mailbox, batch)),
+                    Err(err) => {
+                        first_err.get_or_insert(format!("{}: {err}", cfg.label));
+                    }
+                }
+            }
+            Ok::<_, String>((results, first_err))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                app.older_loading = false;
                 match result {
-                    Ok((statuses, report, first_err)) => {
-                        for (acc_id, status) in statuses {
-                            if let Some(acc) =
-                                app.store.accounts.iter_mut().find(|a| a.id == acc_id)
-                            {
-                                acc.status = status;
+                    Ok((results, first_err)) => {
+                        let fetched: usize = results.iter().map(|(_, _, b)| b.fetched).sum();
+                        for (account_id, mailbox, batch) in results {
+                            if batch.exhausted {
+                                app.older_exhausted.insert((account_id, mailbox));
                             }
                         }
-                        app.reload_store_from_db(cx);
-                        let mut summary = format!(
-                            "{} new · {} updated · {} removed",
-                            report.fetched, report.flags_updated, report.removed
-                        );
-                        if report.uidvalidity_resets > 0 {
-                            summary.push_str(&format!(
-                                " · {} folder(s) reset by server (UIDVALIDITY)",
-                                report.uidvalidity_resets
-                            ));
+                        if fetched > 0 {
+                            app.reload_store_from_db(cx);
+                            app.status_toast = format!(
+                                "Loaded {fetched} older message{}",
+                                if fetched == 1 { "" } else { "s" }
+                            );
                         }
-                        app.status_toast = match first_err {
-                            Some(err) => format!("Sync finished with error: {err} · {summary}"),
-                            None => format!(
-                                "Synced · {summary} · {} thread(s), {} folder(s)",
-                                app.store.threads.len(),
-                                app.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
-                            ),
-                        };
+                        if let Some(err) = first_err {
+                            app.status_toast = format!("Could not load older messages: {err}");
+                            app.older_error = Some((selection, err));
+                        }
                     }
                     Err(err) => {
-                        app.status_toast = format!("Sync failed: {err}");
+                        app.status_toast = format!("Could not load older messages: {err}");
+                        app.older_error = Some((selection, err));
                     }
                 }
                 cx.notify();
@@ -1147,18 +1539,17 @@ impl MailApp {
             self.status_toast = format!("Syncing folder {mailbox_name}…");
             cx.notify();
             let job = run_blocking("folder-sync", move || {
-                match (secrets::load_password(&cfg.id), MailDb::open_default()) {
-                    (Ok(Some(pw)), Ok(mut db)) => imap_smtp::sync_single_mailbox(
+                match (oauth::load_session_secret(&cfg), MailDb::open_default()) {
+                    (Ok(secret), Ok(mut db)) => imap_smtp::sync_single_mailbox(
                         &cfg,
-                        &pw,
+                        &secret,
                         &mailbox_name,
-                        FolderRole::Archive,
+                        FolderRole::Custom,
                         &mut db,
                         limit,
                     )
                     .map_err(|e| format!("{e:#}")),
-                    (Ok(None), _) => Err("Password missing in keyring".to_string()),
-                    (Err(e), _) => Err(e.to_string()),
+                    (Err(err), _) => Err(err.to_string()),
                     (_, Err(e)) => Err(e.to_string()),
                 }
             });
@@ -1344,11 +1735,16 @@ impl MailApp {
         } else {
             self.reload_store_from_db(cx);
             self.quick_reply_draft.set_text(body);
-            self.active_input = ActiveInput::QuickReply;
+            self.focus_quick_reply(cx);
             self.status_toast =
                 "Reply NOT sent: no recipient or account found for this conversation".to_string();
-            cx.notify();
         }
+    }
+
+    fn focus_quick_reply(&mut self, cx: &mut Context<Self>) {
+        self.active_input = ActiveInput::QuickReply;
+        self.reply_scroll.scroll_to_bottom();
+        cx.notify();
     }
 
     fn open_compose(&mut self, cx: &mut Context<Self>) {
@@ -1447,7 +1843,18 @@ impl MailApp {
             }
         }
         let account_id = t.account_id.clone();
+        self.open_forward_draft(account_id, subj, quoted, Vec::new(), cx);
+    }
 
+    /// Opens compose as a new forward: no recipients, no reply headers.
+    fn open_forward_draft(
+        &mut self,
+        account_id: String,
+        subject: String,
+        body: String,
+        attachments: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.palette_open = false;
         self.add_account_open = false;
         self.settings_open = false;
@@ -1458,13 +1865,103 @@ impl MailApp {
         self.compose_bcc.clear();
         self.compose_show_cc = false;
         self.compose_show_bcc = false;
-        self.compose_subject.set_text(subj);
-        self.compose_body = TextBuffer::from_text(quoted);
-        self.compose_attachments.clear();
+        self.compose_subject.set_text(subject);
+        self.compose_body = TextBuffer::from_text(body);
+        self.compose_attachments = attachments;
         self.compose_in_reply_to = None;
         self.compose_references.clear();
         self.active_input = ActiveInput::ComposeTo;
         cx.notify();
+    }
+
+    /// Forwards a message as an attached `.eml` holding its original source, fetched
+    /// from the server: `message_id` (a message row id), or else the newest message of
+    /// the open conversation.
+    fn open_forward_as_attachment(&mut self, message_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_thread_index() else {
+            return;
+        };
+        let thread = &self.store.threads[idx];
+        let msg = match &message_id {
+            Some(id) => thread.messages.iter().find(|m| m.id == *id),
+            None => thread
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.imap_uid.is_some() && m.imap_mailbox.is_some())
+                .or(thread.messages.last()),
+        };
+        let Some(msg) = msg else {
+            return;
+        };
+        if self.demo_mode {
+            self.status_toast =
+                "Forwarding as an attachment needs a connected account".to_string();
+            cx.notify();
+            return;
+        }
+        let (Some(mailbox), Some(uid)) = (msg.imap_mailbox.clone(), msg.imap_uid) else {
+            self.status_toast = "This message is not on the server yet".to_string();
+            cx.notify();
+            return;
+        };
+        let Some(cfg) = self
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == thread.account_id)
+            .cloned()
+        else {
+            return;
+        };
+        let subject = if msg.subject.trim().is_empty() {
+            thread.subject.clone()
+        } else {
+            msg.subject.clone()
+        };
+        let fwd_subject = if subject.to_ascii_lowercase().starts_with("fwd:") {
+            subject.clone()
+        } else {
+            format!("Fwd: {subject}")
+        };
+        let file_stem = if subject.trim().is_empty() {
+            "message".to_string()
+        } else {
+            subject.chars().take(80).collect()
+        };
+        let header_id = msg.message_id.clone();
+        let row_id = msg.id.clone();
+        let account_id = thread.account_id.clone();
+        self.status_toast = "Fetching the original message…".to_string();
+        cx.notify();
+
+        let job = run_blocking("forward-eml", move || -> Result<PathBuf, String> {
+            let secret = oauth::load_session_secret(&cfg).map_err(|e| e.to_string())?;
+            let raw =
+                imap_smtp::fetch_raw_message(&cfg, &secret, &mailbox, uid, header_id.as_deref())
+                    .map_err(|e| format!("{e:#}"))?;
+            let dir = links::attachment_cache_dir(&row_id);
+            let path = dir.join(links::safe_file_name(&format!("{file_stem}.eml")));
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, raw))
+                .and_then(|()| context_menu::restrict_to_owner(&path))
+                .map_err(|e| e.to_string())?;
+            Ok(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(path) => {
+                    app.open_forward_draft(account_id, fwd_subject, String::new(), vec![path], cx);
+                    app.status_toast = "Original message attached".to_string();
+                }
+                Err(err) => {
+                    app.status_toast = format!("Could not fetch the message to forward: {err}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn pick_compose_attachments(&mut self, cx: &mut Context<Self>) {
@@ -1678,11 +2175,10 @@ impl MailApp {
         let send_cfg = cfg.clone();
         let send_draft = draft.clone();
         let job = run_blocking("smtp-send", move || -> Result<SentMessage, String> {
-            match secrets::load_password(&send_cfg.id) {
-                Ok(Some(pw)) => imap_smtp::send_smtp(&send_cfg, &pw, &send_draft)
+            match oauth::load_session_secret(&send_cfg) {
+                Ok(secret) => imap_smtp::send_smtp(&send_cfg, &secret, &send_draft)
                     .map_err(|e| format!("{e:#}")),
-                Ok(None) => Err("password not found in OS keyring".to_string()),
-                Err(e) => Err(format!("keyring error: {e}")),
+                Err(err) => Err(err.to_string()),
             }
         });
 
@@ -1735,6 +2231,7 @@ impl MailApp {
                         if same_thread && self.quick_reply_draft.is_empty() {
                             self.quick_reply_draft.set_text(body);
                             self.active_input = ActiveInput::QuickReply;
+                            self.reply_scroll.scroll_to_bottom();
                             format!("Reply NOT sent via {label}: {err} · draft restored")
                         } else {
                             let saved = self.save_failed_send_as_draft(&cfg, &draft);
@@ -1828,6 +2325,7 @@ impl MailApp {
         self.add_account_open = true;
         self.add_connecting = false;
         self.add_error = None;
+        self.add_oauth_url = None;
         self.apply_add_preset(ProviderKind::Purelymail);
         self.active_input = ActiveInput::AddEmail;
         cx.notify();
@@ -1859,30 +2357,52 @@ impl MailApp {
                 self.add_smtp_host.set_text("smtp-mail.outlook.com");
             }
         }
+        if preset.oauth_only() && self.active_input == ActiveInput::AddPassword {
+            self.active_input = ActiveInput::AddClientId;
+        } else if !preset.oauth_only() && self.active_input == ActiveInput::AddClientId {
+            self.active_input = ActiveInput::AddPassword;
+        }
+    }
+
+    fn next_add_input(&self, current: ActiveInput) -> ActiveInput {
+        let secret = if self.add_preset.oauth_only() {
+            ActiveInput::AddClientId
+        } else {
+            ActiveInput::AddPassword
+        };
+        match current {
+            ActiveInput::AddEmail => secret,
+            ActiveInput::AddPassword | ActiveInput::AddClientId => ActiveInput::AddImapHost,
+            ActiveInput::AddImapHost => ActiveInput::AddSmtpHost,
+            ActiveInput::AddSmtpHost => ActiveInput::AddDisplayName,
+            _ => ActiveInput::AddEmail,
+        }
     }
 
     fn submit_add_account(&mut self, cx: &mut Context<Self>) {
         if self.add_connecting {
             return;
         }
-        if self.add_preset == ProviderKind::Outlook {
-            self.add_error = Some(
-                "Personal Outlook requires OAuth2 PKCE (Phase 3). Connect Purelymail or Gmail App Password now."
-                    .to_string(),
-            );
-            cx.notify();
-            return;
-        }
 
         let email = self.add_email.as_str().trim().to_string();
         let password = self.add_password.as_str().to_string();
+        let client_id = self.add_client_id.as_str().trim().to_string();
         let imap_host = self.add_imap_host.as_str().trim().to_string();
         let smtp_host = self.add_smtp_host.as_str().trim().to_string();
         let display_name = self.add_display_name.as_str().trim().to_string();
+        let oauth = self.add_preset.oauth_only();
 
-        if email.is_empty() || password.is_empty() || imap_host.is_empty() || smtp_host.is_empty() {
-            self.add_error =
-                Some("Fill in email, password/app-password, IMAP host, and SMTP host.".to_string());
+        if email.is_empty()
+            || imap_host.is_empty()
+            || smtp_host.is_empty()
+            || (oauth && client_id.is_empty())
+            || (!oauth && password.is_empty())
+        {
+            self.add_error = Some(if oauth {
+                "Fill in email, OAuth client ID, IMAP host, and SMTP host.".to_string()
+            } else {
+                "Fill in email, password/app-password, IMAP host, and SMTP host.".to_string()
+            });
             cx.notify();
             return;
         }
@@ -1899,24 +2419,65 @@ impl MailApp {
             .collect::<String>();
         let mut cfg = match self.add_preset {
             ProviderKind::Purelymail => AccountConfig::purelymail_preset(base_id, email.clone()),
-            ProviderKind::Gmail => {
-                let mut g = AccountConfig::purelymail_preset(base_id, email.clone());
-                g.label = "Gmail".to_string();
-                g.provider = ProviderKind::Gmail;
-                g
+            ProviderKind::Gmail => AccountConfig::gmail_preset(base_id, email.clone(), client_id),
+            ProviderKind::Outlook => {
+                AccountConfig::outlook_preset(base_id, email.clone(), client_id)
             }
-            ProviderKind::Outlook => AccountConfig::purelymail_preset(base_id, email.clone()),
         };
         cfg.imap_host = imap_host;
         cfg.smtp_host = smtp_host;
         cfg.display_name = (!display_name.is_empty()).then_some(display_name);
 
+        let oauth_session = if oauth {
+            match oauth::AuthSession::start(&cfg) {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    self.add_error = Some(format!("{err:#}"));
+                    self.add_oauth_url = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         self.add_connecting = true;
         self.add_error = None;
-        self.status_toast = format!("Verifying IMAP login for {}…", cfg.email);
+        self.add_oauth_url = oauth_session.as_ref().map(|session| session.authorize_url.clone());
+        if let Some(url) = &self.add_oauth_url {
+            if let Err(err) = oauth::open_browser(url) {
+                self.add_error = Some(format!(
+                    "Could not open a browser ({err}). Use the URL below to sign in."
+                ));
+            }
+            self.status_toast = format!(
+                "Waiting for {} sign-in in your browser…",
+                cfg.provider.display_name()
+            );
+        } else {
+            self.status_toast = format!("Verifying IMAP login for {}…", cfg.email);
+        }
         cx.notify();
 
         let job = run_blocking("account-check", move || {
+            if let Some(session) = oauth_session {
+                let account_id = cfg.id.clone();
+                return match session.finish() {
+                    Ok(token) => match imap_smtp::test_account_connection(&cfg, &token) {
+                        Ok(()) => {
+                            // This id may previously have been a password account.
+                            let _ = secrets::delete_password(&account_id);
+                            Ok(cfg)
+                        }
+                        Err(err) => {
+                            let _ = oauth::delete_tokens(&account_id);
+                            Err(format!("{err:#}"))
+                        }
+                    },
+                    Err(err) => Err(format!("{err:#}")),
+                };
+            }
             imap_smtp::test_account_connection(&cfg, &password)
                 .and_then(|()| secrets::store_password(&cfg.id, &password))
                 .map(|()| cfg)
@@ -1939,6 +2500,8 @@ impl MailApp {
                         app.add_account_open = false;
                         app.add_email.clear();
                         app.add_password.clear();
+                        app.add_client_id.clear();
+                        app.add_oauth_url = None;
                         app.add_display_name.clear();
                         app.active_input = ActiveInput::None;
                         app.store.accounts = build_accounts_from_config(&app.config);
@@ -1962,6 +2525,7 @@ impl MailApp {
                         }
                     }
                     Err(err) => {
+                        app.add_oauth_url = None;
                         app.add_error = Some(err);
                         app.status_toast = "Account verification failed".to_string();
                     }
@@ -2016,22 +2580,24 @@ impl MailApp {
 
     fn remove_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
         self.config.accounts.retain(|a| a.id != account_id);
+        self.inbox_watchers.remove(account_id);
         let _ = self.config.save();
         let _ = secrets::delete_password(account_id);
+        let _ = oauth::delete_tokens(account_id);
         if let Some(db) = &mut self.db {
             let _ = db.purge_account_data(account_id);
         }
         if self.active_account.as_deref() == Some(account_id) {
             self.active_account = None;
         }
-        if self.config.accounts.is_empty() {
-            self.demo_mode = true;
+        if self.config.accounts.is_empty() && !self.demo_mode {
             self.show_onboarding = true;
             self.settings_open = false;
-            self.store = mock::seed_store();
+            self.store = MailStore::new(Vec::new(), Vec::new());
+            self.fts_hits = None;
             self.selected_thread_id = None;
             self.active_input = ActiveInput::AddEmail;
-        } else {
+        } else if !self.demo_mode {
             self.store.accounts = build_accounts_from_config(&self.config);
             if let Some(db) = &self.db {
                 if let Ok(mbs) = db.load_mailboxes() {
@@ -2140,6 +2706,7 @@ impl MailApp {
             ActiveInput::AddDisplayName => Some(&self.add_display_name),
             ActiveInput::AddEmail => Some(&self.add_email),
             ActiveInput::AddPassword => Some(&self.add_password),
+            ActiveInput::AddClientId => Some(&self.add_client_id),
             ActiveInput::AddImapHost => Some(&self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&self.settings_name_buffer),
@@ -2160,6 +2727,7 @@ impl MailApp {
             ActiveInput::AddDisplayName => Some(&mut self.add_display_name),
             ActiveInput::AddEmail => Some(&mut self.add_email),
             ActiveInput::AddPassword => Some(&mut self.add_password),
+            ActiveInput::AddClientId => Some(&mut self.add_client_id),
             ActiveInput::AddImapHost => Some(&mut self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&mut self.settings_name_buffer),
@@ -2175,6 +2743,8 @@ impl MailApp {
                 self.ensure_valid_selection(cx);
             }
             ActiveInput::Palette => self.palette_index = 0,
+            ActiveInput::QuickReply => self.reply_scroll.scroll_to_bottom(),
+            ActiveInput::ComposeBody => self.compose_body_scroll.scroll_to_bottom(),
             _ => {}
         }
         cx.notify();
@@ -2361,13 +2931,7 @@ impl MailApp {
             }
 
             if key == "tab" && (self.add_account_open || self.show_onboarding) {
-                self.active_input = match self.active_input {
-                    ActiveInput::AddEmail => ActiveInput::AddPassword,
-                    ActiveInput::AddPassword => ActiveInput::AddImapHost,
-                    ActiveInput::AddImapHost => ActiveInput::AddSmtpHost,
-                    ActiveInput::AddSmtpHost => ActiveInput::AddDisplayName,
-                    _ => ActiveInput::AddEmail,
-                };
+                self.active_input = self.next_add_input(self.active_input);
                 cx.notify();
                 return;
             }
@@ -2412,11 +2976,13 @@ impl MailApp {
                         if ctrl_or_cmd {
                             self.submit_add_account(cx);
                         } else {
-                            self.active_input = ActiveInput::AddPassword;
+                            self.active_input = self.next_add_input(ActiveInput::AddEmail);
                             cx.notify();
                         }
                     }
-                    ActiveInput::AddPassword | ActiveInput::AddSmtpHost => {
+                    ActiveInput::AddPassword
+                    | ActiveInput::AddClientId
+                    | ActiveInput::AddSmtpHost => {
                         self.submit_add_account(cx);
                     }
                     ActiveInput::AddImapHost => {
@@ -2465,10 +3031,10 @@ impl MailApp {
             ("r", _) if ks.modifiers.shift => self.trigger_sync(cx),
             ("r", _) => {
                 if self.selected_thread_id.is_some() {
-                    self.active_input = ActiveInput::QuickReply;
-                    cx.notify();
+                    self.focus_quick_reply(cx);
                 }
             }
+            ("f", _) if ks.modifiers.shift => self.open_forward_as_attachment(None, cx),
             ("f", _) => self.open_forward_compose(cx),
             ("c", _) => self.open_compose(cx),
             ("a", _) => self.open_add_account(cx),
@@ -2696,17 +3262,21 @@ impl MailApp {
 
         // The spinner is its own fixed box in the Braille font so the label never shifts
         // vertically, and the button keeps one width for "Sync" and "Syncing".
+        let sync_leading = if self.is_syncing {
+            fl_spinner(self.spinner_frame, BUTTON_LINE_HEIGHT, theme).into_any_element()
+        } else {
+            fl_icon(Icon::Sync, ICON_SIZE, theme.mute)
+        };
         let sync_button = fl_button_with_leading(
             "btn-sync",
-            self.is_syncing.then(|| {
-                fl_spinner(self.spinner_frame, BUTTON_LINE_HEIGHT, theme).into_any_element()
-            }),
+            Some(sync_leading),
             if self.is_syncing { "Syncing" } else { "Sync" },
             None,
             ButtonVariant::Ghost,
             theme,
         )
         .min_w(px(SYNC_BUTTON_MIN_WIDTH))
+        .tooltip(fl_tooltip("Sync mail", None, theme))
         .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx)));
 
         let mut right_cluster = div()
@@ -2723,13 +3293,15 @@ impl MailApp {
                 .child(segmented)
                 .child(sync_button)
                 .child(
-                    fl_button(
+                    fl_button_with_icon(
                         "btn-palette",
+                        Icon::Command,
                         "Commands",
-                        Some("Ctrl+K"),
+                        None,
                         ButtonVariant::Secondary,
                         theme,
                     )
+                    .tooltip(fl_tooltip("Command palette", Some("Ctrl+K"), theme))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.palette_open = true;
                         this.palette_query.clear();
@@ -2739,24 +3311,32 @@ impl MailApp {
                     })),
                 )
                 .child(
-                    fl_button(
+                    fl_button_with_icon(
                         "btn-settings",
+                        Icon::Settings,
                         "Settings",
-                        Some("Ctrl+,"),
+                        None,
                         ButtonVariant::Ghost,
                         theme,
                     )
+                    .tooltip(fl_tooltip("Settings", Some("Ctrl+,"), theme))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 );
         } else {
+            let toggle_icon = match theme.mode.toggle() {
+                ThemeMode::Light => Icon::Sun,
+                ThemeMode::Dark => Icon::Moon,
+            };
             right_cluster = right_cluster.child(
-                fl_button(
+                fl_button_with_icon(
                     "btn-theme-onboard",
+                    toggle_icon,
                     theme.mode.toggle().label(),
-                    Some("Ctrl+T"),
+                    None,
                     ButtonVariant::Ghost,
                     theme,
                 )
+                .tooltip(fl_tooltip("Toggle theme", Some("Ctrl+T"), theme))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
             );
         }
@@ -2819,6 +3399,86 @@ impl MailApp {
             .child(left_cluster)
             .child(div().flex_1().h_full())
             .child(right_cluster)
+    }
+
+    /// The server mailboxes behind a folder selection, as (account, mailbox, role),
+    /// limited to the active account. Flagged is virtual and has none.
+    fn mailboxes_for_selection(&self, selection: &FolderSelection) -> Vec<(String, String, FolderRole)> {
+        match selection {
+            FolderSelection::Custom {
+                account_id,
+                mailbox_name,
+            } => vec![(account_id.clone(), mailbox_name.clone(), FolderRole::Custom)],
+            FolderSelection::Role(FolderRole::Flagged) => Vec::new(),
+            FolderSelection::Role(role) => self
+                .store
+                .mailboxes
+                .iter()
+                .filter(|mb| mb.role == Some(*role))
+                .filter(|mb| {
+                    self.active_account
+                        .as_deref()
+                        .is_none_or(|a| a == mb.account_id)
+                })
+                .map(|mb| (mb.account_id.clone(), mb.name.clone(), *role))
+                .collect(),
+        }
+    }
+
+    /// Unread conversations in `selection` (within the active account).
+    fn folder_unread_count(&self, selection: &FolderSelection) -> usize {
+        match selection {
+            FolderSelection::Role(role) => {
+                self.store.unread_count(self.active_account.as_deref(), *role)
+            }
+            FolderSelection::Custom {
+                account_id,
+                mailbox_name,
+            } => self.store.custom_folder_unread_count(account_id, mailbox_name),
+        }
+    }
+
+    /// Marks every conversation in `selection` read: the cached threads at once,
+    /// then the server. Real mailboxes are marked wholesale (`1:*`) so messages that
+    /// were never downloaded are read too. Archive is not: Gmail's All Mail also
+    /// holds the Inbox.
+    fn mark_folder_read(&mut self, selection: FolderSelection, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .store
+            .filtered_threads_for_selection(
+                self.active_account.as_deref(),
+                &selection,
+                FilterMode::Unread,
+                "",
+                None,
+            )
+            .into_iter()
+            .map(|idx| self.store.threads[idx].id.clone())
+            .collect();
+        let changed = self.store.mark_threads_read(&ids);
+        if !self.demo_mode {
+            if let Some(db) = &self.db
+                && let Ok(refs) = db.mark_threads_read(&ids)
+            {
+                for ((account_id, mailbox), uids) in group_by_mailbox(refs) {
+                    self.submit_imap(&account_id, ImapCommand::MarkRead { mailbox, uids });
+                }
+            }
+            if selection != FolderSelection::Role(FolderRole::Archive) {
+                for (account_id, mailbox, _) in self.mailboxes_for_selection(&selection) {
+                    self.submit_imap(&account_id, ImapCommand::MarkAllRead { mailbox });
+                }
+            }
+        }
+        let name = match &selection {
+            FolderSelection::Role(role) => role.display_name().to_string(),
+            FolderSelection::Custom { mailbox_name, .. } => mailbox_name.clone(),
+        };
+        self.status_toast = format!(
+            "Marked {changed} conversation{} read in {name}",
+            if changed == 1 { "" } else { "s" }
+        );
+        cx.notify();
     }
 
     fn open_folder(&mut self, selection: FolderSelection, cx: &mut Context<Self>) {
@@ -3133,9 +3793,6 @@ impl MailApp {
 
         let mut rail_scroll = div()
             .id("left-rail-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .child(
@@ -3168,10 +3825,18 @@ impl MailApp {
                             }),
                     )
                     .child(
-                        fl_button("btn-add-account", "+ Add", None, ButtonVariant::Ghost, theme)
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_add_account(cx))),
+                        fl_button_with_icon(
+                            "btn-add-account",
+                            Icon::Plus,
+                            "Add",
+                            None,
+                            ButtonVariant::Ghost,
+                            theme,
+                        )
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .gap(px(4.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_add_account(cx))),
                     ),
             )
             .child(account_list);
@@ -3204,19 +3869,23 @@ impl MailApp {
                     .border_b_1()
                     .border_color(theme.line)
                     .child(
-                        fl_button(
+                        fl_button_with_icon(
                             "btn-compose",
+                            Icon::Compose,
                             "Compose",
-                            Some("C"),
+                            None,
                             ButtonVariant::Signal,
                             theme,
                         )
                         .w_full()
                         .h(px(34.0))
+                        .tooltip(fl_tooltip("Compose new message", Some("C"), theme))
                         .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx))),
                     ),
             )
-            .child(rail_scroll)
+            // Overlay bar: no reserved gutter, so a selected row's fill reaches the
+            // rail's edge. Rows keep 14px of right padding, wider than the bar.
+            .child(fl_yscroll_overlay(&self.rail_scroll, theme, "rail-sb", rail_scroll).flex_1())
             .child(
                 // Fixed height, clamped to two lines: a long toast truncates instead of
                 // growing the footer and pushing the rail around.
@@ -3329,6 +3998,34 @@ impl MailApp {
                                 .text_color(theme.mute)
                                 .text_size(px(13.0))
                                 .child("No conversations match the current mailbox or filter."),
+                        )
+                        .when(
+                            matches!(
+                                self.list_footer(),
+                                Some(ListFooter::More | ListFooter::Loading | ListFooter::Failed)
+                            ),
+                            |panel| {
+                                let loading = self.older_loading;
+                                panel.child(
+                                    div().pt(px(4.0)).child(
+                                        fl_button(
+                                            "btn-load-older-empty",
+                                            if loading {
+                                                "Checking the server…"
+                                            } else {
+                                                "Load messages from the server"
+                                            },
+                                            None,
+                                            ButtonVariant::Secondary,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.older_error = None;
+                                            this.load_older(cx);
+                                        })),
+                                    ),
+                                )
+                            },
                         ),
                 )
                 .into_any_element()
@@ -3339,13 +4036,43 @@ impl MailApp {
             let menu_thread_id = self.context_thread_id().map(str::to_string);
             let compact = self.config.compact_list;
             let row_h = if compact { 66.0 } else { 86.0 };
+            let footer = self.list_footer();
+            // Reaching the end fetches more on its own only in the plain view: under
+            // Unread or Flagged a batch may add no rows and the end would stay in sight.
+            let auto_load =
+                footer == Some(ListFooter::More) && self.filter_mode == FilterMode::All;
+            let spinner_frame = self.spinner_frame;
+            let folder_name = match &self.folder_selection {
+                FolderSelection::Role(role) => role.display_name().to_string(),
+                FolderSelection::Custom { mailbox_name, .. } => mailbox_name.clone(),
+            };
 
-            uniform_list(
+            let list_scroll = self.thread_list_scroll.0.borrow().base_handle.clone();
+            let mut list = uniform_list(
                 "thread-list",
-                visible_indices.len(),
+                visible_indices.len() + usize::from(footer.is_some()),
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for vis_idx in range {
+                        if vis_idx >= visible_indices.len() {
+                            let Some(footer) = footer else { continue };
+                            if auto_load {
+                                // Start the fetch after this frame, not while laying it out.
+                                let app = cx.entity().downgrade();
+                                cx.defer(move |cx| {
+                                    let _ = app.update(cx, |app, cx| app.load_older(cx));
+                                });
+                            }
+                            rows.push(render_list_footer(
+                                footer,
+                                &folder_name,
+                                row_h,
+                                spinner_frame,
+                                &theme_copy,
+                                cx,
+                            ));
+                            continue;
+                        }
                         let thread_idx = visible_indices[vis_idx];
                         let thread = &this.store.threads[thread_idx];
                         let thread_id = thread.id.clone();
@@ -3527,8 +4254,19 @@ impl MailApp {
             )
             .track_scroll(self.thread_list_scroll.clone())
             .flex_1()
-            .w_full()
-            .into_any_element()
+            .min_h_0()
+            .w_full();
+            list.style().scrollbar_width = Some(px(SCROLLBAR_SIZE).into());
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list)
+                .child(fl_scrollbar("thread-list-sb", &list_scroll, &theme_copy))
+                .into_any_element()
         };
 
         div()
@@ -3556,7 +4294,7 @@ impl MailApp {
             .trim()
             .to_string();
         let msg_id = msg.id.clone();
-        div()
+        let card = div()
             .id(SharedString::from(format!("msg-collapsed-{}", msg.id)))
             .py(px(10.0))
             .px(px(6.0))
@@ -3604,13 +4342,17 @@ impl MailApp {
                     .text_size(px(12.0))
                     .whitespace_nowrap()
                     .child(msg.timestamp.clone()),
-            )
+            );
+        // Padding sits outside the rule so the next message's header starts
+        // exactly at this child's bottom (used by the sticky-header math).
+        div().pb(px(16.0)).child(card)
     }
 
-    fn render_message_card(
+    fn render_message_header(
         &self,
         msg: &Message,
         collapsible: bool,
+        id_suffix: &str,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -3620,7 +4362,97 @@ impl MailApp {
             .map(|a| a.display_full())
             .collect::<Vec<_>>()
             .join(", ");
+        let copy_payload = Self::plain_text_of_message(msg);
+        let copy_id = SharedString::from(format!("copy-msg-{}{id_suffix}", msg.id));
 
+        div()
+            .pt(px(16.0))
+            .pb(px(4.0))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .justify_between()
+            .gap(px(12.0))
+            .context_menu(
+                ContextTarget::Message {
+                    message_id: msg.id.clone(),
+                    plain_body: false,
+                },
+                cx,
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(msg.from.display_full()),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(12.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(format!("to {to_line}")),
+                    ),
+            )
+            .child({
+                let mut actions = div().flex().flex_row().items_center().gap(px(8.0));
+                if collapsible {
+                    let msg_id = msg.id.clone();
+                    actions = actions.child(
+                        fl_button(
+                            SharedString::from(format!("collapse-msg-{}{id_suffix}", msg.id)),
+                            "Collapse",
+                            None,
+                            ButtonVariant::Ghost,
+                            theme,
+                        )
+                        .h(px(22.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_message_collapsed(msg_id.clone(), cx);
+                        })),
+                    );
+                }
+                actions
+                    .child(
+                        fl_button(copy_id, "Copy", None, ButtonVariant::Ghost, theme)
+                            .h(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                                this.status_toast = "Copied message text".to_string();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(12.0))
+                            .whitespace_nowrap()
+                            .child(msg.timestamp.clone()),
+                    )
+            })
+    }
+
+    fn render_message_body(
+        &self,
+        msg: &Message,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let body_el: AnyElement = if self.config.prefer_html && msg.raw_html.is_some() {
             let key = self.html_view_key(msg);
             if let Some(view) = self.html_views.get(&key) {
@@ -3745,9 +4577,6 @@ impl MailApp {
             body_col.into_any_element()
         };
 
-        let copy_payload = Self::plain_text_of_message(msg);
-        let copy_id = SharedString::from(format!("copy-msg-{}", msg.id));
-
         // Plain bodies get their own menu target (adds Copy / Select all for the body's
         // selectable text). The HTML body raises its own context-menu event instead.
         let body_is_html = self.config.prefer_html && msg.raw_html.is_some();
@@ -3768,8 +4597,9 @@ impl MailApp {
                 .into_any_element()
         };
 
-        let mut card = div()
-            .py(px(16.0))
+        let mut inner = div()
+            .pt(px(8.0))
+            .pb(px(16.0))
             .border_b_1()
             .border_color(theme.line)
             .flex()
@@ -3781,76 +4611,6 @@ impl MailApp {
                     plain_body: false,
                 },
                 cx,
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_color(theme.ink)
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(msg.from.display_full()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme.mute)
-                                    .text_size(px(12.0))
-                                    .child(format!("to {to_line}")),
-                            ),
-                    )
-                    .child({
-                        let mut actions = div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0));
-                        if collapsible {
-                            let msg_id = msg.id.clone();
-                            actions = actions.child(
-                                fl_button(
-                                    SharedString::from(format!("collapse-msg-{}", msg.id)),
-                                    "Collapse",
-                                    None,
-                                    ButtonVariant::Ghost,
-                                    theme,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_message_collapsed(msg_id.clone(), cx);
-                                })),
-                            );
-                        }
-                        actions
-                            .child(
-                                fl_button(copy_id, "Copy", None, ButtonVariant::Ghost, theme)
-                                    .h(px(22.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_payload.clone(),
-                                        ));
-                                        this.status_toast = "Copied message text".to_string();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme.mute)
-                                    .text_size(px(12.0))
-                                    .whitespace_nowrap()
-                                    .child(msg.timestamp.clone()),
-                            )
-                    }),
             )
             .child(body_el);
 
@@ -3882,10 +4642,12 @@ impl MailApp {
                     })),
                 );
             }
-            card = card.child(att_row);
+            inner = inner.child(att_row);
         }
 
-        card
+        // Trailing padding is the gap before the next message, and it is part of
+        // this child's bounds so a pinned header is pushed up as the next one arrives.
+        div().pb(px(16.0)).child(inner)
     }
 
     fn render_reading_pane(
@@ -3958,48 +4720,92 @@ impl MailApp {
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(
-                fl_button("act-reply", "Reply", Some("R"), ButtonVariant::Primary, theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_input = ActiveInput::QuickReply;
-                        cx.notify();
-                    })),
+                fl_icon_button(
+                    "act-reply",
+                    Icon::Reply,
+                    "Reply",
+                    Some("R"),
+                    ButtonVariant::Primary,
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx))),
             )
             .child(
-                fl_button(
+                fl_icon_button(
                     "act-reply-all",
+                    Icon::ReplyAll,
                     "Reply All",
                     Some("Shift+A"),
                     ButtonVariant::Secondary,
+                    None,
                     theme,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_reply_all_compose(cx))),
             )
+            .child({
+                // No tooltip while its menu is open: it would sit on top of the menu.
+                let menu_open = self
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|m| *m.target() == ContextTarget::ForwardButton);
+                fl_icon_button_untipped(
+                    "act-fwd",
+                    Icon::Forward,
+                    ButtonVariant::Secondary,
+                    None,
+                    theme,
+                )
+                .when(!menu_open, |b| b.tooltip(fl_tooltip("Forward", Some("F"), theme)))
+                .on_click(cx.listener(|this, _, _, cx| this.open_forward_compose(cx)))
+                .context_menu(ContextTarget::ForwardButton, cx)
+            })
             .child(
-                fl_button("act-fwd", "Forward", Some("F"), ButtonVariant::Secondary, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_forward_compose(cx))),
+                fl_icon_button(
+                    "act-archive",
+                    Icon::Archive,
+                    "Archive",
+                    Some("E"),
+                    ButtonVariant::Secondary,
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.archive_selected(cx))),
             )
             .child(
-                fl_button("act-archive", "Archive", Some("E"), ButtonVariant::Secondary, theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.archive_selected(cx))),
-            )
-            .child(
-                fl_button(
+                fl_icon_button(
                     "act-flag",
+                    if thread.flagged {
+                        Icon::FlagFilled
+                    } else {
+                        Icon::Flag
+                    },
                     if thread.flagged { "Unflag" } else { "Flag" },
                     Some("S"),
                     ButtonVariant::Secondary,
+                    thread.flagged.then_some(theme.sig),
                     theme,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
             )
             .child(
-                fl_button(
+                fl_icon_button(
                     "act-unread",
-                    if thread.unread { "Mark read" } else { "Mark unread" },
+                    if thread.unread {
+                        Icon::MailOpen
+                    } else {
+                        Icon::MailUnread
+                    },
+                    if thread.unread {
+                        "Mark read"
+                    } else {
+                        "Mark unread"
+                    },
                     Some("U"),
                     ButtonVariant::Secondary,
+                    None,
                     theme,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx))),
@@ -4008,15 +4814,21 @@ impl MailApp {
         if thread.has_html() {
             action_bar = action_bar
                 .child(
-                    fl_button(
+                    fl_icon_button(
                         "act-toggle-html",
                         if self.config.prefer_html {
-                            "View: HTML"
+                            Icon::Code
                         } else {
-                            "View: Plain"
+                            Icon::PlainText
+                        },
+                        if self.config.prefer_html {
+                            "View: HTML (switch to plain)"
+                        } else {
+                            "View: Plain (switch to HTML)"
                         },
                         Some("V"),
                         ButtonVariant::Secondary,
+                        None,
                         theme,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -4027,11 +4839,13 @@ impl MailApp {
                     })),
                 )
                 .child(
-                    fl_button(
+                    fl_icon_button(
                         "act-html",
-                        "Browser",
+                        Icon::ExternalLink,
+                        "Open in browser",
                         Some("H"),
-                        ButtonVariant::Ghost,
+                        ButtonVariant::Secondary,
+                        None,
                         theme,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx))),
@@ -4039,9 +4853,16 @@ impl MailApp {
         }
 
         action_bar = action_bar.child(
-            fl_button("act-delete", "Delete", Some("#"), ButtonVariant::Ghost, theme)
-                .text_color(theme.sig)
-                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+            fl_icon_button(
+                "act-delete",
+                Icon::Trash,
+                "Delete",
+                Some("#"),
+                ButtonVariant::Secondary,
+                Some(theme.sig),
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
         );
 
         let header_panel = fl_panel(theme, true, false)
@@ -4074,13 +4895,16 @@ impl MailApp {
                                     )),
                             )
                             .child(
-                                fl_button(
+                                fl_icon_button(
                                     "act-close-thread",
+                                    Icon::Close,
                                     "Close",
                                     Some("Ctrl+W"),
                                     ButtonVariant::Ghost,
+                                    None,
                                     theme,
                                 )
+                                .w(px(24.0))
                                 .h(px(24.0))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.close_selected_thread(cx)),
@@ -4100,15 +4924,13 @@ impl MailApp {
 
         let mut thread_scroll = div()
             .id("reader-scroll")
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(24.0))
+            .px(px(READER_PAD_X))
+            .pt(px(8.0))
+            .pb(px(16.0))
             .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(header_panel);
+            .flex_col();
+        let mut child_ix = 0usize;
+        let mut spans: Vec<ReaderSpan> = Vec::new();
 
         if thread.has_remote_images() && self.config.block_remote_images && !self.allow_remote_images_once {
             let notice_actions = div()
@@ -4132,35 +4954,76 @@ impl MailApp {
                     })),
                 )
                 .child(
-                    fl_button(
+                    fl_button_with_icon(
                         "btn-preview-html-notice",
+                        Icon::ExternalLink,
                         "Browser",
-                        Some("H"),
+                        None,
                         ButtonVariant::Ghost,
                         theme,
                     )
+                    .tooltip(fl_tooltip("Open in browser", Some("H"), theme))
                     .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx))),
                 )
                 .into_any_element();
 
-            thread_scroll = thread_scroll.child(fl_notice(
-                NoticeKind::Info,
-                "Remote tracking images blocked",
-                "Inline data/cid images render here; external URLs are withheld for privacy.",
-                Some(notice_actions),
-                theme,
-            ));
+            thread_scroll = thread_scroll.child(
+                div().pb(px(16.0)).child(fl_notice(
+                    NoticeKind::Info,
+                    "Remote tracking images blocked",
+                    "Inline data/cid images render here; external URLs are withheld for privacy.",
+                    Some(notice_actions),
+                    theme,
+                )),
+            );
+            child_ix += 1;
         }
 
         let collapsible = thread.messages.len() >= 3;
-        for msg in &thread.messages {
+        for (msg_index, msg) in thread.messages.iter().enumerate() {
+            let header_child = child_ix;
+            child_ix += 1;
             if collapsible && self.collapsed_messages.contains(&msg.id) {
                 thread_scroll =
                     thread_scroll.child(self.render_collapsed_message_card(msg, theme, cx));
+                spans.push(ReaderSpan {
+                    msg_index,
+                    header_child,
+                    end_child: header_child,
+                    expanded: false,
+                });
             } else {
-                thread_scroll =
-                    thread_scroll.child(self.render_message_card(msg, collapsible, theme, cx));
+                let end_child = child_ix;
+                child_ix += 1;
+                thread_scroll = thread_scroll
+                    .child(self.render_message_header(msg, collapsible, "", theme, cx))
+                    .child(self.render_message_body(msg, theme, cx));
+                spans.push(ReaderSpan {
+                    msg_index,
+                    header_child,
+                    end_child,
+                    expanded: true,
+                });
             }
+        }
+
+        let pinned = pinned_reader_header(&self.reader_scroll, &spans);
+        let mut scroll_port =
+            fl_yscroll(&self.reader_scroll, theme, "reader-sb", thread_scroll).flex_1();
+        if let Some((msg_index, translate)) = pinned {
+            let msg = &thread.messages[msg_index];
+            scroll_port = scroll_port.child(
+                div()
+                    .absolute()
+                    .top(translate)
+                    .left_0()
+                    .right(px(SCROLLBAR_SIZE))
+                    .pl(px(READER_PAD_X))
+                    .pr(px(READER_PAD_X))
+                    .bg(theme.bg)
+                    .block_mouse_except_scroll()
+                    .child(self.render_message_header(msg, collapsible, "-pin", theme, cx)),
+            );
         }
 
         let reply_focused = self.active_input == ActiveInput::QuickReply;
@@ -4168,70 +5031,121 @@ impl MailApp {
             .reply_target(&self.store.self_emails(&thread.account_id))
             .map(|a| a.display_short().to_string())
             .unwrap_or_else(|| thread.latest_sender_short().to_string());
-        let composer = div()
-            .p(px(16.0))
-            .border_t_1()
-            .border_color(theme.line)
-            .bg(theme.bg)
-            .child(
-                fl_panel(theme, true, reply_focused)
-                    .id("quick-reply-panel")
-                    .p(px(14.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_input = ActiveInput::QuickReply;
-                        cx.notify();
-                    }))
-                    .context_menu(ContextTarget::Input(ActiveInput::QuickReply), cx)
-                    .child(
-                        div()
-                            .text_color(theme.mute)
-                            .text_size(px(13.0))
-                            .child(if self.quick_reply_draft.is_empty() && !reply_focused {
-                                "Press R or click here to write a quick reply…"
-                            } else {
-                                "Reply"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .min_h(px(48.0))
-                            .w_full()
-                            .child(self.quick_reply_draft.render_content(
-                                "",
-                                reply_focused,
-                                false,
-                                true,
-                                14.0,
-                                20.0,
-                                theme,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .pt(px(8.0))
-                            .border_t_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(fl_chip(format!("to {reply_to}"), false, theme))
-                            .child(
-                                fl_button(
-                                    "btn-send-reply",
-                                    "Send reply",
-                                    Some("Ctrl+Enter"),
-                                    ButtonVariant::Primary,
+        let reply_line = self
+            .quick_reply_draft
+            .as_str()
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let reply_blank = reply_line.is_empty();
+        let composer = if reply_focused {
+            div()
+                .p(px(16.0))
+                .border_t_1()
+                .border_color(theme.line)
+                .bg(theme.bg)
+                .child(
+                    fl_panel(theme, true, true)
+                        .id("quick-reply-panel")
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx)))
+                        .context_menu(ContextTarget::Input(ActiveInput::QuickReply), cx)
+                        .child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(13.0))
+                                .child("Reply"),
+                        )
+                        .child(fl_yscroll_max(
+                            &self.reply_scroll,
+                            theme,
+                            "reply-sb",
+                            px(140.0),
+                            div()
+                                .id("quick-reply-body")
+                                .min_h(px(64.0))
+                                .w_full()
+                                .child(self.quick_reply_draft.render_content(
+                                    "",
+                                    true,
+                                    false,
+                                    true,
+                                    14.0,
+                                    20.0,
                                     theme,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.send_quick_reply(cx))),
-                            ),
-                    ),
-            );
+                                )),
+                        ))
+                        .child(
+                            div()
+                                .pt(px(8.0))
+                                .border_t_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(fl_chip(format!("to {reply_to}"), false, theme))
+                                .child(
+                                    fl_button_with_icon(
+                                        "btn-send-reply",
+                                        Icon::Send,
+                                        "Send reply",
+                                        Some("Ctrl+Enter"),
+                                        ButtonVariant::Primary,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_quick_reply(cx))),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .px(px(16.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(theme.line)
+                .bg(theme.bg)
+                .child(
+                    div()
+                        .id("quick-reply-collapsed")
+                        .h(px(36.0))
+                        .w_full()
+                        .px(px(12.0))
+                        .bg(theme.surf)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(if reply_blank { theme.mute } else { theme.ink })
+                                .text_size(px(13.0))
+                                .child(if reply_blank {
+                                    format!("Reply to {reply_to}…")
+                                } else {
+                                    reply_line
+                                }),
+                        )
+                        .when(reply_blank, |row| row.child(fl_kbd("R", theme)))
+                )
+                .into_any_element()
+        };
 
         div()
             .flex_1()
@@ -4240,7 +5154,17 @@ impl MailApp {
             .bg(theme.bg)
             .flex()
             .flex_col()
-            .child(thread_scroll)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(READER_PAD_X))
+                    .pt(px(16.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .child(header_panel),
+            )
+            .child(scroll_port)
             .child(composer)
             .into_any_element()
     }
@@ -4253,8 +5177,8 @@ impl MailApp {
     ) -> gpui::Div {
         let presets = [
             (ProviderKind::Purelymail, "Purelymail"),
-            (ProviderKind::Gmail, "Gmail (App Password)"),
-            (ProviderKind::Outlook, "Outlook (OAuth2 · Phase 3)"),
+            (ProviderKind::Gmail, "Gmail (OAuth2)"),
+            (ProviderKind::Outlook, "Outlook (OAuth2)"),
         ];
 
         let mut preset_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
@@ -4279,9 +5203,14 @@ impl MailApp {
             );
         }
 
+        let oauth = self.add_preset.oauth_only();
         let name_active = self.active_input == ActiveInput::AddDisplayName;
         let email_active = self.active_input == ActiveInput::AddEmail;
-        let pass_active = self.active_input == ActiveInput::AddPassword;
+        let secret_active = if oauth {
+            self.active_input == ActiveInput::AddClientId
+        } else {
+            self.active_input == ActiveInput::AddPassword
+        };
         let imap_active = self.active_input == ActiveInput::AddImapHost;
         let smtp_active = self.active_input == ActiveInput::AddSmtpHost;
 
@@ -4298,11 +5227,27 @@ impl MailApp {
                     .child(preset_row),
             );
 
-        if self.add_preset == ProviderKind::Outlook {
+        if oauth {
             body = body.child(fl_notice(
                 NoticeKind::Info,
-                "Personal Outlook requires OAuth2 PKCE",
-                "Microsoft retired basic password login for personal Outlook accounts. OAuth2 PKCE lands in Phase 3; Purelymail and Gmail App Passwords connect live now.",
+                "OAuth2 only",
+                format!(
+                    "{} signs in with OAuth 2.0 only. Paste the desktop app client ID, then approve access in the browser. The refresh token is stored in the OS keyring; no mailbox password is used.",
+                    self.add_preset.display_name()
+                ),
+                None,
+                theme,
+            ));
+        }
+        if self.add_connecting
+            && let Some(url) = &self.add_oauth_url
+        {
+            body = body.child(fl_notice(
+                NoticeKind::Info,
+                "Waiting for the browser",
+                format!(
+                    "Approve access, then return here. If the browser did not open, use this URL:\n{url}"
+                ),
                 None,
                 theme,
             ));
@@ -4346,7 +5291,7 @@ impl MailApp {
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if name_active { theme.sig } else { theme.line2 })
+                        .border_color(if name_active { theme.sig } else { theme.line })
                         .flex()
                         .items_center()
                         .cursor_pointer()
@@ -4378,7 +5323,7 @@ impl MailApp {
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if email_active { theme.sig } else { theme.line2 })
+                        .border_color(if email_active { theme.sig } else { theme.line })
                         .flex()
                         .items_center()
                         .cursor_pointer()
@@ -4406,33 +5351,56 @@ impl MailApp {
                     div()
                         .text_color(theme.mute)
                         .text_size(px(13.0))
-                        .child("Password / App Password (stored in OS keyring)"),
+                        .child(if oauth {
+                            "OAuth client ID (desktop app, public PKCE)"
+                        } else {
+                            "Password / App Password (stored in OS keyring)"
+                        }),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-password-field")))
+                .child({
+                    let field = div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-{}",
+                            if oauth { "client-field" } else { "password-field" }
+                        )))
                         .h(px(40.0))
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if pass_active { theme.sig } else { theme.line2 })
+                        .border_color(if secret_active { theme.sig } else { theme.line })
                         .flex()
                         .items_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::AddPassword;
+                            this.active_input = if this.add_preset.oauth_only() {
+                                ActiveInput::AddClientId
+                            } else {
+                                ActiveInput::AddPassword
+                            };
                             cx.notify();
-                        }))
-                        .child(self.add_password.render_content(
+                        }));
+                    if oauth {
+                        field.child(self.add_client_id.render_content(
+                            "Desktop app client ID",
+                            secret_active,
+                            false,
+                            false,
+                            14.0,
+                            20.0,
+                            theme,
+                        ))
+                    } else {
+                        field.child(self.add_password.render_content(
                             "••••••••••••",
-                            pass_active,
+                            secret_active,
                             true,
                             false,
                             14.0,
                             20.0,
                             theme,
-                        )),
-                ),
+                        ))
+                    }
+                }),
         )
         .child(
             div()
@@ -4458,7 +5426,7 @@ impl MailApp {
                                 .px(px(12.0))
                                 .bg(theme.bg)
                                 .border_1()
-                                .border_color(if imap_active { theme.sig } else { theme.line2 })
+                                .border_color(if imap_active { theme.sig } else { theme.line })
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -4487,7 +5455,11 @@ impl MailApp {
                             div()
                                 .text_color(theme.mute)
                                 .text_size(px(13.0))
-                                .child("SMTP host (465 TLS)"),
+                                .child(if self.add_preset == ProviderKind::Outlook {
+                                    "SMTP host (587 STARTTLS)"
+                                } else {
+                                    "SMTP host (465 TLS)"
+                                }),
                         )
                         .child(
                             div()
@@ -4496,7 +5468,7 @@ impl MailApp {
                                 .px(px(12.0))
                                 .bg(theme.bg)
                                 .border_1()
-                                .border_color(if smtp_active { theme.sig } else { theme.line2 })
+                                .border_color(if smtp_active { theme.sig } else { theme.line })
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -4518,16 +5490,26 @@ impl MailApp {
         )
     }
 
-    fn render_onboarding(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_onboarding(
+        &self,
+        theme: &FilamentTheme,
+        viewport_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let connect_label = if self.add_connecting {
-            "Connecting…"
+            if self.add_preset.oauth_only() {
+                "Waiting for browser…"
+            } else {
+                "Connecting…"
+            }
+        } else if self.add_preset.oauth_only() {
+            "Sign in & Start"
         } else {
             "Connect & Start"
         };
 
         let card = fl_panel(theme, true, true)
             .w(px(620.0))
-            .border_color(theme.line2)
             .flex()
             .flex_col()
             .child(
@@ -4555,11 +5537,16 @@ impl MailApp {
                             .child("A fast, local-first mail client. Connect your first mailbox to sync mail into encrypted keyring + local SQLite FTS5 storage."),
                     ),
             )
-            .child(
+            .child(fl_yscroll_max(
+                &self.onboard_scroll,
+                theme,
+                "onboard-sb",
+                (viewport_h - px(280.0)).max(px(180.0)),
                 div()
+                    .id("onboard-form")
                     .p(px(24.0))
                     .child(self.render_account_form_fields(theme, "onboard", cx)),
-            )
+            ))
             .child(
                 div()
                     .px(px(24.0))
@@ -4569,30 +5556,7 @@ impl MailApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        fl_button(
-                            "btn-onboard-sample",
-                            "Explore with sample inbox",
-                            None,
-                            ButtonVariant::Ghost,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_onboarding = false;
-                            this.demo_mode = true;
-                            this.active_input = ActiveInput::None;
-                            this.selected_thread_id = this
-                                .store
-                                .filtered_threads(None, FolderRole::Inbox, FilterMode::All, "")
-                                .first()
-                                .and_then(|&i| this.store.threads.get(i))
-                                .map(|t| t.id.clone());
-                            this.sync_braille_state(cx);
-                            this.status_toast = "Sample inbox · open Settings anytime to connect an account".to_string();
-                            cx.notify();
-                        })),
-                    )
+                    .justify_end()
                     .child(
                         fl_button(
                             "btn-onboard-connect",
@@ -4625,10 +5589,15 @@ impl MailApp {
             .into_any_element()
     }
 
-    fn render_command_palette(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_command_palette(
+        &self,
+        theme: &FilamentTheme,
+        viewport_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hover_bg = theme.hover;
         let cmds = self.filtered_palette_commands();
-        let mut list = div().flex().flex_col().py(px(4.0));
+        let mut list = div().id("palette-list").flex().flex_col().py(px(4.0));
         if cmds.is_empty() {
             list = list.child(
                 div()
@@ -4691,7 +5660,7 @@ impl MailApp {
             .w(px(560.0))
             .bg(theme.surf)
             .border_1()
-            .border_color(theme.line2)
+            .border_color(theme.line)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -4721,7 +5690,13 @@ impl MailApp {
                     )
                     .child(fl_kbd("Esc", theme)),
             )
-            .child(list);
+            .child(fl_yscroll_max(
+                &self.palette_scroll,
+                theme,
+                "palette-sb",
+                (viewport_h - px(200.0)).max(px(120.0)),
+                list,
+            ));
 
         div()
             .id("palette-overlay")
@@ -4750,7 +5725,12 @@ impl MailApp {
             .into_any_element()
     }
 
-    fn render_compose_modal(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_compose_modal(
+        &self,
+        theme: &FilamentTheme,
+        viewport_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut account_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
         for acc in &self.store.accounts {
             let acc_id = acc.id.clone();
@@ -4781,6 +5761,7 @@ impl MailApp {
         let body_active = self.active_input == ActiveInput::ComposeBody;
 
         let mut fields_col = div()
+            .id("compose-fields")
             .p(px(20.0))
             .flex()
             .flex_col()
@@ -4853,7 +5834,7 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if to_active { theme.sig } else { theme.line2 })
+                            .border_color(if to_active { theme.sig } else { theme.line })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -4888,7 +5869,7 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if cc_active { theme.sig } else { theme.line2 })
+                            .border_color(if cc_active { theme.sig } else { theme.line })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -4924,7 +5905,7 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if bcc_active { theme.sig } else { theme.line2 })
+                            .border_color(if bcc_active { theme.sig } else { theme.line })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -5052,7 +6033,7 @@ impl MailApp {
                             .px(px(12.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(if subj_active { theme.sig } else { theme.line2 })
+                            .border_color(if subj_active { theme.sig } else { theme.line })
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -5073,16 +6054,18 @@ impl MailApp {
                     ),
             )
             .child(fmt_toolbar)
-            .child(
+            .child(fl_yscroll_max(
+                &self.compose_body_scroll,
+                theme,
+                "compose-body-sb",
+                px(260.0),
                 div()
                     .id("compose-body-field")
                     .min_h(px(160.0))
-                    .max_h(px(260.0))
-                    .overflow_y_scroll()
                     .p(px(12.0))
                     .bg(theme.bg)
                     .border_1()
-                    .border_color(if body_active { theme.sig } else { theme.line2 })
+                    .border_color(if body_active { theme.sig } else { theme.line })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_input = ActiveInput::ComposeBody;
@@ -5098,7 +6081,7 @@ impl MailApp {
                         20.0,
                         theme,
                     )),
-            );
+            ));
 
         if !self.compose_attachments.is_empty() {
             let mut att_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
@@ -5130,7 +6113,6 @@ impl MailApp {
 
         let panel = fl_panel(theme, true, true)
             .w(px(680.0))
-            .border_color(theme.line2)
             .flex()
             .flex_col()
             .child(
@@ -5152,7 +6134,13 @@ impl MailApp {
                     )
                     .child(fl_kbd("Tab to advance", theme)),
             )
-            .child(fields_col)
+            .child(fl_yscroll_max(
+                &self.compose_fields_scroll,
+                theme,
+                "compose-fields-sb",
+                (viewport_h - px(180.0)).max(px(200.0)),
+                fields_col,
+            ))
             .child(
                 div()
                     .px(px(20.0))
@@ -5169,9 +6157,10 @@ impl MailApp {
                             .flex_row()
                             .gap(px(8.0))
                             .child(
-                                fl_button(
+                                fl_button_with_icon(
                                     "btn-compose-attach",
-                                    "+ Attach file",
+                                    Icon::Paperclip,
+                                    "Attach file",
                                     None,
                                     ButtonVariant::Secondary,
                                     theme,
@@ -5213,8 +6202,9 @@ impl MailApp {
                                 })),
                             )
                             .child(
-                                fl_button(
+                                fl_button_with_icon(
                                     "btn-compose-send",
+                                    Icon::Send,
                                     "Send",
                                     Some("Ctrl+Enter"),
                                     ButtonVariant::Signal,
@@ -5257,16 +6247,26 @@ impl MailApp {
             .into_any_element()
     }
 
-    fn render_add_account_modal(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_add_account_modal(
+        &self,
+        theme: &FilamentTheme,
+        viewport_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let connect_label = if self.add_connecting {
-            "Connecting…"
+            if self.add_preset.oauth_only() {
+                "Waiting for browser…"
+            } else {
+                "Connecting…"
+            }
+        } else if self.add_preset.oauth_only() {
+            "Sign in & Save"
         } else {
             "Connect & Save"
         };
 
         let panel = fl_panel(theme, true, true)
             .w(px(600.0))
-            .border_color(theme.line2)
             .flex()
             .flex_col()
             .child(
@@ -5288,11 +6288,16 @@ impl MailApp {
                     )
                     .child(fl_kbd("Tab to advance", theme)),
             )
-            .child(
+            .child(fl_yscroll_max(
+                &self.add_account_scroll,
+                theme,
+                "add-account-sb",
+                (viewport_h - px(220.0)).max(px(180.0)),
                 div()
+                    .id("add-account-form")
                     .p(px(20.0))
                     .child(self.render_account_form_fields(theme, "add", cx)),
-            )
+            ))
             .child(
                 div()
                     .px(px(20.0))
@@ -5362,7 +6367,12 @@ impl MailApp {
             .into_any_element()
     }
 
-    fn render_settings_modal(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_modal(
+        &self,
+        theme: &FilamentTheme,
+        viewport_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut tabs_row = div()
             .px(px(20.0))
             .border_b_1()
@@ -5441,15 +6451,24 @@ impl MailApp {
                         theme,
                     ));
                 }
-                if self.config.accounts.is_empty() {
+                if self.demo_mode {
                     col = col.child(fl_notice(
                         NoticeKind::Info,
-                        "No live accounts configured",
-                        "You are currently viewing the sample inbox. Add your Purelymail or Gmail account to sync real mail.",
+                        "Sample inbox",
+                        "You are viewing sample mail from --demo. Add your Purelymail or Gmail account to sync real mail.",
                         None,
                         theme,
                     ));
-                } else {
+                }
+                if self.config.accounts.is_empty() && !self.demo_mode {
+                    col = col.child(fl_notice(
+                        NoticeKind::Info,
+                        "No accounts configured",
+                        "Add your Purelymail or Gmail account to sync mail.",
+                        None,
+                        theme,
+                    ));
+                } else if !self.config.accounts.is_empty() {
                     for acc in &self.config.accounts {
                         let acc_id = acc.id.clone();
                         let edit_id = acc.id.clone();
@@ -5569,7 +6588,7 @@ impl MailApp {
                                             .border_color(if field_active {
                                                 theme.sig
                                             } else {
-                                                theme.line2
+                                                theme.line
                                             })
                                             .flex()
                                             .items_center()
@@ -5620,9 +6639,10 @@ impl MailApp {
                 }
                 col = col.child(
                     div().pt(px(4.0)).child(
-                        fl_button(
+                        fl_button_with_icon(
                             "set-add-acc",
-                            "+ Add mail account",
+                            Icon::Plus,
+                            "Add mail account",
                             None,
                             ButtonVariant::Primary,
                             theme,
@@ -5665,13 +6685,18 @@ impl MailApp {
                     .child(setting_row(
                         "Theme",
                         "Drafting-sheet dark ground or paper light sheet.",
-                        fl_button(
+                        fl_button_with_icon(
                             "set-theme-toggle",
+                            match self.theme_mode {
+                                ThemeMode::Dark => Icon::Moon,
+                                ThemeMode::Light => Icon::Sun,
+                            },
                             self.theme_mode.label(),
-                            Some("Ctrl+T"),
+                            None,
                             ButtonVariant::Secondary,
                             theme,
                         )
+                        .tooltip(fl_tooltip("Toggle theme", Some("Ctrl+T"), theme))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
                         .into_any_element(),
                     ))
@@ -5824,7 +6849,6 @@ impl MailApp {
 
         let panel = fl_panel(theme, true, true)
             .w(px(640.0))
-            .border_color(theme.line2)
             .flex()
             .flex_col()
             .child(
@@ -5847,7 +6871,17 @@ impl MailApp {
                     .child(fl_kbd("Esc", theme)),
             )
             .child(tabs_row)
-            .child(div().p(px(20.0)).min_h(px(260.0)).child(tab_body))
+            .child(fl_yscroll_max(
+                &self.settings_scroll,
+                theme,
+                "settings-sb",
+                (viewport_h - px(220.0)).max(px(180.0)),
+                div()
+                    .id("settings-body")
+                    .p(px(20.0))
+                    .min_h(px(220.0))
+                    .child(tab_body),
+            ))
             .child(
                 div()
                     .px(px(20.0))
@@ -5901,6 +6935,51 @@ impl MailApp {
     }
 }
 
+/// The thread list's last row: scrollback status for the open folder.
+fn render_list_footer(
+    footer: ListFooter,
+    folder_name: &str,
+    row_h: f32,
+    spinner_frame: usize,
+    theme: &FilamentTheme,
+    cx: &mut Context<MailApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = theme.hover;
+    let row = div()
+        .id("thread-list-footer")
+        .h(px(row_h))
+        .w_full()
+        .px(px(16.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .text_size(px(12.0))
+        .text_color(theme.mute);
+    let retry = |row: gpui::Stateful<gpui::Div>, cx: &mut Context<MailApp>| {
+        row.cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.older_error = None;
+                this.load_older(cx);
+            }))
+    };
+    match footer {
+        ListFooter::Loading => row
+            .child(fl_spinner(spinner_frame, BUTTON_LINE_HEIGHT, theme))
+            .child("Loading older messages…"),
+        ListFooter::More => retry(row, cx)
+            .child(fl_icon(Icon::Sync, ICON_SIZE, theme.mute))
+            .child("Load older messages"),
+        ListFooter::Failed => retry(row, cx)
+            .child("Could not load older messages ·")
+            .child(div().text_color(theme.ink).child("Retry")),
+        ListFooter::Start => row
+            .child(format!("Start of {folder_name}")),
+    }
+}
+
 fn resize_edge(pos: Point<Pixels>, inset: Pixels, size: Size<Pixels>) -> Option<ResizeEdge> {
     if pos.y < inset && pos.x < inset {
         Some(ResizeEdge::TopLeft)
@@ -5927,11 +7006,12 @@ impl Render for MailApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = FilamentTheme::from_mode(self.theme_mode);
         let visible = self.visible_thread_indices();
+        let viewport_h = window.viewport_size().height;
         let decorations = window.window_decorations();
         let resize_inset = px(6.0);
 
         let body_area: AnyElement = if self.show_onboarding {
-            self.render_onboarding(&theme, cx)
+            self.render_onboarding(&theme, viewport_h, cx)
         } else {
             div()
                 .flex_1()
@@ -5959,13 +7039,13 @@ impl Render for MailApp {
             .child(body_area);
 
         if self.palette_open {
-            app_frame = app_frame.child(self.render_command_palette(&theme, cx));
+            app_frame = app_frame.child(self.render_command_palette(&theme, viewport_h, cx));
         } else if self.compose_open {
-            app_frame = app_frame.child(self.render_compose_modal(&theme, cx));
+            app_frame = app_frame.child(self.render_compose_modal(&theme, viewport_h, cx));
         } else if self.add_account_open {
-            app_frame = app_frame.child(self.render_add_account_modal(&theme, cx));
+            app_frame = app_frame.child(self.render_add_account_modal(&theme, viewport_h, cx));
         } else if self.settings_open {
-            app_frame = app_frame.child(self.render_settings_modal(&theme, cx));
+            app_frame = app_frame.child(self.render_settings_modal(&theme, viewport_h, cx));
         }
         if let Some(menu) = self.render_context_menu(&theme, cx) {
             app_frame = app_frame.child(menu);

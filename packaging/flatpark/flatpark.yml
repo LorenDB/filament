@@ -1,0 +1,26 @@
+# Copy this directory to registry/dev.lorendb.FilamentMail/ in the flatpark
+# repo. x86_64 only, until an aarch64 tarball exists.
+#
+# Leave catalog.upstream_approved unset. The shield needs a public statement
+# and a row in FlatPark's upstream-approvals list, added in that repo.
+id: dev.lorendb.FilamentMail
+name: Filament Mail
+summary: Keyboard-first desktop email client
+website: https://lorendb.dev
+source_url: https://github.com/LorenDB/filamentmail
+build:
+  manifest: dev.lorendb.FilamentMail.yml
+  branch: stable
+  mode: extra-data
+  arches: [x86_64]
+catalog:
+  category: Office
+  tags:
+    - Email
+    - Rust
+    - Open source
+update:
+  command: ./resolve-update.sh
+policy:
+  proprietary: false
+  dangerous_permissions: []

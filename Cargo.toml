@@ -42,3 +42,11 @@ filament-ui = { path = "crates/filament-ui" }
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
 stylo_derive = { path = "patches/stylo_derive" }
+
+# Blitz, Stylo, vello_cpu and GPUI are very slow unoptimized: in a plain debug
+# build one 512px strip of an HTML email took ~140 ms to rasterize, so every
+# window resize took about a second to repaint the message. Optimize
+# dependencies in dev builds. Workspace crates stay at opt-level 0, so they
+# still rebuild quickly and debug normally.
+[profile.dev.package."*"]
+opt-level = 3

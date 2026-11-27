@@ -2,11 +2,11 @@
 Type=Application
 Name=Filament Mail
 GenericName=Email Client
-Comment=Lightweight, keyboard-first desktop mail client
+Comment=Keyboard-first desktop email client
 Exec=filament-app
-Icon=filamentmail
+Icon=dev.lorendb.FilamentMail
 Terminal=false
 Categories=Network;Email;
-Keywords=email;mail;imap;smtp;filament;
+Keywords=email;mail;imap;smtp;
 StartupNotify=true
 StartupWMClass=filament-app

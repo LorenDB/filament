@@ -10,8 +10,10 @@ pub enum AuthConfig {
     /// Password or App Password stored in the OS keyring (Secret Service / KWallet).
     /// Never stored in plaintext in config.toml.
     Password { username: String },
-    /// OAuth 2.0 Authorization Code + PKCE with a localhost loopback redirect.
-    /// Refresh tokens are persisted in the OS keyring.
+    /// OAuth 2.0 Authorization Code + PKCE (public client, no password).
+    /// Gmail and Outlook use this flow only. A `client_secret` is optional
+    /// and unused for the normal public-client sign-in. Refresh tokens are
+    /// persisted in the OS keyring.
     OAuth2Pkce {
         client_id: String,
         #[serde(default)]
@@ -435,5 +437,20 @@ mod tests {
         assert!(!acc.server_saves_sent_copy());
         acc.provider = ProviderKind::Gmail;
         assert!(acc.server_saves_sent_copy());
+    }
+
+    #[test]
+    fn gmail_and_outlook_presets_are_public_oauth() {
+        let gmail = AccountConfig::gmail_preset("g", "a@gmail.com", "google-client");
+        let outlook = AccountConfig::outlook_preset("o", "a@outlook.com", "ms-client");
+        assert!(gmail.provider.oauth_only());
+        assert!(outlook.provider.oauth_only());
+        assert!(!AccountConfig::purelymail_preset("p", "a@example.com").provider.oauth_only());
+        let raw = toml::to_string(&gmail).unwrap();
+        assert!(raw.contains("o_auth2_pkce"), "{raw}");
+        assert!(raw.contains("google-client"), "{raw}");
+        assert!(!raw.contains("client_secret"), "{raw}");
+        let back: AccountConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(back.auth, gmail.auth);
     }
 }

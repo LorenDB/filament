@@ -1,4 +1,4 @@
-//! Filament `Menu`: a `surf` panel with a `line2` edge holding 36px action rows.
+//! Filament `Menu`: a `surf` panel with a `line` edge holding 36px action rows.
 //!
 //! The highlighted row (pointer or keyboard) gets `surf2` plus a 1px `ink` inset, per the
 //! Menu spec. `danger` rows are `sig`, the only colour in the menu; `disabled` rows stay
@@ -123,7 +123,7 @@ pub fn fl_menu(
         .flex_col()
         .bg(theme.surf)
         .border_1()
-        .border_color(theme.line2)
+        .border_color(theme.line)
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
 
@@ -179,7 +179,7 @@ pub fn fl_menu(
                     .px(px(6.0))
                     .py(px(1.0))
                     .border_1()
-                    .border_color(theme.line2)
+                    .border_color(theme.line)
                     .text_color(theme.mute)
                     .text_size(px(12.0))
                     .line_height(px(14.0))

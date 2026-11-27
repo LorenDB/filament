@@ -3993,6 +3993,8 @@ name = "mail-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "getrandom 0.2.17",
  "imap",
  "imap-proto",
  "jiff",
@@ -4003,8 +4005,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "socket2",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "ureq",
 ]
 
 [[package]]

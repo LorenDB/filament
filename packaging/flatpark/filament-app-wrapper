@@ -1,0 +1,6 @@
+#!/bin/sh
+# apply_extra leaves the official binary here. It was linked against
+# org.freedesktop.Platform//26.08, so the runtime loader finds its libraries
+# without an extra search path.
+set -eu
+exec /app/extra/app/filament-app "$@"

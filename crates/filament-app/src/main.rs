@@ -9,8 +9,14 @@ use gpui::{
     WindowDecorations, WindowOptions, prelude::*, px, size,
 };
 
+/// Sample inbox, for screenshots and UI work. Live mail is unchanged.
+fn demo_requested() -> bool {
+    std::env::args().skip(1).any(|arg| arg == "--demo")
+}
+
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    let demo_mode = demo_requested();
+    Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -30,7 +36,7 @@ fn main() {
                         window.refresh();
                     })
                     .detach();
-                    MailApp::new(window, cx)
+                    MailApp::new(window, cx, demo_mode)
                 })
             },
         )

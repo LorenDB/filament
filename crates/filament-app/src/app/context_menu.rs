@@ -35,6 +35,8 @@ pub(super) enum ContextTarget {
         filename: String,
     },
     Input(ActiveInput),
+    /// The Forward button in the reading pane's action bar.
+    ForwardButton,
     HtmlBody {
         message_id: String,
         link: Option<String>,
@@ -48,11 +50,13 @@ pub(super) enum ContextAction {
     Reply,
     ReplyAll,
     Forward,
+    ForwardAsAttachment,
     Archive,
     ToggleFlag,
     ToggleRead,
     Delete,
     OpenFolder,
+    MarkFolderRead,
     OpenAccount,
     ComposeFromAccount,
     SyncNow,
@@ -393,6 +397,7 @@ impl MailApp {
                 m.item("Reply", Some("R"), A::Reply);
                 m.item("Reply all", Some("Shift+A"), A::ReplyAll);
                 m.item("Forward", Some("F"), A::Forward);
+                m.item("Forward as attachment", Some("Shift+F"), A::ForwardAsAttachment);
                 m.separator();
                 m.item_enabled(
                     "Archive",
@@ -425,8 +430,15 @@ impl MailApp {
                     A::Delete,
                 );
             }
-            ContextTarget::Folder(_) => {
+            ContextTarget::Folder(sel) => {
                 m.item("Open", None, A::OpenFolder);
+                m.item_enabled(
+                    "Mark all as read",
+                    None,
+                    A::MarkFolderRead,
+                    self.folder_unread_count(sel) > 0,
+                );
+                m.separator();
                 m.item_enabled("Sync now", Some("Shift+R"), A::SyncNow, !self.is_syncing);
                 m.separator();
                 m.item("Account settings…", Some("Ctrl+,"), A::AccountSettings);
@@ -484,6 +496,10 @@ impl MailApp {
                 m.separator();
                 self.message_items(&mut m, message_id);
             }
+            ContextTarget::ForwardButton => {
+                m.item("Forward", Some("F"), A::Forward);
+                m.item("Forward as attachment", Some("Shift+F"), A::ForwardAsAttachment);
+            }
             ContextTarget::Attachment { .. } => {
                 m.item("Open", None, A::OpenAttachment);
                 m.item("Save to Downloads", None, A::SaveAttachment);
@@ -523,6 +539,7 @@ impl MailApp {
         m.separator();
         m.item("Reply", Some("R"), A::Reply);
         m.item("Forward", Some("F"), A::Forward);
+        m.item("Forward as attachment", None, A::ForwardAsAttachment);
         m.separator();
         m.item_enabled("Open in browser", Some("H"), A::OpenInBrowser, thread_has_html);
         m.item_enabled(
@@ -599,6 +616,18 @@ impl MailApp {
                     _ => {}
                 }
             }
+            A::ForwardAsAttachment => {
+                if let Some(id) = &thread_target {
+                    self.open_thread_target(id, cx);
+                }
+                let message_id = match &target {
+                    T::Message { message_id, .. } | T::HtmlBody { message_id, .. } => {
+                        Some(message_id.clone())
+                    }
+                    _ => None,
+                };
+                self.open_forward_as_attachment(message_id, cx);
+            }
             A::Archive | A::ToggleFlag | A::ToggleRead | A::Delete => {
                 let run = |app: &mut Self, cx: &mut Context<Self>| match action {
                     A::Archive => app.archive_selected(cx),
@@ -614,6 +643,11 @@ impl MailApp {
             A::OpenFolder => {
                 if let T::Folder(sel) = target {
                     self.open_folder(sel, cx);
+                }
+            }
+            A::MarkFolderRead => {
+                if let T::Folder(sel) = target {
+                    self.mark_folder_read(sel, cx);
                 }
             }
             A::OpenAccount => {
@@ -785,7 +819,7 @@ impl MailApp {
     }
 }
 
-fn restrict_to_owner(path: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn restrict_to_owner(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
