@@ -7,6 +7,7 @@ pub mod model;
 pub mod provider;
 pub mod secrets;
 pub mod storage;
+pub mod sync_state;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
 pub use html_preview::{open_sanitized_html_preview, sanitize_html_for_preview};
@@ -18,3 +19,4 @@ pub use model::{
 };
 pub use provider::{MailProvider, SendDraft, SyncEvent};
 pub use storage::MailDb;
+pub use sync_state::{MailboxSyncState, ServerFlags, UidValidityCheck};

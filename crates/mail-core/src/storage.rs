@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct MailDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl MailDb {
@@ -46,6 +46,7 @@ impl MailDb {
         )?;
         let db = Self { conn };
         db.init_schema()?;
+        db.init_sync_state_schema()?;
         Ok(db)
     }
 
