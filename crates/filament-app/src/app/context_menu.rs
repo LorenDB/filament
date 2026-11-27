@@ -222,6 +222,7 @@ impl MailApp {
         self.compose_body.set_text(link.body);
         self.compose_attachments.clear();
         self.compose_in_reply_to = None;
+        self.compose_references.clear();
         self.active_input = if self.compose_to.is_empty() {
             ActiveInput::ComposeTo
         } else if self.compose_subject.is_empty() {

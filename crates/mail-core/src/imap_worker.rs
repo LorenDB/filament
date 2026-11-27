@@ -171,6 +171,19 @@ impl ImapWorker {
     }
 }
 
+/// Groups `(account_id, mailbox, uid)` references (as returned by the
+/// storage helpers) into per-(account, mailbox) UID lists, in a stable order.
+pub fn group_by_mailbox(
+    refs: impl IntoIterator<Item = (String, String, u32)>,
+) -> Vec<((String, String), Vec<u32>)> {
+    let mut grouped: std::collections::BTreeMap<(String, String), Vec<u32>> =
+        std::collections::BTreeMap::new();
+    for (account_id, mailbox, uid) in refs {
+        grouped.entry((account_id, mailbox)).or_default().push(uid);
+    }
+    grouped.into_iter().collect()
+}
+
 /// Merges runs of consecutive `SetFlags` commands. Flags are absolute, so
 /// only the last state per (mailbox, UID) matters; UIDs ending in the same
 /// state are then sent together. Other commands keep their position and
@@ -632,6 +645,24 @@ mod tests {
                 flags("Archive", &[1], true, false),
                 mv("INBOX", &[1]),
                 flags("INBOX", &[1], false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_refs_by_account_and_mailbox() {
+        let grouped = group_by_mailbox(vec![
+            ("b".to_string(), "INBOX".to_string(), 3),
+            ("a".to_string(), "INBOX".to_string(), 2),
+            ("a".to_string(), "INBOX".to_string(), 1),
+            ("a".to_string(), "Sent".to_string(), 9),
+        ]);
+        assert_eq!(
+            grouped,
+            vec![
+                (("a".to_string(), "INBOX".to_string()), vec![2, 1]),
+                (("a".to_string(), "Sent".to_string()), vec![9]),
+                (("b".to_string(), "INBOX".to_string()), vec![3]),
             ]
         );
     }

@@ -1,6 +1,7 @@
 mod context_menu;
 mod links;
 
+use crate::background::run_blocking;
 use crate::html_view::{BlitzHtmlView, HtmlRenderOptions};
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use filament_ui::{
@@ -15,14 +16,19 @@ use gpui::{
     Point, Render, ResizeEdge, ScrollStrategy, SharedString, Size, UniformListScrollHandle, Window,
     canvas, div, point, prelude::*, px, uniform_list,
 };
+use futures::StreamExt;
+use mail_core::imap_smtp::{SentMessage, SyncReport};
+use mail_core::imap_worker::group_by_mailbox;
 use mail_core::{
-    Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, FilterMode,
-    FolderRole, FolderSelection, MailDb, MailStore, MailboxInfo, Message, ProviderKind, SendDraft,
-    imap_smtp, markdown_to_simple_html, mock, open_sanitized_html_preview, secrets,
+    Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, EventSink,
+    FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, MailDb, MailStore,
+    MailboxInfo, Message, ProviderKind, SendDraft, WorkerEvent, imap_smtp,
+    markdown_to_simple_html, mock, open_sanitized_html_preview, secrets,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,10 +42,12 @@ enum ActiveInput {
     ComposeBcc,
     ComposeSubject,
     ComposeBody,
+    AddDisplayName,
     AddEmail,
     AddPassword,
     AddImapHost,
     AddSmtpHost,
+    SettingsDisplayName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,12 +207,14 @@ pub struct MailApp {
     compose_rich_html: bool,
     compose_attachments: Vec<PathBuf>,
     compose_in_reply_to: Option<String>,
+    compose_references: Vec<String>,
     add_account_open: bool,
     add_preset: ProviderKind,
     add_email: TextBuffer,
     add_password: TextBuffer,
     add_imap_host: TextBuffer,
     add_smtp_host: TextBuffer,
+    add_display_name: TextBuffer,
     add_connecting: bool,
     add_error: Option<String>,
     settings_open: bool,
@@ -218,6 +228,43 @@ pub struct MailApp {
     html_views: HashMap<String, Entity<BlitzHtmlView>>,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
     context_menu: Option<ContextMenuState>,
+    /// One persistent IMAP worker per account, created on first use.
+    imap_workers: RefCell<HashMap<String, ImapWorker>>,
+    /// Sink the workers report failures/cache changes into (drained by a
+    /// task started in `new`).
+    worker_events: EventSink,
+    spinner_running: bool,
+    /// Account whose display name is being edited in Settings → Accounts.
+    settings_name_edit: Option<String>,
+    settings_name_buffer: TextBuffer,
+}
+
+/// Everything needed to put a composed message back if sending fails.
+#[derive(Debug, Clone)]
+struct ComposeSnapshot {
+    account_id: String,
+    to: String,
+    cc: String,
+    bcc: String,
+    show_cc: bool,
+    show_bcc: bool,
+    subject: String,
+    body: String,
+    rich_html: bool,
+    attachments: Vec<PathBuf>,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+}
+
+/// Where a send started, so it can be finished (or undone) once SMTP returns.
+#[derive(Debug, Clone)]
+enum SendOrigin {
+    Compose(ComposeSnapshot),
+    QuickReply {
+        thread_id: String,
+        thread_key: Option<String>,
+        body: String,
+    },
 }
 
 fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
@@ -250,7 +297,10 @@ impl MailApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
-        let config = AppConfig::load_or_default().unwrap_or_default();
+        // A config that fails to load is replaced by read-only defaults:
+        // the app still starts, but nothing overwrites the user's file.
+        let (config, config_error) =
+            AppConfig::load_or_read_only_default(&AppConfig::config_path());
         let db = MailDb::open_default().ok();
         let show_onboarding = config.accounts.is_empty();
         let demo_mode = show_onboarding;
@@ -279,6 +329,28 @@ impl MailApp {
             st.mailboxes = mailboxes;
             (st, toast)
         };
+        let status_toast = match &config_error {
+            Some(err) => format!(
+                "Settings could not be loaded ({err}). Running with defaults; changes will NOT be saved until the file is fixed."
+            ),
+            None => status_toast,
+        };
+
+        let (worker_tx, mut worker_rx) = futures::channel::mpsc::unbounded::<WorkerEvent>();
+        let worker_events: EventSink = Arc::new(move |event| {
+            let _ = worker_tx.unbounded_send(event);
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = worker_rx.next().await {
+                if this
+                    .update(cx, |app, cx| app.handle_worker_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let initial_thread_id = if show_onboarding {
             None
@@ -346,12 +418,14 @@ impl MailApp {
             compose_rich_html: true,
             compose_attachments: Vec::new(),
             compose_in_reply_to: None,
+            compose_references: Vec::new(),
             add_account_open: false,
             add_preset: ProviderKind::Purelymail,
             add_email: TextBuffer::new(),
             add_password: TextBuffer::new(),
             add_imap_host: TextBuffer::from_text("imap.purelymail.com"),
             add_smtp_host: TextBuffer::from_text("smtp.purelymail.com"),
+            add_display_name: TextBuffer::new(),
             add_connecting: false,
             add_error: None,
             settings_open: false,
@@ -365,6 +439,11 @@ impl MailApp {
             html_views: HashMap::new(),
             plain_views: HashMap::new(),
             context_menu: None,
+            imap_workers: RefCell::new(HashMap::new()),
+            worker_events,
+            spinner_running: false,
+            settings_name_edit: None,
+            settings_name_buffer: TextBuffer::new(),
         };
 
         if !app.demo_mode {
@@ -615,24 +694,17 @@ impl MailApp {
         let Ok(refs) = db.update_thread_flags(thread_id, unread, flagged) else {
             return;
         };
-        if refs.is_empty() {
-            return;
+        for ((account_id, mailbox), uids) in group_by_mailbox(refs) {
+            self.submit_imap(
+                &account_id,
+                ImapCommand::SetFlags {
+                    mailbox,
+                    uids,
+                    unread,
+                    flagged,
+                },
+            );
         }
-        let accounts = self.config.accounts.clone();
-        std::thread::spawn(move || {
-            let mut by_mb: std::collections::HashMap<(String, String), Vec<u32>> =
-                std::collections::HashMap::new();
-            for (acc_id, mb, uid) in refs {
-                by_mb.entry((acc_id, mb)).or_default().push(uid);
-            }
-            for ((acc_id, mb), uids) in by_mb {
-                if let Some(cfg) = accounts.iter().find(|a| a.id == acc_id)
-                    && let Ok(Some(pw)) = secrets::load_password(&cfg.id)
-                {
-                    let _ = imap_smtp::push_imap_flags(cfg, &pw, &mb, &uids, unread, flagged);
-                }
-            }
-        });
     }
 
     fn persist_and_push_move(
@@ -646,31 +718,120 @@ impl MailApp {
         let Ok(refs) = db.move_thread_folder(thread_id, source, target, permanent_delete) else {
             return;
         };
-        if refs.is_empty() {
+        for ((account_id, mailbox), uids) in group_by_mailbox(refs) {
+            let cmd = if permanent_delete {
+                ImapCommand::Delete { mailbox, uids }
+            } else {
+                ImapCommand::Move {
+                    mailbox,
+                    uids,
+                    target,
+                }
+            };
+            self.submit_imap(&account_id, cmd);
+        }
+    }
+
+    /// Queues `cmd` on the account's persistent IMAP worker, starting the
+    /// worker on first use (or after it exited).
+    fn submit_imap(&self, account_id: &str, cmd: ImapCommand) {
+        let mut workers = self.imap_workers.borrow_mut();
+        if let Some(worker) = workers.get(account_id)
+            && worker.submit(cmd.clone())
+        {
             return;
         }
-        let accounts = self.config.accounts.clone();
-        std::thread::spawn(move || {
-            let mut by_mb: std::collections::HashMap<(String, String), Vec<u32>> =
-                std::collections::HashMap::new();
-            for (acc_id, mb, uid) in refs {
-                by_mb.entry((acc_id, mb)).or_default().push(uid);
+        workers.remove(account_id);
+        let Some(cfg) = self.config.accounts.iter().find(|a| a.id == account_id) else {
+            return;
+        };
+        if !matches!(cfg.auth, AuthConfig::Password { .. }) {
+            return;
+        }
+        match ImapWorker::spawn(cfg.clone(), MailDb::db_path(), self.worker_events.clone()) {
+            Ok(worker) => {
+                worker.submit(cmd);
+                workers.insert(account_id.to_string(), worker);
             }
-            for ((acc_id, mb), uids) in by_mb {
-                if let Some(cfg) = accounts.iter().find(|a| a.id == acc_id)
-                    && let Ok(Some(pw)) = secrets::load_password(&cfg.id)
-                {
-                    let _ = imap_smtp::move_imap_messages(
-                        cfg,
-                        &pw,
-                        &mb,
-                        &uids,
-                        target,
-                        permanent_delete,
-                    );
+            Err(err) => (self.worker_events)(WorkerEvent::Failed {
+                account_id: account_id.to_string(),
+                action: cmd.describe(),
+                detail: format!("could not start the IMAP worker: {err}"),
+            }),
+        }
+    }
+
+    fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
+        let label_of = |app: &Self, account_id: &str| {
+            app.store
+                .account_by_id(account_id)
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| account_id.to_string())
+        };
+        match event {
+            WorkerEvent::Failed {
+                account_id,
+                action,
+                detail,
+            } => {
+                let label = label_of(self, &account_id);
+                self.status_toast =
+                    format!("Server update failed ({label}) · {action}: {detail}");
+            }
+            WorkerEvent::Warning { account_id, detail } => {
+                let label = label_of(self, &account_id);
+                self.status_toast = format!("{label}: {detail}");
+            }
+            WorkerEvent::CacheChanged { .. } => self.reload_store_from_db(cx),
+        }
+        cx.notify();
+    }
+
+    /// Reloads mailboxes and threads from the local cache.
+    fn reload_store_from_db(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        if let Some(db) = &self.db {
+            if let Ok(mbs) = db.load_mailboxes() {
+                self.store.mailboxes = mbs;
+            }
+            if let Ok(threads) = db.load_threads() {
+                self.store.threads = threads;
+            }
+        }
+        self.ensure_valid_selection(cx);
+    }
+
+    /// Animates the sync spinner on its own timer while `is_syncing`.
+    fn ensure_spinner(&mut self, cx: &mut Context<Self>) {
+        if self.spinner_running {
+            return;
+        }
+        self.spinner_running = true;
+        self.spinner_frame = 0;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if !app.is_syncing {
+                            app.spinner_running = false;
+                            return false;
+                        }
+                        app.spinner_frame = (app.spinner_frame + 1) % SPINNER_FRAMES.len();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
                 }
             }
-        });
+        })
+        .detach();
     }
 
     fn trigger_sync(&mut self, cx: &mut Context<Self>) {
@@ -680,71 +841,53 @@ impl MailApp {
 
         if self.demo_mode {
             self.is_syncing = true;
-            self.spinner_frame = 0;
             self.status_toast = "Demo sync · add an account for live IMAP".to_string();
+            self.ensure_spinner(cx);
             cx.notify();
 
             cx.spawn(async move |this, cx| {
-                for tick in 0..12u8 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(80))
-                        .await;
-                    let ok = this
-                        .update(cx, |app, cx| {
-                            if tick == 11 {
-                                app.is_syncing = false;
-                                app.status_toast =
-                                    "Sample inbox ready · open Settings to connect your account"
-                                        .to_string();
-                            } else {
-                                app.spinner_frame =
-                                    (app.spinner_frame + 1) % SPINNER_FRAMES.len();
-                            }
-                            cx.notify();
-                        })
-                        .is_ok();
-                    if !ok {
-                        break;
-                    }
-                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(960))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.is_syncing = false;
+                    app.status_toast =
+                        "Sample inbox ready · open Settings to connect your account".to_string();
+                    cx.notify();
+                });
             })
             .detach();
             return;
         }
 
         self.is_syncing = true;
-        self.spinner_frame = 0;
         self.status_toast = "Syncing accounts & upstream folders…".to_string();
+        self.ensure_spinner(cx);
         cx.notify();
 
         let accounts = self.config.accounts.clone();
         let sync_limit = self.config.initial_sync_limit.max(10);
-        let (tx, rx) = mpsc::channel::<(Vec<(String, AccountStatus)>, usize, Option<String>)>();
+        let job = run_blocking("sync", move || {
+            let mut statuses = Vec::new();
+            let mut total = SyncReport::default();
+            let mut first_err = None;
 
-        std::thread::spawn(move || {
             let mut db = match MailDb::open_default() {
                 Ok(db) => db,
-                Err(err) => {
-                    let _ = tx.send((Vec::new(), 0, Some(format!("SQLite error: {err}"))));
-                    return;
-                }
+                Err(err) => return (statuses, total, Some(format!("SQLite error: {err}"))),
             };
-
-            let mut statuses = Vec::new();
-            let mut total_new = 0usize;
-            let mut first_err = None;
 
             for cfg in &accounts {
                 match &cfg.auth {
                     AuthConfig::Password { .. } => match secrets::load_password(&cfg.id) {
                         Ok(Some(pw)) => {
                             match imap_smtp::sync_account(cfg, &pw, &mut db, sync_limit) {
-                                Ok(n) => {
-                                    total_new += n;
+                                Ok(report) => {
+                                    total.add(report);
                                     statuses.push((cfg.id.clone(), AccountStatus::Connected));
                                 }
                                 Err(err) => {
-                                    let msg = err.to_string();
+                                    let msg = format!("{err:#}");
                                     if first_err.is_none() {
                                         first_err = Some(format!("{}: {msg}", cfg.label));
                                     }
@@ -777,18 +920,15 @@ impl MailApp {
                 }
             }
 
-            let _ = tx.send((statuses, total_new, first_err));
+            (statuses, total, first_err)
         });
 
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-
-                if let Ok((statuses, total_new, first_err)) = rx.try_recv() {
-                    let _ = this.update(cx, |app, cx| {
-                        app.is_syncing = false;
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_syncing = false;
+                match result {
+                    Ok((statuses, report, first_err)) => {
                         for (acc_id, status) in statuses {
                             if let Some(acc) =
                                 app.store.accounts.iter_mut().find(|a| a.id == acc_id)
@@ -796,38 +936,32 @@ impl MailApp {
                                 acc.status = status;
                             }
                         }
-                        if let Some(db) = &app.db {
-                            if let Ok(mbs) = db.load_mailboxes() {
-                                app.store.mailboxes = mbs;
-                            }
-                            if let Ok(threads) = db.load_threads() {
-                                app.store.threads = threads;
-                                app.ensure_valid_selection(cx);
-                            }
+                        app.reload_store_from_db(cx);
+                        let mut summary = format!(
+                            "{} new · {} updated · {} removed",
+                            report.fetched, report.flags_updated, report.removed
+                        );
+                        if report.uidvalidity_resets > 0 {
+                            summary.push_str(&format!(
+                                " · {} folder(s) reset by server (UIDVALIDITY)",
+                                report.uidvalidity_resets
+                            ));
                         }
                         app.status_toast = match first_err {
-                            Some(err) => format!("Sync finished with error: {err}"),
+                            Some(err) => format!("Sync finished with error: {err} · {summary}"),
                             None => format!(
-                                "Synced · {total_new} new · {} thread(s), {} folder(s)",
+                                "Synced · {summary} · {} thread(s), {} folder(s)",
                                 app.store.threads.len(),
                                 app.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
                             ),
                         };
-                        cx.notify();
-                    });
-                    break;
+                    }
+                    Err(err) => {
+                        app.status_toast = format!("Sync failed: {err}");
+                    }
                 }
-
-                let still_alive = this
-                    .update(cx, |app, cx| {
-                        app.spinner_frame = (app.spinner_frame + 1) % SPINNER_FRAMES.len();
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !still_alive {
-                    break;
-                }
-            }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -860,9 +994,8 @@ impl MailApp {
             let limit = self.config.initial_sync_limit.min(35);
             self.status_toast = format!("Syncing folder {mailbox_name}…");
             cx.notify();
-            let (tx, rx) = mpsc::channel::<Result<usize, String>>();
-            std::thread::spawn(move || {
-                let res = match (secrets::load_password(&cfg.id), MailDb::open_default()) {
+            let job = run_blocking("folder-sync", move || {
+                match (secrets::load_password(&cfg.id), MailDb::open_default()) {
                     (Ok(Some(pw)), Ok(mut db)) => imap_smtp::sync_single_mailbox(
                         &cfg,
                         &pw,
@@ -871,36 +1004,27 @@ impl MailApp {
                         &mut db,
                         limit,
                     )
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| format!("{e:#}")),
                     (Ok(None), _) => Err("Password missing in keyring".to_string()),
                     (Err(e), _) => Err(e.to_string()),
                     (_, Err(e)) => Err(e.to_string()),
-                };
-                let _ = tx.send(res);
+                }
             });
             cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(80))
-                        .await;
-                    if let Ok(res) = rx.try_recv() {
-                        let _ = this.update(cx, |app, cx| {
-                            if let Ok(n) = res {
-                                if let Some(db) = &app.db
-                                    && let Ok(threads) = db.load_threads()
-                                {
-                                    app.store.threads = threads;
-                                    app.ensure_valid_selection(cx);
-                                }
-                                app.status_toast = format!("Folder synced ({n} message(s))");
-                            } else if let Err(err) = res {
-                                app.status_toast = format!("Folder sync failed: {err}");
-                            }
-                            cx.notify();
-                        });
-                        break;
+                let res = job.await.and_then(|r| r);
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(report) => {
+                            app.reload_store_from_db(cx);
+                            app.status_toast =
+                                format!("Folder synced ({} message(s))", report.fetched);
+                        }
+                        Err(err) => {
+                            app.status_toast = format!("Folder sync failed: {err}");
+                        }
                     }
-                }
+                    cx.notify();
+                });
             })
             .detach();
             return;
@@ -1004,17 +1128,19 @@ impl MailApp {
                 .reply_target(&self_emails)
                 .map(|a| a.email)
                 .unwrap_or_default();
-            // TODO: pass `_references` once SendDraft carries a References list.
-            let (in_reply_to, _references) = t.reply_headers();
+            let (in_reply_to, references) = t.reply_headers();
             let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
                 t.subject.clone()
             } else {
                 format!("Re: {}", t.subject)
             };
             let thread_key = id.split_once("::").map(|(_, k)| k.to_string());
-            (t.account_id.clone(), recipient, subj, in_reply_to, thread_key)
+            (t.account_id.clone(), recipient, subj, in_reply_to, references, thread_key)
         });
 
+        // Optimistic: the reply shows in the thread right away; if SMTP
+        // fails, the store is reloaded from the DB (dropping it) and the
+        // text is restored.
         if self.store.append_reply(&id, &body).is_none() {
             return;
         }
@@ -1032,7 +1158,8 @@ impl MailApp {
             return;
         }
 
-        if let Some((account_id, recipient, subject, in_reply_to, thread_key)) = thread_info
+        if let Some((account_id, recipient, subject, in_reply_to, references, thread_key)) =
+            thread_info
             && !recipient.is_empty()
             && let Some(cfg) = self
                 .config
@@ -1041,17 +1168,6 @@ impl MailApp {
                 .find(|a| a.id == account_id)
                 .cloned()
         {
-            if let Some(db) = &mut self.db {
-                let _ = db.record_local_sent(
-                    &cfg.id,
-                    Address::new(cfg.label.clone(), cfg.email.clone()),
-                    vec![Address::from_email(recipient.clone())],
-                    &subject,
-                    &body,
-                    thread_key.as_deref(),
-                    None,
-                );
-            }
             self.status_toast = format!("Sending reply via {}…", cfg.label);
             cx.notify();
 
@@ -1061,13 +1177,24 @@ impl MailApp {
                 cc: Vec::new(),
                 bcc: Vec::new(),
                 subject,
-                body_text: body,
+                body_text: body.clone(),
                 body_html: None,
                 attachments: Vec::new(),
+                references,
                 in_reply_to,
             };
-            self.spawn_smtp_send(cfg, draft, cx);
+            let origin = SendOrigin::QuickReply {
+                thread_id: id,
+                thread_key,
+                body,
+            };
+            self.spawn_smtp_send(cfg, draft, origin, cx);
         } else {
+            self.reload_store_from_db(cx);
+            self.quick_reply_draft.set_text(body);
+            self.active_input = ActiveInput::QuickReply;
+            self.status_toast =
+                "Reply NOT sent: no recipient or account found for this conversation".to_string();
             cx.notify();
         }
     }
@@ -1078,6 +1205,7 @@ impl MailApp {
         self.settings_open = false;
         self.compose_open = true;
         self.compose_in_reply_to = None;
+        self.compose_references.clear();
         if let Some(acc) = &self.active_account {
             self.compose_account_id = acc.clone();
         }
@@ -1105,8 +1233,7 @@ impl MailApp {
         } else {
             format!("Re: {}", t.subject)
         };
-        // TODO: carry `_references` into the compose state once SendDraft has it.
-        let (in_reply_to, _references) = t.reply_headers();
+        let (in_reply_to, references) = t.reply_headers();
         let account_id = t.account_id.clone();
 
         self.palette_open = false;
@@ -1123,6 +1250,7 @@ impl MailApp {
         self.compose_body.clear();
         self.compose_attachments.clear();
         self.compose_in_reply_to = in_reply_to;
+        self.compose_references = references;
         self.active_input = ActiveInput::ComposeBody;
         cx.notify();
     }
@@ -1182,6 +1310,7 @@ impl MailApp {
         self.compose_body = TextBuffer::from_text(quoted);
         self.compose_attachments.clear();
         self.compose_in_reply_to = None;
+        self.compose_references.clear();
         self.active_input = ActiveInput::ComposeTo;
         cx.notify();
     }
@@ -1272,127 +1401,272 @@ impl MailApp {
         }
 
         let account_id = self.compose_account_id.clone();
-        let attachments = std::mem::take(&mut self.compose_attachments);
-        let rich_html = self.compose_rich_html;
-        let in_reply_to = self.compose_in_reply_to.take();
+        // Kept until SMTP accepts the message, so a failure loses nothing.
+        let snapshot = ComposeSnapshot {
+            account_id: account_id.clone(),
+            to: self.compose_to.as_str().to_string(),
+            cc: self.compose_cc.as_str().to_string(),
+            bcc: self.compose_bcc.as_str().to_string(),
+            show_cc: self.compose_show_cc,
+            show_bcc: self.compose_show_bcc,
+            subject: self.compose_subject.as_str().to_string(),
+            body: self.compose_body.as_str().to_string(),
+            rich_html: self.compose_rich_html,
+            attachments: self.compose_attachments.clone(),
+            in_reply_to: self.compose_in_reply_to.clone(),
+            references: self.compose_references.clone(),
+        };
 
-        if let Some(thread_id) =
-            self.store
-                .create_sent_thread(&account_id, &to_raw, &subj, &body)
-        {
-            self.compose_to.clear();
-            self.compose_cc.clear();
-            self.compose_bcc.clear();
-            self.compose_show_cc = false;
-            self.compose_show_bcc = false;
-            self.compose_subject.clear();
-            self.compose_body.clear();
-            self.compose_open = false;
-            self.active_input = ActiveInput::None;
-            if self.folder_selection == FolderSelection::Role(FolderRole::Sent) {
-                self.selected_thread_id = Some(thread_id);
-                self.sync_braille_state(cx);
-            }
-
-            if self.demo_mode {
+        if self.demo_mode {
+            if let Some(thread_id) =
+                self.store
+                    .create_sent_thread(&account_id, &to_raw, &subj, &body)
+            {
+                self.clear_compose();
+                if self.folder_selection == FolderSelection::Role(FolderRole::Sent) {
+                    self.selected_thread_id = Some(thread_id);
+                    self.sync_braille_state(cx);
+                }
                 let account_label = self
                     .store
                     .account_by_id(&account_id)
                     .map(|a| a.label.clone())
                     .unwrap_or_else(|| "account".to_string());
                 self.status_toast = format!("Message sent via {account_label} (demo)");
-                cx.notify();
-                return;
             }
-
-            if let Some(cfg) = self
-                .config
-                .accounts
-                .iter()
-                .find(|a| a.id == account_id)
-                .cloned()
-            {
-                let split_addrs = |raw: &str| -> Vec<String> {
-                    raw.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                };
-                let to_list = split_addrs(&to_raw);
-                let cc_list = split_addrs(&cc_raw);
-                let bcc_list = split_addrs(&bcc_raw);
-
-                if let Some(db) = &mut self.db {
-                    let addrs = to_list
-                        .iter()
-                        .map(|e| Address::from_email(e.clone()))
-                        .collect();
-                    let _ = db.record_local_sent(
-                        &cfg.id,
-                        Address::new(cfg.label.clone(), cfg.email.clone()),
-                        addrs,
-                        &subj,
-                        &body,
-                        None,
-                        None,
-                    );
-                }
-                self.status_toast = format!("Sending message via {}…", cfg.label);
-                cx.notify();
-
-                let body_html = if rich_html {
-                    Some(markdown_to_simple_html(&body))
-                } else {
-                    None
-                };
-
-                let draft = SendDraft {
-                    account_id: cfg.id.clone(),
-                    to: to_list,
-                    cc: cc_list,
-                    bcc: bcc_list,
-                    subject: subj,
-                    body_text: body,
-                    body_html,
-                    attachments,
-                    in_reply_to,
-                };
-                self.spawn_smtp_send(cfg, draft, cx);
-            }
+            cx.notify();
+            return;
         }
+
+        let Some(cfg) = self
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+        else {
+            self.status_toast =
+                format!("Message NOT sent: account {account_id} is not configured");
+            cx.notify();
+            return;
+        };
+
+        let split_addrs = |raw: &str| -> Vec<String> {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let body_html = snapshot
+            .rich_html
+            .then(|| markdown_to_simple_html(&body));
+        let draft = SendDraft {
+            account_id: cfg.id.clone(),
+            to: split_addrs(&to_raw),
+            cc: split_addrs(&cc_raw),
+            bcc: split_addrs(&bcc_raw),
+            subject: subj,
+            body_text: body,
+            body_html,
+            attachments: snapshot.attachments.clone(),
+            references: snapshot.references.clone(),
+            in_reply_to: snapshot.in_reply_to.clone(),
+        };
+
+        self.clear_compose();
+        self.status_toast = format!("Sending message via {}…", cfg.label);
+        cx.notify();
+        self.spawn_smtp_send(cfg, draft, SendOrigin::Compose(snapshot), cx);
     }
 
-    fn spawn_smtp_send(&self, cfg: AccountConfig, draft: SendDraft, cx: &mut Context<Self>) {
-        let (tx, rx) = mpsc::channel::<Result<(), String>>();
-        let label = cfg.label.clone();
-        std::thread::spawn(move || {
-            let res = match secrets::load_password(&cfg.id) {
-                Ok(Some(pw)) => imap_smtp::send_smtp(&cfg, &pw, &cfg.label, &draft)
-                    .map_err(|e| e.to_string()),
-                Ok(None) => Err("Password not found in OS keyring".to_string()),
-                Err(e) => Err(format!("Keyring error: {e}")),
-            };
-            let _ = tx.send(res);
+    /// Empties and closes the composer.
+    fn clear_compose(&mut self) {
+        self.compose_to.clear();
+        self.compose_cc.clear();
+        self.compose_bcc.clear();
+        self.compose_show_cc = false;
+        self.compose_show_bcc = false;
+        self.compose_subject.clear();
+        self.compose_body.clear();
+        self.compose_attachments.clear();
+        self.compose_in_reply_to = None;
+        self.compose_references.clear();
+        self.compose_open = false;
+        self.active_input = ActiveInput::None;
+    }
+
+    /// Reopens the composer with a message whose send failed.
+    fn restore_compose(&mut self, snap: ComposeSnapshot) {
+        self.palette_open = false;
+        self.add_account_open = false;
+        self.settings_open = false;
+        self.compose_account_id = snap.account_id;
+        self.compose_to.set_text(snap.to);
+        self.compose_cc.set_text(snap.cc);
+        self.compose_bcc.set_text(snap.bcc);
+        self.compose_show_cc = snap.show_cc;
+        self.compose_show_bcc = snap.show_bcc;
+        self.compose_subject.set_text(snap.subject);
+        self.compose_body = TextBuffer::from_text(snap.body);
+        self.compose_rich_html = snap.rich_html;
+        self.compose_attachments = snap.attachments;
+        self.compose_in_reply_to = snap.in_reply_to;
+        self.compose_references = snap.references;
+        self.compose_open = true;
+        self.active_input = ActiveInput::ComposeBody;
+    }
+
+    fn spawn_smtp_send(
+        &self,
+        cfg: AccountConfig,
+        draft: SendDraft,
+        origin: SendOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        let send_cfg = cfg.clone();
+        let send_draft = draft.clone();
+        let job = run_blocking("smtp-send", move || -> Result<SentMessage, String> {
+            match secrets::load_password(&send_cfg.id) {
+                Ok(Some(pw)) => imap_smtp::send_smtp(&send_cfg, &pw, &send_draft)
+                    .map_err(|e| format!("{e:#}")),
+                Ok(None) => Err("password not found in OS keyring".to_string()),
+                Err(e) => Err(format!("keyring error: {e}")),
+            }
         });
 
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                if let Ok(res) = rx.try_recv() {
-                    let _ = this.update(cx, |app, cx| {
-                        app.status_toast = match res {
-                            Ok(()) => format!("Sent via {label}"),
-                            Err(err) => format!("SMTP send failed ({label}): {err}"),
-                        };
-                        cx.notify();
-                    });
-                    break;
-                }
-            }
+            let result = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| app.finish_send(cfg, draft, origin, result, cx));
         })
         .detach();
+    }
+
+    /// Completes a send: on success records the Sent copy (locally, and on
+    /// the server for providers that don't file it themselves); on failure
+    /// gives the text back and says so plainly.
+    fn finish_send(
+        &mut self,
+        cfg: AccountConfig,
+        draft: SendDraft,
+        origin: SendOrigin,
+        result: Result<SentMessage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = cfg.label.clone();
+        let sent = match result {
+            Ok(sent) => sent,
+            Err(err) => {
+                self.status_toast = match origin {
+                    SendOrigin::Compose(snap) => {
+                        let composer_busy = self.compose_open
+                            && !(self.compose_to.is_empty() && self.compose_body.is_empty());
+                        if composer_busy {
+                            // Don't clobber a newer draft; park the failed one.
+                            let saved = self.save_failed_send_as_draft(&cfg, &draft);
+                            format!(
+                                "Message NOT sent via {label}: {err}{}",
+                                if saved { " · saved to Drafts" } else { "" }
+                            )
+                        } else {
+                            self.restore_compose(snap);
+                            format!(
+                                "Message NOT sent via {label}: {err} · your message is back in the composer"
+                            )
+                        }
+                    }
+                    SendOrigin::QuickReply {
+                        thread_id, body, ..
+                    } => {
+                        self.reload_store_from_db(cx);
+                        let same_thread =
+                            self.selected_thread_id.as_deref() == Some(thread_id.as_str());
+                        if same_thread && self.quick_reply_draft.is_empty() {
+                            self.quick_reply_draft.set_text(body);
+                            self.active_input = ActiveInput::QuickReply;
+                            format!("Reply NOT sent via {label}: {err} · draft restored")
+                        } else {
+                            let saved = self.save_failed_send_as_draft(&cfg, &draft);
+                            format!(
+                                "Reply NOT sent via {label}: {err}{}",
+                                if saved { " · saved to Drafts" } else { "" }
+                            )
+                        }
+                    }
+                };
+                cx.notify();
+                return;
+            }
+        };
+
+        let thread_key = match &origin {
+            SendOrigin::Compose(_) => None,
+            SendOrigin::QuickReply { thread_key, .. } => thread_key.clone(),
+        };
+        let from = Address::new(
+            cfg.sender_name().unwrap_or(&cfg.label).to_string(),
+            cfg.email.clone(),
+        );
+        let to: Vec<Address> = draft.to.iter().map(|e| Address::from_email(e.clone())).collect();
+        let local_row_id = self.db.as_mut().and_then(|db| {
+            db.record_local_sent(
+                &cfg.id,
+                from,
+                to,
+                &draft.subject,
+                &draft.body_text,
+                thread_key.as_deref(),
+                Some(&sent.message_id),
+            )
+            .ok()
+        });
+
+        if let SendOrigin::Compose(_) = &origin
+            && let Some(thread_id) = self.store.create_sent_thread(
+                &cfg.id,
+                &draft.to.join(", "),
+                &draft.subject,
+                &draft.body_text,
+            )
+            && self.folder_selection == FolderSelection::Role(FolderRole::Sent)
+        {
+            self.selected_thread_id = Some(thread_id);
+            self.sync_braille_state(cx);
+        }
+
+        if !cfg.server_saves_sent_copy() {
+            self.submit_imap(
+                &cfg.id,
+                ImapCommand::AppendSent {
+                    raw: sent.raw,
+                    local_row_id,
+                },
+            );
+        }
+        self.status_toast = format!("Sent via {label}");
+        cx.notify();
+    }
+
+    /// Records a message that failed to send as a local draft so its text
+    /// survives. Returns whether that worked.
+    fn save_failed_send_as_draft(&mut self, cfg: &AccountConfig, draft: &SendDraft) -> bool {
+        let Some(db) = &mut self.db else {
+            return false;
+        };
+        let addrs = |list: &[String]| list.iter().map(|e| Address::from_email(e.clone())).collect();
+        let saved = db
+            .record_local_draft(
+                &cfg.id,
+                Address::new(cfg.sender_name().unwrap_or(&cfg.label).to_string(), cfg.email.clone()),
+                addrs(&draft.to),
+                addrs(&draft.cc),
+                &draft.subject,
+                &draft.body_text,
+            )
+            .is_ok();
+        if saved && let Ok(threads) = db.load_threads() {
+            self.store.threads = threads;
+        }
+        saved
     }
 
     fn open_add_account(&mut self, cx: &mut Context<Self>) {
@@ -1452,6 +1726,7 @@ impl MailApp {
         let password = self.add_password.as_str().to_string();
         let imap_host = self.add_imap_host.as_str().trim().to_string();
         let smtp_host = self.add_smtp_host.as_str().trim().to_string();
+        let display_name = self.add_display_name.as_str().trim().to_string();
 
         if email.is_empty() || password.is_empty() || imap_host.is_empty() || smtp_host.is_empty() {
             self.add_error =
@@ -1482,68 +1757,109 @@ impl MailApp {
         };
         cfg.imap_host = imap_host;
         cfg.smtp_host = smtp_host;
+        cfg.display_name = (!display_name.is_empty()).then_some(display_name);
 
         self.add_connecting = true;
         self.add_error = None;
         self.status_toast = format!("Verifying IMAP login for {}…", cfg.email);
         cx.notify();
 
-        let (tx, rx) = mpsc::channel::<Result<AccountConfig, String>>();
-        std::thread::spawn(move || {
-            let res = imap_smtp::test_account_connection(&cfg, &password)
+        let job = run_blocking("account-check", move || {
+            imap_smtp::test_account_connection(&cfg, &password)
                 .and_then(|()| secrets::store_password(&cfg.id, &password))
                 .map(|()| cfg)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
+                .map_err(|e| format!("{e:#}"))
         });
 
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                if let Ok(res) = rx.try_recv() {
-                    let _ = this.update(cx, |app, cx| {
-                        app.add_connecting = false;
-                        match res {
-                            Ok(cfg) => {
-                                app.config.accounts.retain(|a| a.id != cfg.id);
-                                app.config.accounts.push(cfg.clone());
-                                let _ = app.config.save();
-                                app.demo_mode = false;
-                                app.show_onboarding = false;
-                                app.add_account_open = false;
-                                app.add_email.clear();
-                                app.add_password.clear();
-                                app.active_input = ActiveInput::None;
-                                app.store.accounts = build_accounts_from_config(&app.config);
-                                app.compose_account_id = cfg.id.clone();
-                                app.active_account = Some(cfg.id);
-                                if let Some(db) = &app.db {
-                                    if let Ok(mbs) = db.load_mailboxes() {
-                                        app.store.mailboxes = mbs;
-                                    }
-                                    if let Ok(threads) = db.load_threads() {
-                                        app.store.threads = threads;
-                                    }
-                                }
-                                app.ensure_valid_selection(cx);
-                                app.status_toast =
-                                    "Account verified & saved to OS keyring".to_string();
-                                app.trigger_sync(cx);
+            let res = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                app.add_connecting = false;
+                match res {
+                    Ok(cfg) => {
+                        app.config.accounts.retain(|a| a.id != cfg.id);
+                        app.config.accounts.push(cfg.clone());
+                        let save_err = app.config.save().err();
+                        // A re-added account gets a fresh worker (new settings/password).
+                        app.imap_workers.borrow_mut().remove(&cfg.id);
+                        app.demo_mode = false;
+                        app.show_onboarding = false;
+                        app.add_account_open = false;
+                        app.add_email.clear();
+                        app.add_password.clear();
+                        app.add_display_name.clear();
+                        app.active_input = ActiveInput::None;
+                        app.store.accounts = build_accounts_from_config(&app.config);
+                        app.compose_account_id = cfg.id.clone();
+                        app.active_account = Some(cfg.id);
+                        if let Some(db) = &app.db {
+                            if let Ok(mbs) = db.load_mailboxes() {
+                                app.store.mailboxes = mbs;
                             }
-                            Err(err) => {
-                                app.add_error = Some(err);
-                                app.status_toast = "Account verification failed".to_string();
+                            if let Ok(threads) = db.load_threads() {
+                                app.store.threads = threads;
                             }
                         }
-                        cx.notify();
-                    });
-                    break;
+                        app.ensure_valid_selection(cx);
+                        app.status_toast = "Account verified & saved to OS keyring".to_string();
+                        app.trigger_sync(cx);
+                        if let Some(err) = save_err {
+                            app.status_toast = format!(
+                                "Account connected for this session only; settings NOT saved: {err:#}"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        app.add_error = Some(err);
+                        app.status_toast = "Account verification failed".to_string();
+                    }
                 }
-            }
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    fn begin_edit_display_name(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let current = self
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.display_name.clone())
+            .unwrap_or_default();
+        self.settings_name_buffer.set_text(current);
+        self.settings_name_edit = Some(account_id);
+        self.active_input = ActiveInput::SettingsDisplayName;
+        cx.notify();
+    }
+
+    fn cancel_edit_display_name(&mut self, cx: &mut Context<Self>) {
+        self.settings_name_edit = None;
+        self.settings_name_buffer.clear();
+        if self.active_input == ActiveInput::SettingsDisplayName {
+            self.active_input = ActiveInput::None;
+        }
+        cx.notify();
+    }
+
+    fn save_settings_display_name(&mut self, cx: &mut Context<Self>) {
+        let Some(account_id) = self.settings_name_edit.take() else {
+            return;
+        };
+        let name = self.settings_name_buffer.as_str().trim().to_string();
+        self.settings_name_buffer.clear();
+        if self.active_input == ActiveInput::SettingsDisplayName {
+            self.active_input = ActiveInput::None;
+        }
+        if let Some(acc) = self.config.accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.display_name = (!name.is_empty()).then_some(name);
+            self.status_toast = match self.config.save() {
+                Ok(_) => "Saved sender name".to_string(),
+                Err(err) => format!("Sender name changed for this session only: {err:#}"),
+            };
+        }
+        cx.notify();
     }
 
     fn remove_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
@@ -1669,10 +1985,12 @@ impl MailApp {
             ActiveInput::ComposeBcc => Some(&self.compose_bcc),
             ActiveInput::ComposeSubject => Some(&self.compose_subject),
             ActiveInput::ComposeBody => Some(&self.compose_body),
+            ActiveInput::AddDisplayName => Some(&self.add_display_name),
             ActiveInput::AddEmail => Some(&self.add_email),
             ActiveInput::AddPassword => Some(&self.add_password),
             ActiveInput::AddImapHost => Some(&self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
+            ActiveInput::SettingsDisplayName => Some(&self.settings_name_buffer),
             ActiveInput::None => None,
         }
     }
@@ -1687,10 +2005,12 @@ impl MailApp {
             ActiveInput::ComposeBcc => Some(&mut self.compose_bcc),
             ActiveInput::ComposeSubject => Some(&mut self.compose_subject),
             ActiveInput::ComposeBody => Some(&mut self.compose_body),
+            ActiveInput::AddDisplayName => Some(&mut self.add_display_name),
             ActiveInput::AddEmail => Some(&mut self.add_email),
             ActiveInput::AddPassword => Some(&mut self.add_password),
             ActiveInput::AddImapHost => Some(&mut self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
+            ActiveInput::SettingsDisplayName => Some(&mut self.settings_name_buffer),
             ActiveInput::None => None,
         }
     }
@@ -1893,6 +2213,7 @@ impl MailApp {
                     ActiveInput::AddEmail => ActiveInput::AddPassword,
                     ActiveInput::AddPassword => ActiveInput::AddImapHost,
                     ActiveInput::AddImapHost => ActiveInput::AddSmtpHost,
+                    ActiveInput::AddSmtpHost => ActiveInput::AddDisplayName,
                     _ => ActiveInput::AddEmail,
                 };
                 cx.notify();
@@ -1954,6 +2275,15 @@ impl MailApp {
                             cx.notify();
                         }
                     }
+                    ActiveInput::AddDisplayName => {
+                        if ctrl_or_cmd {
+                            self.submit_add_account(cx);
+                        } else {
+                            self.active_input = ActiveInput::AddEmail;
+                            cx.notify();
+                        }
+                    }
+                    ActiveInput::SettingsDisplayName => self.save_settings_display_name(cx),
                     ActiveInput::Palette | ActiveInput::None => {}
                 },
                 InputKeyOutcome::Ignored => {}
@@ -3699,6 +4029,7 @@ impl MailApp {
             );
         }
 
+        let name_active = self.active_input == ActiveInput::AddDisplayName;
         let email_active = self.active_input == ActiveInput::AddEmail;
         let pass_active = self.active_input == ActiveInput::AddPassword;
         let imap_active = self.active_input == ActiveInput::AddImapHost;
@@ -3727,6 +4058,16 @@ impl MailApp {
             ));
         }
 
+        if let Some(reason) = self.config.read_only_reason() {
+            body = body.child(fl_notice(
+                NoticeKind::Error,
+                "Settings file could not be loaded",
+                format!("{reason}. Accounts added now work for this session but will not be saved until the file is fixed."),
+                None,
+                theme,
+            ));
+        }
+
         if let Some(err) = &self.add_error {
             body = body.child(fl_notice(
                 NoticeKind::Error,
@@ -3738,6 +4079,43 @@ impl MailApp {
         }
 
         body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(px(13.0))
+                        .child("Your name (optional, shown to recipients)"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-name-field")))
+                        .h(px(40.0))
+                        .px(px(12.0))
+                        .bg(theme.bg)
+                        .border_1()
+                        .border_color(if name_active { theme.sig } else { theme.line2 })
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_input = ActiveInput::AddDisplayName;
+                            cx.notify();
+                        }))
+                        .child(self.add_display_name.render_content(
+                            "Ada Lovelace",
+                            name_active,
+                            false,
+                            false,
+                            14.0,
+                            20.0,
+                            theme,
+                        )),
+                ),
+        )
+        .child(
             div()
                 .flex()
                 .flex_col()
@@ -4804,6 +5182,15 @@ impl MailApp {
         let tab_body: AnyElement = match self.settings_tab {
             SettingsTab::Accounts => {
                 let mut col = div().flex().flex_col().gap(px(10.0));
+                if let Some(reason) = self.config.read_only_reason() {
+                    col = col.child(fl_notice(
+                        NoticeKind::Error,
+                        "Settings file could not be loaded",
+                        format!("{reason}. Running with defaults; changes are not saved until the file is fixed."),
+                        None,
+                        theme,
+                    ));
+                }
                 if self.config.accounts.is_empty() {
                     col = col.child(fl_notice(
                         NoticeKind::Info,
@@ -4815,63 +5202,170 @@ impl MailApp {
                 } else {
                     for acc in &self.config.accounts {
                         let acc_id = acc.id.clone();
+                        let edit_id = acc.id.clone();
                         let status_text = self
                             .store
                             .account_by_id(&acc.id)
                             .map(|a| a.status.label())
                             .unwrap_or("configured");
-                        col = col.child(
-                            div()
-                                .p(px(12.0))
-                                .bg(theme.bg)
-                                .border_1()
-                                .border_color(theme.line)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_color(theme.ink)
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(format!("{} · {}", acc.label, acc.email)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(theme.mute)
-                                                .text_size(px(12.0))
-                                                .child(format!(
-                                                    "{}:{} · {} ({})",
-                                                    acc.imap_host,
-                                                    acc.imap_port,
-                                                    acc.smtp_host,
-                                                    status_text
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    fl_button(
-                                        SharedString::from(format!("rm-acc-{}", acc.id)),
-                                        "Remove",
-                                        None,
-                                        ButtonVariant::Ghost,
-                                        theme,
+                        let editing = self.settings_name_edit.as_deref() == Some(acc.id.as_str());
+                        let name_line = match acc.sender_name() {
+                            Some(name) => format!("Sends as {name} <{}>", acc.email),
+                            None => format!("Sends as {} (no name set)", acc.email),
+                        };
+                        let row = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_color(theme.ink)
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(format!("{} · {}", acc.label, acc.email)),
                                     )
-                                    .text_color(theme.sig)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_account(&acc_id, cx);
-                                    })),
-                                ),
-                        );
+                                    .child(
+                                        div()
+                                            .text_color(theme.mute)
+                                            .text_size(px(12.0))
+                                            .child(format!(
+                                                "{}:{} · {} ({})",
+                                                acc.imap_host,
+                                                acc.imap_port,
+                                                acc.smtp_host,
+                                                status_text
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.mute)
+                                            .text_size(px(12.0))
+                                            .child(name_line),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .when(!editing, |d| {
+                                        d.child(
+                                            fl_button(
+                                                SharedString::from(format!("edit-name-{}", acc.id)),
+                                                "Edit name",
+                                                None,
+                                                ButtonVariant::Ghost,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.begin_edit_display_name(edit_id.clone(), cx);
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        fl_button(
+                                            SharedString::from(format!("rm-acc-{}", acc.id)),
+                                            "Remove",
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            theme,
+                                        )
+                                        .text_color(theme.sig)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_account(&acc_id, cx);
+                                        })),
+                                    ),
+                            );
+
+                        let mut card = div()
+                            .p(px(12.0))
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(row);
+
+                        if editing {
+                            let field_active =
+                                self.active_input == ActiveInput::SettingsDisplayName;
+                            card = card.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "set-name-field-{}",
+                                                acc.id
+                                            )))
+                                            .flex_1()
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .bg(theme.bg)
+                                            .border_1()
+                                            .border_color(if field_active {
+                                                theme.sig
+                                            } else {
+                                                theme.line2
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_input =
+                                                    ActiveInput::SettingsDisplayName;
+                                                cx.notify();
+                                            }))
+                                            .child(self.settings_name_buffer.render_content(
+                                                "Your name (empty = address only)",
+                                                field_active,
+                                                false,
+                                                false,
+                                                13.0,
+                                                18.0,
+                                                theme,
+                                            )),
+                                    )
+                                    .child(
+                                        fl_button(
+                                            "set-name-save",
+                                            "Save",
+                                            Some("Enter"),
+                                            ButtonVariant::Primary,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_settings_display_name(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        fl_button(
+                                            "set-name-cancel",
+                                            "Cancel",
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_edit_display_name(cx);
+                                        })),
+                                    ),
+                            );
+                        }
+                        col = col.child(card);
                     }
                 }
                 col = col.child(

@@ -489,7 +489,7 @@ pub struct SyncReport {
 }
 
 impl SyncReport {
-    fn add(&mut self, other: SyncReport) {
+    pub fn add(&mut self, other: SyncReport) {
         self.fetched += other.fetched;
         self.flags_updated += other.flags_updated;
         self.removed += other.removed;
