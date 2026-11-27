@@ -1,8 +1,13 @@
+mod context_menu;
+mod links;
+
 use crate::html_view::{BlitzHtmlView, HtmlRenderOptions};
+use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use filament_ui::{
-    BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant, FilamentTheme,
-    InputKeyOutcome, NoticeKind, SPINNER_FRAMES, SelectableText, StatusKind, TextBuffer, ThemeMode,
-    fl_button, fl_chip, fl_divider_h, fl_kbd, fl_notice, fl_panel, fl_status_square,
+    BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
+    FilamentTheme, InputKeyOutcome, NoticeKind, SPINNER_FRAMES, SelectableText, StatusKind,
+    TextBuffer, ThemeMode, fl_button, fl_button_with_leading, fl_chip, fl_divider_h, fl_kbd,
+    fl_notice, fl_panel, fl_spinner, fl_status_square,
 };
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, FocusHandle,
@@ -155,6 +160,14 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
 ];
 
+/// Fits "⠋ Syncing" at the 13px label size with room for font fallback differences.
+const SYNC_BUTTON_MIN_WIDTH: f32 = 100.0;
+
+/// Left-rail status line: two 15px lines plus padding, so wrapping toasts never resize
+/// the rail.
+const RAIL_STATUS_LINES: usize = 2;
+const RAIL_STATUS_LINE_HEIGHT: f32 = 15.0;
+
 pub struct MailApp {
     focus_handle: FocusHandle,
     config: AppConfig,
@@ -204,6 +217,7 @@ pub struct MailApp {
     empty_field: Entity<BrailleField>,
     html_views: HashMap<String, Entity<BlitzHtmlView>>,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
+    context_menu: Option<ContextMenuState>,
 }
 
 fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
@@ -350,6 +364,7 @@ impl MailApp {
             empty_field,
             html_views: HashMap::new(),
             plain_views: HashMap::new(),
+            context_menu: None,
         };
 
         if !app.demo_mode {
@@ -1641,7 +1656,29 @@ impl MailApp {
     }
 
     fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
-        match self.active_input {
+        self.buffer_for_mut(self.active_input)
+    }
+
+    fn buffer_for(&self, input: ActiveInput) -> Option<&TextBuffer> {
+        match input {
+            ActiveInput::Search => Some(&self.search_query),
+            ActiveInput::QuickReply => Some(&self.quick_reply_draft),
+            ActiveInput::Palette => Some(&self.palette_query),
+            ActiveInput::ComposeTo => Some(&self.compose_to),
+            ActiveInput::ComposeCc => Some(&self.compose_cc),
+            ActiveInput::ComposeBcc => Some(&self.compose_bcc),
+            ActiveInput::ComposeSubject => Some(&self.compose_subject),
+            ActiveInput::ComposeBody => Some(&self.compose_body),
+            ActiveInput::AddEmail => Some(&self.add_email),
+            ActiveInput::AddPassword => Some(&self.add_password),
+            ActiveInput::AddImapHost => Some(&self.add_imap_host),
+            ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
+            ActiveInput::None => None,
+        }
+    }
+
+    fn buffer_for_mut(&mut self, input: ActiveInput) -> Option<&mut TextBuffer> {
+        match input {
             ActiveInput::Search => Some(&mut self.search_query),
             ActiveInput::QuickReply => Some(&mut self.quick_reply_draft),
             ActiveInput::Palette => Some(&mut self.palette_query),
@@ -1658,10 +1695,29 @@ impl MailApp {
         }
     }
 
+    /// Follow-up after a text field changed (typing, cursor moves, paste, cut).
+    fn after_input_edit(&mut self, input: ActiveInput, cx: &mut Context<Self>) {
+        match input {
+            ActiveInput::Search => {
+                self.refresh_search_fts();
+                self.ensure_valid_selection(cx);
+            }
+            ActiveInput::Palette => self.palette_index = 0,
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
         let key = ks.key.as_str();
+
+        // An open context menu is modal and takes every key.
+        if self.context_menu.is_some() {
+            self.context_menu_key(ks, cx);
+            return;
+        }
 
         // Global shortcuts
         if ctrl_or_cmd && key == "k" && !self.show_onboarding {
@@ -1844,8 +1900,8 @@ impl MailApp {
             }
 
             let active = self.active_input;
-            let multiline = matches!(active, ActiveInput::QuickReply | ActiveInput::ComposeBody);
-            let masked = active == ActiveInput::AddPassword;
+            let multiline = active.is_multiline();
+            let masked = active.is_masked();
 
             let outcome = if let Some(buf) = self.active_buffer_mut() {
                 buf.handle_keystroke(ks, multiline, masked, cx)
@@ -1854,15 +1910,7 @@ impl MailApp {
             };
 
             match outcome {
-                InputKeyOutcome::Consumed => {
-                    if active == ActiveInput::Search {
-                        self.refresh_search_fts();
-                        self.ensure_valid_selection(cx);
-                    } else if active == ActiveInput::Palette {
-                        self.palette_index = 0;
-                    }
-                    cx.notify();
-                }
+                InputKeyOutcome::Consumed => self.after_input_edit(active, cx),
                 InputKeyOutcome::Submit => match active {
                     ActiveInput::Search => {
                         self.active_input = ActiveInput::None;
@@ -1917,7 +1965,12 @@ impl MailApp {
             return;
         }
 
-        // Single-key triage shortcuts
+        // Single-key triage shortcuts. Ctrl/Alt/Super combos are never triage keys (Ctrl+E
+        // must not archive, Ctrl+C with nothing selected must not compose); Shift combos
+        // (Shift+A, Shift+R, #) are.
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
         let char_val = ks.key_char.as_deref();
         match (key, char_val) {
             ("j", _) | ("down", _) => self.move_selection(1, cx),
@@ -1971,7 +2024,7 @@ impl MailApp {
         theme: &FilamentTheme,
         is_maximized: bool,
     ) -> impl IntoElement {
-        let hover_bg = theme.win_hover;
+        let hover_bg = theme.hover;
         let close_hover_bg = theme.sig;
         let line_col = theme.ink;
         let close_hover_fg = theme.on_sig;
@@ -2159,11 +2212,20 @@ impl MailApp {
             );
         }
 
-        let sync_label = if self.is_syncing {
-            format!("{} Syncing", SPINNER_FRAMES[self.spinner_frame])
-        } else {
-            "Sync".to_string()
-        };
+        // The spinner is its own fixed box in the Braille font so the label never shifts
+        // vertically, and the button keeps one width for "Sync" and "Syncing".
+        let sync_button = fl_button_with_leading(
+            "btn-sync",
+            self.is_syncing.then(|| {
+                fl_spinner(self.spinner_frame, BUTTON_LINE_HEIGHT, theme).into_any_element()
+            }),
+            if self.is_syncing { "Syncing" } else { "Sync" },
+            None,
+            ButtonVariant::Ghost,
+            theme,
+        )
+        .min_w(px(SYNC_BUTTON_MIN_WIDTH))
+        .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx)));
 
         let mut right_cluster = div()
             .h_full()
@@ -2177,10 +2239,7 @@ impl MailApp {
         if !self.show_onboarding {
             right_cluster = right_cluster
                 .child(segmented)
-                .child(
-                    fl_button("btn-sync", sync_label, None, ButtonVariant::Ghost, theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx))),
-                )
+                .child(sync_button)
                 .child(
                     fl_button(
                         "btn-palette",
@@ -2280,8 +2339,39 @@ impl MailApp {
             .child(right_cluster)
     }
 
+    fn open_folder(&mut self, selection: FolderSelection, cx: &mut Context<Self>) {
+        match selection {
+            FolderSelection::Custom {
+                account_id,
+                mailbox_name,
+            } => self.select_custom_folder(account_id, mailbox_name, cx),
+            role => {
+                self.folder_selection = role;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Scopes the app to one account (`Some`) or the unified view (`None`).
+    fn open_account(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+        match &self.folder_selection {
+            FolderSelection::Custom { account_id: owner, .. }
+                if account_id.as_deref() != Some(owner.as_str()) =>
+            {
+                self.folder_selection = FolderSelection::Role(FolderRole::Inbox);
+            }
+            _ => {}
+        }
+        self.active_account = account_id;
+        self.ensure_valid_selection(cx);
+        cx.notify();
+    }
+
     fn render_left_rail(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let hover_bg = theme.surf2;
+        // Hover fills only rows that aren't selected, so a selected row keeps reading as
+        // selected (surf2 + ink inset) under the pointer.
+        let hover_bg = theme.hover;
         let mut folder_list = div().flex().flex_col();
         for role in FolderRole::SIDEBAR_ROLES {
             let active = self.folder_selection == FolderSelection::Role(role);
@@ -2308,12 +2398,11 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
+                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.folder_selection = FolderSelection::Role(role);
-                        this.ensure_valid_selection(cx);
-                        cx.notify();
+                        this.open_folder(FolderSelection::Role(role), cx);
                     }))
+                    .context_menu(ContextTarget::Folder(FolderSelection::Role(role)), cx)
                     .child(
                         div()
                             .flex()
@@ -2365,15 +2454,9 @@ impl MailApp {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_account = None;
-                    if matches!(this.folder_selection, FolderSelection::Custom { .. }) {
-                        this.folder_selection = FolderSelection::Role(FolderRole::Inbox);
-                    }
-                    this.ensure_valid_selection(cx);
-                    cx.notify();
-                }))
+                .when(!unified_active, |row| row.hover(move |s| s.bg(hover_bg)))
+                .on_click(cx.listener(|this, _, _, cx| this.open_account(None, cx)))
+                .context_menu(ContextTarget::Account(None), cx)
                 .child(
                     div()
                         .flex()
@@ -2419,17 +2502,11 @@ impl MailApp {
                     .justify_between()
                     .gap(px(8.0))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
+                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_account = Some(acc_id.clone());
-                        if let FolderSelection::Custom { account_id, .. } = &this.folder_selection
-                            && *account_id != acc_id
-                        {
-                            this.folder_selection = FolderSelection::Role(FolderRole::Inbox);
-                        }
-                        this.ensure_valid_selection(cx);
-                        cx.notify();
+                        this.open_account(Some(acc_id.clone()), cx);
                     }))
+                    .context_menu(ContextTarget::Account(Some(acc.id.clone())), cx)
                     .child(
                         div()
                             .flex()
@@ -2523,10 +2600,17 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
+                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_custom_folder(acc_id.clone(), mb_name.clone(), cx);
                     }))
+                    .context_menu(
+                        ContextTarget::Folder(FolderSelection::Custom {
+                            account_id: mb.account_id.clone(),
+                            mailbox_name: mb.name.clone(),
+                        }),
+                        cx,
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2652,14 +2736,26 @@ impl MailApp {
             )
             .child(rail_scroll)
             .child(
+                // Fixed height, clamped to two lines: a long toast truncates instead of
+                // growing the footer and pushing the rail around.
                 div()
+                    .id("rail-status")
+                    .flex_shrink_0()
+                    // Two text lines + 2 x 10px padding + the 1px top rule.
+                    .h(px(RAIL_STATUS_LINES as f32 * RAIL_STATUS_LINE_HEIGHT + 21.0))
                     .p(px(10.0))
                     .border_t_1()
                     .border_color(theme.line)
-                    .text_color(theme.mute)
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .child(self.status_toast.clone()),
+                    .child(
+                        div()
+                            .w_full()
+                            .text_color(theme.mute)
+                            .text_size(px(11.0))
+                            .line_height(px(RAIL_STATUS_LINE_HEIGHT))
+                            .line_clamp(RAIL_STATUS_LINES)
+                            .text_ellipsis()
+                            .child(self.status_toast.clone()),
+                    ),
             )
     }
 
@@ -2694,6 +2790,7 @@ impl MailApp {
                 this.active_input = ActiveInput::Search;
                 cx.notify();
             }))
+            .context_menu(ContextTarget::Input(ActiveInput::Search), cx)
             .child(
                 div()
                     .flex_1()
@@ -2757,6 +2854,7 @@ impl MailApp {
             let visible_indices = visible.clone();
             let theme_copy = *theme;
             let selected_id = self.selected_thread_id.clone();
+            let menu_thread_id = self.context_thread_id().map(str::to_string);
             let compact = self.config.compact_list;
             let row_h = if compact { 66.0 } else { 86.0 };
 
@@ -2782,10 +2880,22 @@ impl MailApp {
                             thread.latest_sender_short().to_string()
                         };
 
+                        let is_menu_target = menu_thread_id.as_deref() == Some(thread.id.as_str());
                         let row_bg = if is_selected {
                             theme_copy.surf2
+                        } else if is_menu_target {
+                            // The row a context menu is open on keeps a hover fill.
+                            theme_copy.hover
                         } else {
                             theme_copy.bg
+                        };
+                        // Unread: ink + semibold + dot. Read: everything in mute at normal
+                        // weight. (line2 is never used for text: ~3.4:1 on dark bg.)
+                        let unread = thread.unread;
+                        let (text_fg, text_weight) = if unread {
+                            (theme_copy.ink, FontWeight::SEMIBOLD)
+                        } else {
+                            (theme_copy.mute, FontWeight::NORMAL)
                         };
 
                         let mut col = div()
@@ -2818,7 +2928,7 @@ impl MailApp {
                                             .gap(px(6.0))
                                             .child(
                                                 div().w(px(6.0)).h(px(6.0)).flex_shrink_0().bg(
-                                                    if thread.unread {
+                                                    if unread {
                                                         theme_copy.ink
                                                     } else {
                                                         gpui::transparent_black()
@@ -2829,17 +2939,9 @@ impl MailApp {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .text_color(if thread.unread {
-                                                        theme_copy.ink
-                                                    } else {
-                                                        theme_copy.mute
-                                                    })
+                                                    .text_color(text_fg)
                                                     .text_size(px(13.0))
-                                                    .font_weight(if thread.unread {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
+                                                    .font_weight(text_weight)
                                                     .truncate()
                                                     .child(sender_line),
                                             ),
@@ -2859,8 +2961,9 @@ impl MailApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_color(theme_copy.mute)
+                                                    .text_color(text_fg)
                                                     .text_size(px(12.0))
+                                                    .font_weight(text_weight)
                                                     .whitespace_nowrap()
                                                     .child(thread.last_timestamp.clone()),
                                             ),
@@ -2880,13 +2983,9 @@ impl MailApp {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_color(theme_copy.ink)
+                                            .text_color(text_fg)
                                             .text_size(px(14.0))
-                                            .font_weight(if thread.unread {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
+                                            .font_weight(text_weight)
                                             .truncate()
                                             .child(thread.subject.clone()),
                                     )
@@ -2924,7 +3023,10 @@ impl MailApp {
                                 .flex()
                                 .flex_row()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme_copy.surf2))
+                                .when(!is_selected, |row| {
+                                    row.hover(|s| s.bg(theme_copy.hover))
+                                })
+                                .context_menu(ContextTarget::Thread(thread_id.clone()), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select_thread(thread_id.clone(), cx);
                                 }))
@@ -3072,6 +3174,26 @@ impl MailApp {
         let copy_payload = Self::plain_text_of_message(msg);
         let copy_id = SharedString::from(format!("copy-msg-{}", msg.id));
 
+        // Plain bodies get their own menu target (adds Copy / Select all for the body's
+        // selectable text). The HTML body raises its own context-menu event instead.
+        let body_is_html = self.config.prefer_html && msg.raw_html.is_some();
+        let body_el = if body_is_html {
+            body_el
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .context_menu(
+                    ContextTarget::Message {
+                        message_id: msg.id.clone(),
+                        plain_body: true,
+                    },
+                    cx,
+                )
+                .child(body_el)
+                .into_any_element()
+        };
+
         let mut card = div()
             .py(px(16.0))
             .border_b_1()
@@ -3079,6 +3201,13 @@ impl MailApp {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .context_menu(
+                ContextTarget::Message {
+                    message_id: msg.id.clone(),
+                    plain_body: false,
+                },
+                cx,
+            )
             .child(
                 div()
                     .flex()
@@ -3149,21 +3278,15 @@ impl MailApp {
                         theme,
                     )
                     .h(px(26.0))
+                    .context_menu(
+                        ContextTarget::Attachment {
+                            message_id: msg.id.clone(),
+                            filename: att.filename.clone(),
+                        },
+                        cx,
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.demo_mode {
-                            this.status_toast =
-                                format!("Sample attachment: {fname} (connect an account to download)");
-                        } else if let Some(db) = &this.db {
-                            match db.save_attachment_to_downloads(&msg_id, &fname) {
-                                Ok(path) => {
-                                    this.status_toast =
-                                        format!("Saved attachment: {}", path.display());
-                                }
-                                Err(err) => {
-                                    this.status_toast = format!("Attachment save failed: {err}");
-                                }
-                            }
-                        }
+                        this.save_attachment(&msg_id, &fname);
                         cx.notify();
                     })),
                 );
@@ -3482,6 +3605,7 @@ impl MailApp {
                         this.active_input = ActiveInput::QuickReply;
                         cx.notify();
                     }))
+                    .context_menu(ContextTarget::Input(ActiveInput::QuickReply), cx)
                     .child(
                         div()
                             .text_color(theme.mute)
@@ -3874,7 +3998,7 @@ impl MailApp {
     }
 
     fn render_command_palette(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
-        let hover_bg = theme.surf2;
+        let hover_bg = theme.hover;
         let cmds = self.filtered_palette_commands();
         let mut list = div().flex().flex_col().py(px(4.0));
         if cmds.is_empty() {
@@ -3905,7 +4029,7 @@ impl MailApp {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
+                        .when(!selected, |row| row.hover(move |s| s.bg(hover_bg)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.execute_palette_action(action, cx);
                         }))
@@ -4109,6 +4233,7 @@ impl MailApp {
                                 this.active_input = ActiveInput::ComposeTo;
                                 cx.notify();
                             }))
+                            .context_menu(ContextTarget::Input(ActiveInput::ComposeTo), cx)
                             .child(self.compose_to.render_content(
                                 "recipient@example.com (comma-separated)",
                                 to_active,
@@ -4143,6 +4268,7 @@ impl MailApp {
                                 this.active_input = ActiveInput::ComposeCc;
                                 cx.notify();
                             }))
+                            .context_menu(ContextTarget::Input(ActiveInput::ComposeCc), cx)
                             .child(self.compose_cc.render_content(
                                 "cc@example.com",
                                 cc_active,
@@ -4178,6 +4304,7 @@ impl MailApp {
                                 this.active_input = ActiveInput::ComposeBcc;
                                 cx.notify();
                             }))
+                            .context_menu(ContextTarget::Input(ActiveInput::ComposeBcc), cx)
                             .child(self.compose_bcc.render_content(
                                 "bcc@example.com",
                                 bcc_active,
@@ -4305,6 +4432,7 @@ impl MailApp {
                                 this.active_input = ActiveInput::ComposeSubject;
                                 cx.notify();
                             }))
+                            .context_menu(ContextTarget::Input(ActiveInput::ComposeSubject), cx)
                             .child(self.compose_subject.render_content(
                                 "Subject line",
                                 subj_active,
@@ -4332,6 +4460,7 @@ impl MailApp {
                         this.active_input = ActiveInput::ComposeBody;
                         cx.notify();
                     }))
+                    .context_menu(ContextTarget::Input(ActiveInput::ComposeBody), cx)
                     .child(self.compose_body.render_content(
                         "Write your message (supports **bold**, *italic*, `code`, > quote, - lists)…",
                         body_active,
@@ -5115,6 +5244,9 @@ impl Render for MailApp {
             app_frame = app_frame.child(self.render_add_account_modal(&theme, cx));
         } else if self.settings_open {
             app_frame = app_frame.child(self.render_settings_modal(&theme, cx));
+        }
+        if let Some(menu) = self.render_context_menu(&theme, cx) {
+            app_frame = app_frame.child(menu);
         }
 
         match decorations {

@@ -1,0 +1,844 @@
+//! Right-click context menus: what was clicked, which actions it offers, and how they run.
+//!
+//! One menu can be open at a time. It is rendered as a deferred overlay above everything
+//! else, closes on an outside click, Escape, Tab or choosing an item, and takes Up/Down/
+//! Home/End/Enter/Space from `MailApp::on_key_down` while open.
+
+use super::links::{self, MailtoLink};
+use super::{ActiveInput, MailApp, SettingsTab};
+use filament_ui::{
+    FilamentTheme, MenuItem, SelectableText, fl_menu, menu_first_selectable,
+    menu_last_selectable, menu_step,
+};
+use gpui::{
+    AnyElement, ClipboardItem, Context, Entity, Keystroke, MouseButton, MouseDownEvent, Pixels,
+    Point, Window, anchored, deferred, div, prelude::*, px,
+};
+use mail_core::{FolderRole, FolderSelection, Message};
+use std::process::{Command, Stdio};
+
+/// What a context menu was opened on.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ContextTarget {
+    Thread(String),
+    Folder(FolderSelection),
+    /// `None` is the unified "All accounts" entry.
+    Account(Option<String>),
+    /// A message card in the reading pane; `plain_body` when the click landed on its
+    /// plain-text body (adds Copy / Select all for the body's selectable text).
+    Message {
+        message_id: String,
+        plain_body: bool,
+    },
+    Attachment {
+        message_id: String,
+        filename: String,
+    },
+    Input(ActiveInput),
+    HtmlBody {
+        message_id: String,
+        link: Option<String>,
+        selection: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextAction {
+    OpenThread,
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    ToggleFlag,
+    ToggleRead,
+    Delete,
+    OpenFolder,
+    OpenAccount,
+    ComposeFromAccount,
+    SyncNow,
+    AccountSettings,
+    CopyBodySelection,
+    SelectAllBody,
+    CopyMessageText,
+    OpenInBrowser,
+    ToggleHtml,
+    OpenAttachment,
+    SaveAttachment,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    OpenLink,
+    CopyLink,
+}
+
+pub(super) struct ContextMenuState {
+    position: Point<Pixels>,
+    target: ContextTarget,
+    items: Vec<MenuItem>,
+    actions: Vec<Option<ContextAction>>,
+    highlighted: Option<usize>,
+}
+
+impl ContextMenuState {
+    pub(super) fn target(&self) -> &ContextTarget {
+        &self.target
+    }
+}
+
+#[derive(Default)]
+struct MenuBuilder {
+    items: Vec<MenuItem>,
+    actions: Vec<Option<ContextAction>>,
+}
+
+impl MenuBuilder {
+    fn item(&mut self, label: impl Into<String>, kbd: Option<&'static str>, action: ContextAction) {
+        self.item_enabled(label, kbd, action, true);
+    }
+
+    fn item_enabled(
+        &mut self,
+        label: impl Into<String>,
+        kbd: Option<&'static str>,
+        action: ContextAction,
+        enabled: bool,
+    ) {
+        let mut item = MenuItem::new(label.into()).disabled(!enabled);
+        if let Some(k) = kbd {
+            item = item.kbd(k);
+        }
+        self.items.push(item);
+        self.actions.push(Some(action));
+    }
+
+    fn danger(&mut self, label: impl Into<String>, kbd: Option<&'static str>, action: ContextAction) {
+        self.item(label, kbd, action);
+        if let Some(last) = self.items.pop() {
+            self.items.push(last.danger());
+        }
+    }
+
+    fn separator(&mut self) {
+        // Never lead with, or double up, separators.
+        if self.items.last().is_some_and(|it| !it.separator) {
+            self.items.push(MenuItem::separator());
+            self.actions.push(None);
+        }
+    }
+
+    fn finish(mut self) -> (Vec<MenuItem>, Vec<Option<ContextAction>>) {
+        while self.items.last().is_some_and(|it| it.separator) {
+            self.items.pop();
+            self.actions.pop();
+        }
+        (self.items, self.actions)
+    }
+}
+
+impl ActiveInput {
+    pub(super) fn is_multiline(self) -> bool {
+        matches!(self, ActiveInput::QuickReply | ActiveInput::ComposeBody)
+    }
+
+    pub(super) fn is_masked(self) -> bool {
+        self == ActiveInput::AddPassword
+    }
+}
+
+/// A right-mouse-down listener that opens a context menu for `target` at the pointer.
+pub(super) fn on_right_click(
+    target: ContextTarget,
+    cx: &mut Context<MailApp>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+        cx.stop_propagation();
+        this.open_context_menu(ev.position, target.clone(), cx);
+    })
+}
+
+/// Adds the right-click context menu for `target` to an element.
+pub(super) trait ContextMenuExt: InteractiveElement + Sized {
+    fn context_menu(self, target: ContextTarget, cx: &mut Context<MailApp>) -> Self {
+        self.on_mouse_down(MouseButton::Right, on_right_click(target, cx))
+    }
+}
+
+impl<E: InteractiveElement + Sized> ContextMenuExt for E {}
+
+impl MailApp {
+    /// Entry point for the HTML body's `HtmlViewEvent::ContextMenu`.
+    #[allow(dead_code)] // Wired to BlitzHtmlView's ContextMenu event at merge.
+    pub fn open_html_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        message_id: String,
+        link: Option<String>,
+        selection: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = selection.filter(|s| !s.is_empty());
+        let link = link.filter(|l| !l.trim().is_empty());
+        self.open_context_menu(
+            position,
+            ContextTarget::HtmlBody {
+                message_id,
+                link,
+                selection,
+            },
+            cx,
+        );
+    }
+
+    /// Opens a link clicked or chosen in a message body. http(s) goes to the desktop
+    /// browser; `mailto:` opens the in-app composer prefilled; anything else is refused.
+    pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = url.trim();
+        if let Some(mailto) = links::parse_mailto(url) {
+            self.open_mailto_compose(mailto, cx);
+            return;
+        }
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            match xdg_open(url) {
+                Ok(()) => self.status_toast = "Opened link in browser".to_string(),
+                Err(err) => self.status_toast = format!("Could not open link: {err}"),
+            }
+        } else {
+            self.status_toast = "Blocked link with an unsupported scheme".to_string();
+        }
+        cx.notify();
+    }
+
+    fn open_mailto_compose(&mut self, link: MailtoLink, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
+        self.open_compose(cx);
+        self.compose_to.set_text(link.to.join(", "));
+        self.compose_cc.set_text(link.cc.join(", "));
+        self.compose_show_cc = !link.cc.is_empty();
+        self.compose_bcc.set_text(link.bcc.join(", "));
+        self.compose_show_bcc = !link.bcc.is_empty();
+        self.compose_subject.set_text(link.subject);
+        self.compose_body.set_text(link.body);
+        self.compose_attachments.clear();
+        self.compose_in_reply_to = None;
+        self.active_input = if self.compose_to.is_empty() {
+            ActiveInput::ComposeTo
+        } else if self.compose_subject.is_empty() {
+            ActiveInput::ComposeSubject
+        } else {
+            ActiveInput::ComposeBody
+        };
+        cx.notify();
+    }
+
+    pub(super) fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        target: ContextTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let ContextTarget::Input(input) = target {
+            // Right-clicking a field focuses it, so Cut/Paste land where the menu points.
+            self.active_input = input;
+        }
+        let (items, actions) = self.context_items(&target, cx);
+        if items.is_empty() {
+            self.context_menu = None;
+        } else {
+            self.context_menu = Some(ContextMenuState {
+                position,
+                target,
+                items,
+                actions,
+                highlighted: None,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The thread a context menu is currently open on, for row highlighting.
+    pub(super) fn context_thread_id(&self) -> Option<&str> {
+        match self.context_menu.as_ref()?.target() {
+            ContextTarget::Thread(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Keyboard handling while a menu is open. The menu is modal: every key ends here.
+    pub(super) fn context_menu_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        let next = match ks.key.as_str() {
+            "down" => menu_step(&menu.items, menu.highlighted, 1),
+            "up" => menu_step(&menu.items, menu.highlighted, -1),
+            "home" | "pageup" => menu_first_selectable(&menu.items),
+            "end" | "pagedown" => menu_last_selectable(&menu.items),
+            "enter" | "space" => {
+                if let Some(idx) = menu.highlighted {
+                    self.choose_context_item(idx, cx);
+                }
+                return;
+            }
+            "escape" | "tab" => {
+                self.close_context_menu(cx);
+                return;
+            }
+            _ => return,
+        };
+        if next != menu.highlighted {
+            menu.highlighted = next;
+            cx.notify();
+        }
+    }
+
+    fn choose_context_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        cx.notify();
+        let selectable = menu.items.get(idx).is_some_and(MenuItem::is_selectable);
+        if let (true, Some(Some(action))) = (selectable, menu.actions.get(idx).copied()) {
+            self.run_context_action(action, menu.target, cx);
+        }
+    }
+
+    pub(super) fn render_context_menu(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let panel = fl_menu(
+            "context-menu",
+            &menu.items,
+            menu.highlighted,
+            theme,
+            cx.listener(|this, idx: &usize, _window, cx| this.choose_context_item(*idx, cx)),
+            cx.listener(|this, idx: &Option<usize>, _window, cx| {
+                if let Some(menu) = this.context_menu.as_mut()
+                    && menu.highlighted != *idx
+                {
+                    menu.highlighted = *idx;
+                    cx.notify();
+                }
+            }),
+        );
+
+        // A full-window layer under the menu swallows the click that dismisses it, so
+        // closing a menu never also clicks whatever was underneath.
+        let layer = div()
+            .id("context-menu-layer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.close_context_menu(cx);
+            }))
+            .on_scroll_wheel(cx.listener(|this, _, _window, cx| this.close_context_menu(cx)))
+            .child(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(panel),
+            );
+        Some(deferred(layer).with_priority(1).into_any_element())
+    }
+
+    fn find_message(&self, message_id: &str) -> Option<&Message> {
+        self.store
+            .threads
+            .iter()
+            .flat_map(|t| t.messages.iter())
+            .find(|m| m.id == message_id)
+    }
+
+    fn plain_body_views(&self, message_id: &str) -> Option<&Vec<Entity<SelectableText>>> {
+        self.plain_views
+            .get(&format!("{}|{:?}", message_id, self.theme_mode))
+    }
+
+    fn plain_body_selection(&self, message_id: &str, cx: &Context<Self>) -> Option<String> {
+        let parts: Vec<String> = self
+            .plain_body_views(message_id)?
+            .iter()
+            .filter_map(|v| v.read(cx).selected_text())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    fn context_items(
+        &self,
+        target: &ContextTarget,
+        cx: &Context<Self>,
+    ) -> (Vec<MenuItem>, Vec<Option<ContextAction>>) {
+        use ContextAction as A;
+        let mut m = MenuBuilder::default();
+        match target {
+            ContextTarget::Thread(id) => {
+                let Some(thread) = self.store.threads.iter().find(|t| t.id == *id) else {
+                    return m.finish();
+                };
+                m.item("Open", None, A::OpenThread);
+                m.separator();
+                m.item("Reply", Some("R"), A::Reply);
+                m.item("Reply all", Some("Shift+A"), A::ReplyAll);
+                m.item("Forward", Some("F"), A::Forward);
+                m.separator();
+                m.item_enabled(
+                    "Archive",
+                    Some("E"),
+                    A::Archive,
+                    thread.folder != FolderRole::Archive,
+                );
+                m.item(
+                    if thread.flagged { "Unflag" } else { "Flag" },
+                    Some("S"),
+                    A::ToggleFlag,
+                );
+                m.item(
+                    if thread.unread {
+                        "Mark read"
+                    } else {
+                        "Mark unread"
+                    },
+                    Some("U"),
+                    A::ToggleRead,
+                );
+                m.separator();
+                m.danger(
+                    if thread.folder == FolderRole::Trash {
+                        "Delete permanently"
+                    } else {
+                        "Delete"
+                    },
+                    Some("#"),
+                    A::Delete,
+                );
+            }
+            ContextTarget::Folder(_) => {
+                m.item("Open", None, A::OpenFolder);
+                m.item_enabled("Sync now", Some("Shift+R"), A::SyncNow, !self.is_syncing);
+                m.separator();
+                m.item("Account settings…", Some("Ctrl+,"), A::AccountSettings);
+            }
+            ContextTarget::Account(account) => {
+                m.item("Open", None, A::OpenAccount);
+                if let Some(acc) = account.as_deref().and_then(|a| self.store.account_by_id(a)) {
+                    m.item(format!("Compose from {}", acc.label), None, A::ComposeFromAccount);
+                }
+                m.item_enabled("Sync now", Some("Shift+R"), A::SyncNow, !self.is_syncing);
+                m.separator();
+                m.item("Account settings…", Some("Ctrl+,"), A::AccountSettings);
+            }
+            ContextTarget::Message {
+                message_id,
+                plain_body,
+            } => {
+                if *plain_body {
+                    let has_sel = self.plain_body_selection(message_id, cx).is_some();
+                    m.item_enabled("Copy", Some("Ctrl+C"), A::CopyBodySelection, has_sel);
+                    m.item_enabled(
+                        "Select all",
+                        None,
+                        A::SelectAllBody,
+                        self.plain_body_views(message_id).is_some(),
+                    );
+                    m.separator();
+                }
+                self.message_items(&mut m, message_id);
+            }
+            ContextTarget::HtmlBody {
+                message_id,
+                link,
+                selection,
+            } => {
+                m.item_enabled(
+                    "Copy",
+                    Some("Ctrl+C"),
+                    A::CopyBodySelection,
+                    selection.is_some(),
+                );
+                if let Some(link) = link {
+                    m.separator();
+                    m.item("Open link", None, A::OpenLink);
+                    m.item(
+                        if links::parse_mailto(link).is_some() {
+                            "Copy email address"
+                        } else {
+                            "Copy link address"
+                        },
+                        None,
+                        A::CopyLink,
+                    );
+                }
+                m.separator();
+                self.message_items(&mut m, message_id);
+            }
+            ContextTarget::Attachment { .. } => {
+                m.item("Open", None, A::OpenAttachment);
+                m.item("Save to Downloads", None, A::SaveAttachment);
+            }
+            ContextTarget::Input(input) => {
+                let input = *input;
+                let masked = input.is_masked();
+                let (can_copy, has_text) = self
+                    .buffer_for(input)
+                    .map(|b| (b.can_copy(masked), !b.is_empty()))
+                    .unwrap_or((false, false));
+                let can_paste = cx
+                    .read_from_clipboard()
+                    .and_then(|c| c.text())
+                    .is_some_and(|t| !t.is_empty());
+                m.item_enabled("Cut", Some("Ctrl+X"), A::Cut, can_copy);
+                m.item_enabled("Copy", Some("Ctrl+C"), A::Copy, can_copy);
+                m.item_enabled("Paste", Some("Ctrl+V"), A::Paste, can_paste);
+                m.separator();
+                m.item_enabled("Select all", Some("Ctrl+A"), A::SelectAll, has_text);
+            }
+        }
+        m.finish()
+    }
+
+    fn message_items(&self, m: &mut MenuBuilder, message_id: &str) {
+        use ContextAction as A;
+        let thread_has_html = self
+            .selected_thread_index()
+            .is_some_and(|idx| self.store.threads[idx].has_html());
+        m.item_enabled(
+            "Copy message text",
+            None,
+            A::CopyMessageText,
+            self.find_message(message_id).is_some(),
+        );
+        m.separator();
+        m.item("Reply", Some("R"), A::Reply);
+        m.item("Forward", Some("F"), A::Forward);
+        m.separator();
+        m.item_enabled("Open in browser", Some("H"), A::OpenInBrowser, thread_has_html);
+        m.item_enabled(
+            if self.config.prefer_html {
+                "Show plain text"
+            } else {
+                "Show HTML"
+            },
+            Some("V"),
+            A::ToggleHtml,
+            thread_has_html,
+        );
+    }
+
+    /// Runs a thread action against `thread_id` without opening it (so archiving or
+    /// flagging an unread thread from the list does not mark it read), then restores the
+    /// conversation that was open before.
+    fn with_thread_target(
+        &mut self,
+        thread_id: &str,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let previous = self.selected_thread_id.clone();
+        if previous.as_deref() == Some(thread_id) {
+            f(self, cx);
+            return;
+        }
+        self.selected_thread_id = Some(thread_id.to_string());
+        f(self, cx);
+        let visible = self.visible_thread_indices();
+        let previous_visible = previous
+            .as_deref()
+            .is_none_or(|p| visible.iter().any(|&i| self.store.threads[i].id == p));
+        if previous_visible {
+            self.selected_thread_id = previous;
+            self.sync_braille_state(cx);
+        } else {
+            self.ensure_valid_selection(cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens `thread_id` unless it is already the open conversation.
+    fn open_thread_target(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        if self.selected_thread_id.as_deref() != Some(thread_id) {
+            self.select_thread(thread_id.to_string(), cx);
+        }
+    }
+
+    fn run_context_action(
+        &mut self,
+        action: ContextAction,
+        target: ContextTarget,
+        cx: &mut Context<Self>,
+    ) {
+        use ContextAction as A;
+        use ContextTarget as T;
+        let thread_target = match &target {
+            T::Thread(id) => Some(id.clone()),
+            _ => None,
+        };
+        match action {
+            A::OpenThread | A::Reply | A::ReplyAll | A::Forward => {
+                if let Some(id) = &thread_target {
+                    self.open_thread_target(id, cx);
+                }
+                match action {
+                    A::Reply if self.selected_thread_id.is_some() => {
+                        self.active_input = ActiveInput::QuickReply;
+                    }
+                    A::ReplyAll => self.open_reply_all_compose(cx),
+                    A::Forward => self.open_forward_compose(cx),
+                    _ => {}
+                }
+            }
+            A::Archive | A::ToggleFlag | A::ToggleRead | A::Delete => {
+                let run = |app: &mut Self, cx: &mut Context<Self>| match action {
+                    A::Archive => app.archive_selected(cx),
+                    A::ToggleFlag => app.toggle_flag_selected(cx),
+                    A::ToggleRead => app.toggle_unread_selected(cx),
+                    _ => app.delete_selected(cx),
+                };
+                match &thread_target {
+                    Some(id) => self.with_thread_target(id, cx, run),
+                    None => run(self, cx),
+                }
+            }
+            A::OpenFolder => {
+                if let T::Folder(sel) = target {
+                    self.open_folder(sel, cx);
+                }
+            }
+            A::OpenAccount => {
+                if let T::Account(account) = target {
+                    self.open_account(account, cx);
+                }
+            }
+            A::ComposeFromAccount => {
+                if let T::Account(Some(account)) = target {
+                    self.open_compose(cx);
+                    self.compose_account_id = account;
+                }
+            }
+            A::SyncNow => self.trigger_sync(cx),
+            A::AccountSettings => {
+                self.open_settings(cx);
+                self.settings_tab = SettingsTab::Accounts;
+            }
+            A::CopyBodySelection => {
+                let text = match &target {
+                    T::HtmlBody { selection, .. } => selection.clone(),
+                    T::Message { message_id, .. } => self.plain_body_selection(message_id, cx),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.status_toast = "Copied selection".to_string();
+                }
+            }
+            A::SelectAllBody => {
+                if let T::Message { message_id, .. } = &target
+                    && let Some(views) = self.plain_body_views(message_id).cloned()
+                {
+                    for view in views {
+                        view.update(cx, |v, cx| {
+                            v.select_all();
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            A::CopyMessageText => {
+                let id = match &target {
+                    T::Message { message_id, .. } | T::HtmlBody { message_id, .. } => {
+                        Some(message_id.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = id.and_then(|id| self.find_message(id)) {
+                    let text = Self::plain_text_of_message(msg);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.status_toast = "Copied message text".to_string();
+                }
+            }
+            A::OpenInBrowser => self.open_html_in_browser(cx),
+            A::ToggleHtml => {
+                self.config.prefer_html = !self.config.prefer_html;
+                let _ = self.config.save();
+            }
+            A::OpenAttachment | A::SaveAttachment => {
+                if let T::Attachment {
+                    message_id,
+                    filename,
+                } = &target
+                {
+                    if action == A::OpenAttachment {
+                        self.open_attachment(message_id, filename);
+                    } else {
+                        self.save_attachment(message_id, filename);
+                    }
+                }
+            }
+            A::Cut | A::Copy | A::Paste | A::SelectAll => {
+                if let T::Input(input) = target {
+                    self.active_input = input;
+                    let (multiline, masked) = (input.is_multiline(), input.is_masked());
+                    let changed = match self.buffer_for_mut(input) {
+                        Some(buf) => match action {
+                            A::Cut => buf.cut_selection(masked, cx),
+                            A::Copy => {
+                                buf.copy_selection(masked, cx);
+                                false
+                            }
+                            A::Paste => buf.paste_from_clipboard(multiline, cx),
+                            _ => {
+                                buf.select_all();
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    if changed {
+                        self.after_input_edit(input, cx);
+                    }
+                }
+            }
+            A::OpenLink => {
+                if let T::HtmlBody {
+                    link: Some(link), ..
+                } = &target
+                {
+                    self.open_link(link, cx);
+                }
+            }
+            A::CopyLink => {
+                if let T::HtmlBody {
+                    link: Some(link), ..
+                } = &target
+                {
+                    let text = match links::parse_mailto(link) {
+                        Some(mailto) if !mailto.to.is_empty() => mailto.to.join(", "),
+                        _ => link.clone(),
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.status_toast = "Copied link".to_string();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_attachment(&mut self, message_id: &str, filename: &str) {
+        if self.demo_mode {
+            self.status_toast =
+                format!("Sample attachment: {filename} (connect an account to download)");
+            return;
+        }
+        let Some(db) = &self.db else {
+            self.status_toast = "Mail database unavailable".to_string();
+            return;
+        };
+        self.status_toast = match db.save_attachment_to_downloads(message_id, filename) {
+            Ok(path) => format!("Saved attachment: {}", path.display()),
+            Err(err) => format!("Attachment save failed: {err}"),
+        };
+    }
+
+    fn open_attachment(&mut self, message_id: &str, filename: &str) {
+        if self.demo_mode {
+            self.status_toast =
+                format!("Sample attachment: {filename} (connect an account to open it)");
+            return;
+        }
+        let Some(db) = &self.db else {
+            self.status_toast = "Mail database unavailable".to_string();
+            return;
+        };
+        let bytes = match db.load_attachment_bytes(message_id, filename) {
+            Ok(Some((_mime, bytes))) => bytes,
+            Ok(None) => {
+                self.status_toast = format!("{filename} is not stored locally yet");
+                return;
+            }
+            Err(err) => {
+                self.status_toast = format!("Could not read {filename}: {err}");
+                return;
+            }
+        };
+        let dir = links::attachment_cache_dir(message_id);
+        let path = dir.join(links::safe_file_name(filename));
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, bytes))
+            .and_then(|()| restrict_to_owner(&path));
+        self.status_toast = match written.and_then(|()| xdg_open(&path.to_string_lossy())) {
+            Ok(()) => format!("Opened {}", path.display()),
+            Err(err) => format!("Could not open {filename}: {err}"),
+        };
+    }
+}
+
+fn restrict_to_owner(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn xdg_open(target: &str) -> std::io::Result<()> {
+    Command::new("xdg-open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_trims_and_collapses_separators() {
+        let mut m = MenuBuilder::default();
+        m.separator();
+        m.item("Open", None, ContextAction::OpenThread);
+        m.separator();
+        m.separator();
+        m.danger("Delete", Some("#"), ContextAction::Delete);
+        m.separator();
+        let (items, actions) = m.finish();
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_ref()).collect();
+        assert_eq!(labels, vec!["Open", "", "Delete"]);
+        assert!(items[1].separator);
+        assert!(items[2].danger);
+        assert_eq!(
+            actions,
+            vec![
+                Some(ContextAction::OpenThread),
+                None,
+                Some(ContextAction::Delete)
+            ]
+        );
+    }
+
+    #[test]
+    fn disabled_items_keep_their_action_but_are_not_selectable() {
+        let mut m = MenuBuilder::default();
+        m.item_enabled("Cut", Some("Ctrl+X"), ContextAction::Cut, false);
+        let (items, actions) = m.finish();
+        assert!(!items[0].is_selectable());
+        assert_eq!(actions[0], Some(ContextAction::Cut));
+    }
+}
