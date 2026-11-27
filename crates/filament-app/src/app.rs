@@ -1,0 +1,4987 @@
+use crate::html_view::{HtmlRenderOptions, render_html_body};
+use filament_ui::{
+    BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant, FilamentTheme,
+    InputKeyOutcome, NoticeKind, SPINNER_FRAMES, StatusKind, TextBuffer, ThemeMode, fl_button,
+    fl_chip, fl_divider_h, fl_kbd, fl_notice, fl_panel, fl_status_square,
+};
+use gpui::{
+    AnyElement, Bounds, Context, CursorStyle, Decorations, Entity, FocusHandle, FontWeight,
+    HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder, PathPromptOptions, Pixels, Point,
+    Render, ResizeEdge, ScrollStrategy, SharedString, Size, UniformListScrollHandle, Window,
+    canvas, div, point, prelude::*, px, uniform_list,
+};
+use mail_core::{
+    Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, FilterMode,
+    FolderRole, FolderSelection, MailDb, MailStore, MailboxInfo, Message, ProviderKind, SendDraft,
+    imap_smtp, markdown_to_simple_html, mock, open_sanitized_html_preview, secrets,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveInput {
+    None,
+    Search,
+    QuickReply,
+    Palette,
+    ComposeTo,
+    ComposeCc,
+    ComposeBcc,
+    ComposeSubject,
+    ComposeBody,
+    AddEmail,
+    AddPassword,
+    AddImapHost,
+    AddSmtpHost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Accounts,
+    Appearance,
+    Reading,
+    Sync,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [Self::Accounts, Self::Appearance, Self::Reading, Self::Sync];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accounts => "Accounts",
+            Self::Appearance => "Appearance",
+            Self::Reading => "Reading",
+            Self::Sync => "Sync",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteAction {
+    Compose,
+    CloseThread,
+    OpenSettings,
+    AddAccount,
+    Sync,
+    ToggleTheme,
+    ToggleHtmlReader,
+    FilterAll,
+    FilterUnread,
+    FilterFlagged,
+    ArchiveSelected,
+    FlagSelected,
+    ToggleUnreadSelected,
+    OpenHtmlPreview,
+}
+
+struct PaletteCommand {
+    label: &'static str,
+    shortcut: &'static str,
+    action: PaletteAction,
+}
+
+const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        label: "Compose new message",
+        shortcut: "C",
+        action: PaletteAction::Compose,
+    },
+    PaletteCommand {
+        label: "Close open conversation",
+        shortcut: "Ctrl+W",
+        action: PaletteAction::CloseThread,
+    },
+    PaletteCommand {
+        label: "Open settings",
+        shortcut: "Ctrl+,",
+        action: PaletteAction::OpenSettings,
+    },
+    PaletteCommand {
+        label: "Add mail account",
+        shortcut: "A",
+        action: PaletteAction::AddAccount,
+    },
+    PaletteCommand {
+        label: "Sync all accounts",
+        shortcut: "Shift+R",
+        action: PaletteAction::Sync,
+    },
+    PaletteCommand {
+        label: "Toggle Dark / Light theme",
+        shortcut: "Ctrl+T",
+        action: PaletteAction::ToggleTheme,
+    },
+    PaletteCommand {
+        label: "Toggle Rich HTML / Plain reader",
+        shortcut: "V",
+        action: PaletteAction::ToggleHtmlReader,
+    },
+    PaletteCommand {
+        label: "Filter: All conversations",
+        shortcut: "1",
+        action: PaletteAction::FilterAll,
+    },
+    PaletteCommand {
+        label: "Filter: Unread only",
+        shortcut: "2",
+        action: PaletteAction::FilterUnread,
+    },
+    PaletteCommand {
+        label: "Filter: Flagged only",
+        shortcut: "3",
+        action: PaletteAction::FilterFlagged,
+    },
+    PaletteCommand {
+        label: "Archive selected conversation",
+        shortcut: "E",
+        action: PaletteAction::ArchiveSelected,
+    },
+    PaletteCommand {
+        label: "Toggle flag on selected conversation",
+        shortcut: "S",
+        action: PaletteAction::FlagSelected,
+    },
+    PaletteCommand {
+        label: "Toggle unread on selected conversation",
+        shortcut: "U",
+        action: PaletteAction::ToggleUnreadSelected,
+    },
+    PaletteCommand {
+        label: "Open sanitized HTML snapshot in browser",
+        shortcut: "H",
+        action: PaletteAction::OpenHtmlPreview,
+    },
+];
+
+pub struct MailApp {
+    focus_handle: FocusHandle,
+    config: AppConfig,
+    db: Option<MailDb>,
+    demo_mode: bool,
+    show_onboarding: bool,
+    store: MailStore,
+    fts_hits: Option<HashSet<String>>,
+    theme_mode: ThemeMode,
+    folder_selection: FolderSelection,
+    active_account: Option<String>,
+    filter_mode: FilterMode,
+    search_query: TextBuffer,
+    selected_thread_id: Option<String>,
+    active_input: ActiveInput,
+    quick_reply_draft: TextBuffer,
+    palette_open: bool,
+    palette_query: TextBuffer,
+    palette_index: usize,
+    compose_open: bool,
+    compose_account_id: String,
+    compose_to: TextBuffer,
+    compose_cc: TextBuffer,
+    compose_bcc: TextBuffer,
+    compose_show_cc: bool,
+    compose_show_bcc: bool,
+    compose_subject: TextBuffer,
+    compose_body: TextBuffer,
+    compose_rich_html: bool,
+    compose_attachments: Vec<PathBuf>,
+    compose_in_reply_to: Option<String>,
+    add_account_open: bool,
+    add_preset: ProviderKind,
+    add_email: TextBuffer,
+    add_password: TextBuffer,
+    add_imap_host: TextBuffer,
+    add_smtp_host: TextBuffer,
+    add_connecting: bool,
+    add_error: Option<String>,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    allow_remote_images_once: bool,
+    status_toast: String,
+    is_syncing: bool,
+    spinner_frame: usize,
+    thread_list_scroll: UniformListScrollHandle,
+    empty_field: Entity<BrailleField>,
+}
+
+fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
+    cfg.accounts
+        .iter()
+        .map(|acc| {
+            let status = match &acc.auth {
+                AuthConfig::Password { .. } => match secrets::load_password(&acc.id) {
+                    Ok(Some(_)) => AccountStatus::Connected,
+                    Ok(None) => AccountStatus::NeedsAuth("Password missing in keyring".to_string()),
+                    Err(e) => AccountStatus::Error(format!("Keyring error: {e}")),
+                },
+                AuthConfig::OAuth2Pkce { .. } => {
+                    AccountStatus::NeedsAuth("OAuth2 PKCE lands in Phase 3".to_string())
+                }
+            };
+            Account {
+                id: acc.id.clone(),
+                label: acc.label.clone(),
+                email: acc.email.clone(),
+                provider: acc.provider,
+                status,
+            }
+        })
+        .collect()
+}
+
+impl MailApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window);
+
+        let config = AppConfig::load_or_default().unwrap_or_default();
+        let db = MailDb::open_default().ok();
+        let show_onboarding = config.accounts.is_empty();
+        let demo_mode = show_onboarding;
+
+        let (store, status_toast) = if show_onboarding {
+            (
+                mock::seed_store(),
+                "Welcome · connect Purelymail or Gmail, or explore sample mail".to_string(),
+            )
+        } else {
+            let accounts = build_accounts_from_config(&config);
+            let mailboxes = db
+                .as_ref()
+                .and_then(|d| d.load_mailboxes().ok())
+                .unwrap_or_default();
+            let threads = db
+                .as_ref()
+                .and_then(|d| d.load_threads().ok())
+                .unwrap_or_default();
+            let toast = format!(
+                "Loaded {} thread(s) · syncing {} account(s)…",
+                threads.len(),
+                accounts.len()
+            );
+            let mut st = MailStore::new(accounts, threads);
+            st.mailboxes = mailboxes;
+            (st, toast)
+        };
+
+        let initial_thread_id = if show_onboarding {
+            None
+        } else {
+            store
+                .filtered_threads(None, FolderRole::Inbox, FilterMode::All, "")
+                .first()
+                .and_then(|&idx| store.threads.get(idx))
+                .map(|t| t.id.clone())
+        };
+        let initial_account = store
+            .accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "purelymail".to_string());
+
+        let theme_mode = if config.theme.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        let braille_mode = BrailleMode::from_config_str(&config.braille_mode);
+        let initial_field_active = show_onboarding || initial_thread_id.is_none();
+
+        let empty_field = cx.new(|cx| {
+            let mut bf =
+                BrailleField::new(theme_mode, BraillePattern::Drift, BrailleMask::Center, cx);
+            bf.set_mode(braille_mode);
+            bf.set_active(initial_field_active);
+            bf
+        });
+
+        let mut app = Self {
+            focus_handle,
+            config,
+            db,
+            demo_mode,
+            show_onboarding,
+            store,
+            fts_hits: None,
+            theme_mode,
+            folder_selection: FolderSelection::Role(FolderRole::Inbox),
+            active_account: None,
+            filter_mode: FilterMode::All,
+            search_query: TextBuffer::new(),
+            selected_thread_id: initial_thread_id,
+            active_input: if show_onboarding {
+                ActiveInput::AddEmail
+            } else {
+                ActiveInput::None
+            },
+            quick_reply_draft: TextBuffer::new(),
+            palette_open: false,
+            palette_query: TextBuffer::new(),
+            palette_index: 0,
+            compose_open: false,
+            compose_account_id: initial_account,
+            compose_to: TextBuffer::new(),
+            compose_cc: TextBuffer::new(),
+            compose_bcc: TextBuffer::new(),
+            compose_show_cc: false,
+            compose_show_bcc: false,
+            compose_subject: TextBuffer::new(),
+            compose_body: TextBuffer::new(),
+            compose_rich_html: true,
+            compose_attachments: Vec::new(),
+            compose_in_reply_to: None,
+            add_account_open: false,
+            add_preset: ProviderKind::Purelymail,
+            add_email: TextBuffer::new(),
+            add_password: TextBuffer::new(),
+            add_imap_host: TextBuffer::from_text("imap.purelymail.com"),
+            add_smtp_host: TextBuffer::from_text("smtp.purelymail.com"),
+            add_connecting: false,
+            add_error: None,
+            settings_open: false,
+            settings_tab: SettingsTab::Accounts,
+            allow_remote_images_once: false,
+            status_toast,
+            is_syncing: false,
+            spinner_frame: 0,
+            thread_list_scroll: UniformListScrollHandle::new(),
+            empty_field,
+        };
+
+        if !app.demo_mode {
+            app.trigger_sync(cx);
+        }
+        app
+    }
+
+    fn sync_braille_state(&mut self, cx: &mut Context<Self>) {
+        let active = self.show_onboarding || self.selected_thread_id.is_none();
+        let mode = BrailleMode::from_config_str(&self.config.braille_mode);
+        let theme = self.theme_mode;
+        self.empty_field.update(cx, |field, cx| {
+            field.set_theme(theme);
+            field.set_mode(mode);
+            field.set_active(active);
+            cx.notify();
+        });
+    }
+
+    fn visible_thread_indices(&self) -> Vec<usize> {
+        self.store.filtered_threads_for_selection(
+            self.active_account.as_deref(),
+            &self.folder_selection,
+            self.filter_mode,
+            self.search_query.as_str(),
+            if self.demo_mode {
+                None
+            } else {
+                self.fts_hits.as_ref()
+            },
+        )
+    }
+
+    fn refresh_search_fts(&mut self) {
+        if self.demo_mode || self.search_query.as_str().trim().is_empty() {
+            self.fts_hits = None;
+            return;
+        }
+        if let Some(db) = &self.db {
+            self.fts_hits = db.search_fts_thread_ids(self.search_query.as_str()).ok();
+        }
+    }
+
+    fn selected_thread_index(&self) -> Option<usize> {
+        let id = self.selected_thread_id.as_deref()?;
+        self.store.threads.iter().position(|t| t.id == id)
+    }
+
+    fn select_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let was_unread = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| (t.unread, t.flagged))
+            .unwrap_or((false, false));
+
+        self.selected_thread_id = Some(thread_id.clone());
+        self.allow_remote_images_once = false;
+        self.store.mark_read(&thread_id);
+        self.sync_braille_state(cx);
+
+        if !self.demo_mode && was_unread.0 {
+            self.persist_and_push_flags(&thread_id, false, was_unread.1, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
+        self.selected_thread_id = None;
+        self.active_input = ActiveInput::None;
+        self.sync_braille_state(cx);
+        cx.notify();
+    }
+
+    fn ensure_valid_selection(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_thread_indices();
+        if let Some(current) = &self.selected_thread_id
+            && visible.iter().any(|&i| self.store.threads[i].id == *current)
+        {
+            self.sync_braille_state(cx);
+            return;
+        }
+        self.selected_thread_id = visible
+            .first()
+            .and_then(|&idx| self.store.threads.get(idx))
+            .map(|t| t.id.clone());
+        self.sync_braille_state(cx);
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let visible = self.visible_thread_indices();
+        if visible.is_empty() {
+            self.close_selected_thread(cx);
+            return;
+        }
+        let current_pos = self.selected_thread_id.as_deref().and_then(|id| {
+            visible
+                .iter()
+                .position(|&idx| self.store.threads[idx].id == id)
+        });
+        let next_pos = match current_pos {
+            Some(pos) => {
+                let target = pos as isize + delta;
+                target.clamp(0, (visible.len() as isize) - 1) as usize
+            }
+            None => 0,
+        };
+        let next_id = self.store.threads[visible[next_pos]].id.clone();
+        self.thread_list_scroll
+            .scroll_to_item(next_pos, ScrollStrategy::Top);
+        self.select_thread(next_id, cx);
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.toggle();
+        let mode = self.theme_mode;
+        self.config.theme = mode.label().to_lowercase();
+        let _ = self.config.save();
+        self.sync_braille_state(cx);
+        self.status_toast = format!("Switched to {} theme", mode.label());
+        cx.notify();
+    }
+
+    fn persist_and_push_flags(
+        &self,
+        thread_id: &str,
+        unread: bool,
+        flagged: bool,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(db) = &self.db else { return };
+        let Ok(refs) = db.update_thread_flags(thread_id, unread, flagged) else {
+            return;
+        };
+        if refs.is_empty() {
+            return;
+        }
+        let accounts = self.config.accounts.clone();
+        std::thread::spawn(move || {
+            let mut by_mb: std::collections::HashMap<(String, String), Vec<u32>> =
+                std::collections::HashMap::new();
+            for (acc_id, mb, uid) in refs {
+                by_mb.entry((acc_id, mb)).or_default().push(uid);
+            }
+            for ((acc_id, mb), uids) in by_mb {
+                if let Some(cfg) = accounts.iter().find(|a| a.id == acc_id)
+                    && let Ok(Some(pw)) = secrets::load_password(&cfg.id)
+                {
+                    let _ = imap_smtp::push_imap_flags(cfg, &pw, &mb, &uids, unread, flagged);
+                }
+            }
+        });
+    }
+
+    fn persist_and_push_move(
+        &self,
+        thread_id: &str,
+        target: FolderRole,
+        permanent_delete: bool,
+    ) {
+        let Some(db) = &self.db else { return };
+        let Ok(refs) = db.move_thread_folder(thread_id, target, permanent_delete) else {
+            return;
+        };
+        if refs.is_empty() {
+            return;
+        }
+        let accounts = self.config.accounts.clone();
+        std::thread::spawn(move || {
+            let mut by_mb: std::collections::HashMap<(String, String), Vec<u32>> =
+                std::collections::HashMap::new();
+            for (acc_id, mb, uid) in refs {
+                by_mb.entry((acc_id, mb)).or_default().push(uid);
+            }
+            for ((acc_id, mb), uids) in by_mb {
+                if let Some(cfg) = accounts.iter().find(|a| a.id == acc_id)
+                    && let Ok(Some(pw)) = secrets::load_password(&cfg.id)
+                {
+                    let _ = imap_smtp::move_imap_messages(
+                        cfg,
+                        &pw,
+                        &mb,
+                        &uids,
+                        target,
+                        permanent_delete,
+                    );
+                }
+            }
+        });
+    }
+
+    fn trigger_sync(&mut self, cx: &mut Context<Self>) {
+        if self.is_syncing {
+            return;
+        }
+
+        if self.demo_mode {
+            self.is_syncing = true;
+            self.spinner_frame = 0;
+            self.status_toast = "Demo sync · add an account for live IMAP".to_string();
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                for tick in 0..12u8 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let ok = this
+                        .update(cx, |app, cx| {
+                            if tick == 11 {
+                                app.is_syncing = false;
+                                app.status_toast =
+                                    "Sample inbox ready · open Settings to connect your account"
+                                        .to_string();
+                            } else {
+                                app.spinner_frame =
+                                    (app.spinner_frame + 1) % SPINNER_FRAMES.len();
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+
+        self.is_syncing = true;
+        self.spinner_frame = 0;
+        self.status_toast = "Syncing accounts & upstream folders…".to_string();
+        cx.notify();
+
+        let accounts = self.config.accounts.clone();
+        let sync_limit = self.config.initial_sync_limit.max(10);
+        let (tx, rx) = mpsc::channel::<(Vec<(String, AccountStatus)>, usize, Option<String>)>();
+
+        std::thread::spawn(move || {
+            let mut db = match MailDb::open_default() {
+                Ok(db) => db,
+                Err(err) => {
+                    let _ = tx.send((Vec::new(), 0, Some(format!("SQLite error: {err}"))));
+                    return;
+                }
+            };
+
+            let mut statuses = Vec::new();
+            let mut total_new = 0usize;
+            let mut first_err = None;
+
+            for cfg in &accounts {
+                match &cfg.auth {
+                    AuthConfig::Password { .. } => match secrets::load_password(&cfg.id) {
+                        Ok(Some(pw)) => {
+                            match imap_smtp::sync_account(cfg, &pw, &mut db, sync_limit) {
+                                Ok(n) => {
+                                    total_new += n;
+                                    statuses.push((cfg.id.clone(), AccountStatus::Connected));
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    if first_err.is_none() {
+                                        first_err = Some(format!("{}: {msg}", cfg.label));
+                                    }
+                                    statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            statuses.push((
+                                cfg.id.clone(),
+                                AccountStatus::NeedsAuth(
+                                    "Password missing in keyring".to_string(),
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = format!("Keyring: {err}");
+                            if first_err.is_none() {
+                                first_err = Some(msg.clone());
+                            }
+                            statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
+                        }
+                    },
+                    AuthConfig::OAuth2Pkce { .. } => {
+                        statuses.push((
+                            cfg.id.clone(),
+                            AccountStatus::NeedsAuth("OAuth2 PKCE lands in Phase 3".to_string()),
+                        ));
+                    }
+                }
+            }
+
+            let _ = tx.send((statuses, total_new, first_err));
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+
+                if let Ok((statuses, total_new, first_err)) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.is_syncing = false;
+                        for (acc_id, status) in statuses {
+                            if let Some(acc) =
+                                app.store.accounts.iter_mut().find(|a| a.id == acc_id)
+                            {
+                                acc.status = status;
+                            }
+                        }
+                        if let Some(db) = &app.db {
+                            if let Ok(mbs) = db.load_mailboxes() {
+                                app.store.mailboxes = mbs;
+                            }
+                            if let Ok(threads) = db.load_threads() {
+                                app.store.threads = threads;
+                                app.ensure_valid_selection(cx);
+                            }
+                        }
+                        app.status_toast = match first_err {
+                            Some(err) => format!("Sync finished with error: {err}"),
+                            None => format!(
+                                "Synced · {total_new} new · {} thread(s), {} folder(s)",
+                                app.store.threads.len(),
+                                app.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
+                            ),
+                        };
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                let still_alive = this
+                    .update(cx, |app, cx| {
+                        app.spinner_frame = (app.spinner_frame + 1) % SPINNER_FRAMES.len();
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !still_alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn select_custom_folder(
+        &mut self,
+        account_id: String,
+        mailbox_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_selection = FolderSelection::Custom {
+            account_id: account_id.clone(),
+            mailbox_name: mailbox_name.clone(),
+        };
+        self.ensure_valid_selection(cx);
+
+        // If no cached messages for this custom folder yet and not in demo mode, sync it on demand
+        let has_cached = self.store.threads.iter().any(|t| {
+            t.account_id == account_id && t.imap_mailbox.as_deref() == Some(mailbox_name.as_str())
+        });
+        if !self.demo_mode
+            && !has_cached
+            && let Some(cfg) = self
+                .config
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .cloned()
+        {
+            let limit = self.config.initial_sync_limit.min(35);
+            self.status_toast = format!("Syncing folder {mailbox_name}…");
+            cx.notify();
+            let (tx, rx) = mpsc::channel::<Result<usize, String>>();
+            std::thread::spawn(move || {
+                let res = match (secrets::load_password(&cfg.id), MailDb::open_default()) {
+                    (Ok(Some(pw)), Ok(mut db)) => imap_smtp::sync_single_mailbox(
+                        &cfg,
+                        &pw,
+                        &mailbox_name,
+                        FolderRole::Archive,
+                        &mut db,
+                        limit,
+                    )
+                    .map_err(|e| e.to_string()),
+                    (Ok(None), _) => Err("Password missing in keyring".to_string()),
+                    (Err(e), _) => Err(e.to_string()),
+                    (_, Err(e)) => Err(e.to_string()),
+                };
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    if let Ok(res) = rx.try_recv() {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Ok(n) = res {
+                                if let Some(db) = &app.db
+                                    && let Ok(threads) = db.load_threads()
+                                {
+                                    app.store.threads = threads;
+                                    app.ensure_valid_selection(cx);
+                                }
+                                app.status_toast = format!("Folder synced ({n} message(s))");
+                            } else if let Err(err) = res {
+                                app.status_toast = format!("Folder sync failed: {err}");
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+        cx.notify();
+    }
+
+    fn archive_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_thread_id.clone()
+            && self.store.archive_thread(&id)
+        {
+            if !self.demo_mode {
+                self.persist_and_push_move(&id, FolderRole::Archive, false);
+            }
+            self.status_toast = "Archived conversation".to_string();
+            self.ensure_valid_selection(cx);
+            cx.notify();
+        }
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_thread_id.clone() {
+            let was_trash = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.folder == FolderRole::Trash)
+                .unwrap_or(false);
+            if self.store.delete_thread(&id) {
+                if !self.demo_mode {
+                    self.persist_and_push_move(&id, FolderRole::Trash, was_trash);
+                }
+                self.status_toast = if was_trash {
+                    "Deleted conversation".to_string()
+                } else {
+                    "Moved conversation to Trash".to_string()
+                };
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_flag_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_thread_id.clone()
+            && let Some(flagged) = self.store.toggle_flagged(&id)
+        {
+            if !self.demo_mode {
+                let unread = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.unread)
+                    .unwrap_or(false);
+                self.persist_and_push_flags(&id, unread, flagged, cx);
+            }
+            self.status_toast = if flagged {
+                "Flagged conversation".to_string()
+            } else {
+                "Cleared flag".to_string()
+            };
+            self.ensure_valid_selection(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_unread_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_thread_id.clone()
+            && let Some(unread) = self.store.toggle_unread(&id)
+        {
+            if !self.demo_mode {
+                let flagged = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.flagged)
+                    .unwrap_or(false);
+                self.persist_and_push_flags(&id, unread, flagged, cx);
+            }
+            self.status_toast = if unread {
+                "Marked unread".to_string()
+            } else {
+                "Marked read".to_string()
+            };
+            cx.notify();
+        }
+    }
+
+    fn send_quick_reply(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let body = self.quick_reply_draft.as_str().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+
+        let thread_info = self.selected_thread_index().map(|idx| {
+            let t = &self.store.threads[idx];
+            let recipient = t
+                .messages
+                .last()
+                .map(|m| m.from.email.clone())
+                .unwrap_or_default();
+            let in_reply_to = t.messages.last().and_then(|m| m.message_id.clone());
+            let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
+                t.subject.clone()
+            } else {
+                format!("Re: {}", t.subject)
+            };
+            let thread_key = id.split_once("::").map(|(_, k)| k.to_string());
+            (t.account_id.clone(), recipient, subj, in_reply_to, thread_key)
+        });
+
+        if self.store.append_reply(&id, &body).is_none() {
+            return;
+        }
+        self.quick_reply_draft.clear();
+        self.active_input = ActiveInput::None;
+
+        if self.demo_mode {
+            let account_label = self
+                .selected_thread_index()
+                .and_then(|idx| self.store.account_by_id(&self.store.threads[idx].account_id))
+                .map(|a| a.label.as_str())
+                .unwrap_or("mail");
+            self.status_toast = format!("Reply queued via {account_label} (demo)");
+            cx.notify();
+            return;
+        }
+
+        if let Some((account_id, recipient, subject, in_reply_to, thread_key)) = thread_info
+            && !recipient.is_empty()
+            && let Some(cfg) = self
+                .config
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .cloned()
+        {
+            if let Some(db) = &mut self.db {
+                let _ = db.record_local_sent(
+                    &cfg.id,
+                    Address::new(cfg.label.clone(), cfg.email.clone()),
+                    vec![Address::from_email(recipient.clone())],
+                    &subject,
+                    &body,
+                    thread_key.as_deref(),
+                );
+            }
+            self.status_toast = format!("Sending reply via {}…", cfg.label);
+            cx.notify();
+
+            let draft = SendDraft {
+                account_id: cfg.id.clone(),
+                to: vec![recipient],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject,
+                body_text: body,
+                body_html: None,
+                attachments: Vec::new(),
+                in_reply_to,
+            };
+            self.spawn_smtp_send(cfg, draft, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn open_compose(&mut self, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.add_account_open = false;
+        self.settings_open = false;
+        self.compose_open = true;
+        self.compose_in_reply_to = None;
+        if let Some(acc) = &self.active_account {
+            self.compose_account_id = acc.clone();
+        }
+        self.active_input = ActiveInput::ComposeTo;
+        cx.notify();
+    }
+
+    fn open_reply_all_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_thread_index() else {
+            return;
+        };
+        let t = &self.store.threads[idx];
+        let self_email = self
+            .store
+            .account_by_id(&t.account_id)
+            .map(|a| a.email.to_ascii_lowercase())
+            .unwrap_or_default();
+        let last = t.messages.last();
+        let to_addr = last.map(|m| m.from.email.clone()).unwrap_or_default();
+        let mut cc_list: Vec<String> = Vec::new();
+        if let Some(m) = last {
+            for addr in m.to.iter().chain(m.cc.iter()) {
+                let lower = addr.email.to_ascii_lowercase();
+                if lower != self_email && lower != to_addr.to_ascii_lowercase() && !cc_list.contains(&addr.email) {
+                    cc_list.push(addr.email.clone());
+                }
+            }
+        }
+        let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
+            t.subject.clone()
+        } else {
+            format!("Re: {}", t.subject)
+        };
+        let in_reply_to = last.and_then(|m| m.message_id.clone());
+        let account_id = t.account_id.clone();
+
+        self.palette_open = false;
+        self.add_account_open = false;
+        self.settings_open = false;
+        self.compose_open = true;
+        self.compose_account_id = account_id;
+        self.compose_to.set_text(to_addr);
+        self.compose_cc.set_text(cc_list.join(", "));
+        self.compose_show_cc = !self.compose_cc.is_empty();
+        self.compose_bcc.clear();
+        self.compose_show_bcc = false;
+        self.compose_subject.set_text(subj);
+        self.compose_body.clear();
+        self.compose_attachments.clear();
+        self.compose_in_reply_to = in_reply_to;
+        self.active_input = ActiveInput::ComposeBody;
+        cx.notify();
+    }
+
+    fn open_forward_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_thread_index() else {
+            return;
+        };
+        let t = &self.store.threads[idx];
+        let subj = if t.subject.to_ascii_lowercase().starts_with("fwd:") {
+            t.subject.clone()
+        } else {
+            format!("Fwd: {}", t.subject)
+        };
+        let mut quoted = String::from("\n\n---------- Forwarded message ----------\n");
+        if let Some(last) = t.messages.last() {
+            quoted.push_str(&format!(
+                "From: {}\nDate: {}\nSubject: {}\n\n",
+                last.from.display_full(),
+                last.timestamp,
+                t.subject
+            ));
+            for block in &last.body_blocks {
+                match block {
+                    BodyBlock::Heading(s)
+                    | BodyBlock::Paragraph(s)
+                    | BodyBlock::Quote(s)
+                    | BodyBlock::Code(s) => {
+                        quoted.push_str(s);
+                        quoted.push_str("\n\n");
+                    }
+                    BodyBlock::BulletList(items) => {
+                        for item in items {
+                            quoted.push_str("- ");
+                            quoted.push_str(item);
+                            quoted.push('\n');
+                        }
+                        quoted.push('\n');
+                    }
+                    BodyBlock::Divider => quoted.push_str("---\n"),
+                }
+            }
+        }
+        let account_id = t.account_id.clone();
+
+        self.palette_open = false;
+        self.add_account_open = false;
+        self.settings_open = false;
+        self.compose_open = true;
+        self.compose_account_id = account_id;
+        self.compose_to.clear();
+        self.compose_cc.clear();
+        self.compose_bcc.clear();
+        self.compose_show_cc = false;
+        self.compose_show_bcc = false;
+        self.compose_subject.set_text(subj);
+        self.compose_body = TextBuffer::from_text(quoted);
+        self.compose_attachments.clear();
+        self.compose_in_reply_to = None;
+        self.active_input = ActiveInput::ComposeTo;
+        cx.notify();
+    }
+
+    fn pick_compose_attachments(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files to email".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    for p in paths {
+                        if !app.compose_attachments.contains(&p) {
+                            app.compose_attachments.push(p);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_compose_draft(&mut self, cx: &mut Context<Self>) {
+        let to_list: Vec<Address> = self
+            .compose_to
+            .as_str()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Address::from_email)
+            .collect();
+        let cc_list: Vec<Address> = self
+            .compose_cc
+            .as_str()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Address::from_email)
+            .collect();
+        let subj = self.compose_subject.as_str().trim().to_string();
+        let body = self.compose_body.as_str().to_string();
+
+        if !self.demo_mode
+            && let Some(db) = &mut self.db
+        {
+            let from_addr = self
+                .store
+                .account_by_id(&self.compose_account_id)
+                .map(|a| Address::new(a.label.clone(), a.email.clone()))
+                .unwrap_or_else(|| Address::from_email("me@local"));
+            let _ = db.record_local_draft(
+                &self.compose_account_id,
+                from_addr,
+                to_list,
+                cc_list,
+                &subj,
+                &body,
+            );
+            if let Ok(threads) = db.load_threads() {
+                self.store.threads = threads;
+            }
+        }
+        self.compose_open = false;
+        self.active_input = ActiveInput::None;
+        self.status_toast = "Saved draft to Drafts".to_string();
+        cx.notify();
+    }
+
+    fn send_compose(&mut self, cx: &mut Context<Self>) {
+        let to_raw = self.compose_to.as_str().trim().to_string();
+        let cc_raw = self.compose_cc.as_str().trim().to_string();
+        let bcc_raw = self.compose_bcc.as_str().trim().to_string();
+        let subj = if self.compose_subject.as_str().trim().is_empty() {
+            "(no subject)".to_string()
+        } else {
+            self.compose_subject.as_str().trim().to_string()
+        };
+        let body = self.compose_body.as_str().trim().to_string();
+
+        if to_raw.is_empty() || body.is_empty() {
+            self.status_toast = "Enter a recipient and message body before sending".to_string();
+            cx.notify();
+            return;
+        }
+
+        let account_id = self.compose_account_id.clone();
+        let attachments = std::mem::take(&mut self.compose_attachments);
+        let rich_html = self.compose_rich_html;
+        let in_reply_to = self.compose_in_reply_to.take();
+
+        if let Some(thread_id) =
+            self.store
+                .create_sent_thread(&account_id, &to_raw, &subj, &body)
+        {
+            self.compose_to.clear();
+            self.compose_cc.clear();
+            self.compose_bcc.clear();
+            self.compose_show_cc = false;
+            self.compose_show_bcc = false;
+            self.compose_subject.clear();
+            self.compose_body.clear();
+            self.compose_open = false;
+            self.active_input = ActiveInput::None;
+            if self.folder_selection == FolderSelection::Role(FolderRole::Sent) {
+                self.selected_thread_id = Some(thread_id);
+                self.sync_braille_state(cx);
+            }
+
+            if self.demo_mode {
+                let account_label = self
+                    .store
+                    .account_by_id(&account_id)
+                    .map(|a| a.label.clone())
+                    .unwrap_or_else(|| "account".to_string());
+                self.status_toast = format!("Message sent via {account_label} (demo)");
+                cx.notify();
+                return;
+            }
+
+            if let Some(cfg) = self
+                .config
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .cloned()
+            {
+                let split_addrs = |raw: &str| -> Vec<String> {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+                let to_list = split_addrs(&to_raw);
+                let cc_list = split_addrs(&cc_raw);
+                let bcc_list = split_addrs(&bcc_raw);
+
+                if let Some(db) = &mut self.db {
+                    let addrs = to_list
+                        .iter()
+                        .map(|e| Address::from_email(e.clone()))
+                        .collect();
+                    let _ = db.record_local_sent(
+                        &cfg.id,
+                        Address::new(cfg.label.clone(), cfg.email.clone()),
+                        addrs,
+                        &subj,
+                        &body,
+                        None,
+                    );
+                }
+                self.status_toast = format!("Sending message via {}…", cfg.label);
+                cx.notify();
+
+                let body_html = if rich_html {
+                    Some(markdown_to_simple_html(&body))
+                } else {
+                    None
+                };
+
+                let draft = SendDraft {
+                    account_id: cfg.id.clone(),
+                    to: to_list,
+                    cc: cc_list,
+                    bcc: bcc_list,
+                    subject: subj,
+                    body_text: body,
+                    body_html,
+                    attachments,
+                    in_reply_to,
+                };
+                self.spawn_smtp_send(cfg, draft, cx);
+            }
+        }
+    }
+
+    fn spawn_smtp_send(&self, cfg: AccountConfig, draft: SendDraft, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let label = cfg.label.clone();
+        std::thread::spawn(move || {
+            let res = match secrets::load_password(&cfg.id) {
+                Ok(Some(pw)) => imap_smtp::send_smtp(&cfg, &pw, &cfg.label, &draft)
+                    .map_err(|e| e.to_string()),
+                Ok(None) => Err("Password not found in OS keyring".to_string()),
+                Err(e) => Err(format!("Keyring error: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if let Ok(res) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.status_toast = match res {
+                            Ok(()) => format!("Sent via {label}"),
+                            Err(err) => format!("SMTP send failed ({label}): {err}"),
+                        };
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_add_account(&mut self, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.compose_open = false;
+        self.settings_open = false;
+        self.add_account_open = true;
+        self.add_connecting = false;
+        self.add_error = None;
+        self.apply_add_preset(ProviderKind::Purelymail);
+        self.active_input = ActiveInput::AddEmail;
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.compose_open = false;
+        self.add_account_open = false;
+        self.settings_open = true;
+        self.active_input = ActiveInput::None;
+        cx.notify();
+    }
+
+    fn apply_add_preset(&mut self, preset: ProviderKind) {
+        self.add_preset = preset;
+        self.add_error = None;
+        match preset {
+            ProviderKind::Purelymail => {
+                self.add_imap_host.set_text("imap.purelymail.com");
+                self.add_smtp_host.set_text("smtp.purelymail.com");
+            }
+            ProviderKind::Gmail => {
+                self.add_imap_host.set_text("imap.gmail.com");
+                self.add_smtp_host.set_text("smtp.gmail.com");
+            }
+            ProviderKind::Outlook => {
+                self.add_imap_host.set_text("outlook.office365.com");
+                self.add_smtp_host.set_text("smtp-mail.outlook.com");
+            }
+        }
+    }
+
+    fn submit_add_account(&mut self, cx: &mut Context<Self>) {
+        if self.add_connecting {
+            return;
+        }
+        if self.add_preset == ProviderKind::Outlook {
+            self.add_error = Some(
+                "Personal Outlook requires OAuth2 PKCE (Phase 3). Connect Purelymail or Gmail App Password now."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let email = self.add_email.as_str().trim().to_string();
+        let password = self.add_password.as_str().to_string();
+        let imap_host = self.add_imap_host.as_str().trim().to_string();
+        let smtp_host = self.add_smtp_host.as_str().trim().to_string();
+
+        if email.is_empty() || password.is_empty() || imap_host.is_empty() || smtp_host.is_empty() {
+            self.add_error =
+                Some("Fill in email, password/app-password, IMAP host, and SMTP host.".to_string());
+            cx.notify();
+            return;
+        }
+
+        let base_id = email
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        let mut cfg = match self.add_preset {
+            ProviderKind::Purelymail => AccountConfig::purelymail_preset(base_id, email.clone()),
+            ProviderKind::Gmail => {
+                let mut g = AccountConfig::purelymail_preset(base_id, email.clone());
+                g.label = "Gmail".to_string();
+                g.provider = ProviderKind::Gmail;
+                g
+            }
+            ProviderKind::Outlook => AccountConfig::purelymail_preset(base_id, email.clone()),
+        };
+        cfg.imap_host = imap_host;
+        cfg.smtp_host = smtp_host;
+
+        self.add_connecting = true;
+        self.add_error = None;
+        self.status_toast = format!("Verifying IMAP login for {}…", cfg.email);
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<Result<AccountConfig, String>>();
+        std::thread::spawn(move || {
+            let res = imap_smtp::test_account_connection(&cfg, &password)
+                .and_then(|()| secrets::store_password(&cfg.id, &password))
+                .map(|()| cfg)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if let Ok(res) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.add_connecting = false;
+                        match res {
+                            Ok(cfg) => {
+                                app.config.accounts.retain(|a| a.id != cfg.id);
+                                app.config.accounts.push(cfg.clone());
+                                let _ = app.config.save();
+                                app.demo_mode = false;
+                                app.show_onboarding = false;
+                                app.add_account_open = false;
+                                app.add_email.clear();
+                                app.add_password.clear();
+                                app.active_input = ActiveInput::None;
+                                app.store.accounts = build_accounts_from_config(&app.config);
+                                app.compose_account_id = cfg.id.clone();
+                                app.active_account = Some(cfg.id);
+                                if let Some(db) = &app.db {
+                                    if let Ok(mbs) = db.load_mailboxes() {
+                                        app.store.mailboxes = mbs;
+                                    }
+                                    if let Ok(threads) = db.load_threads() {
+                                        app.store.threads = threads;
+                                    }
+                                }
+                                app.ensure_valid_selection(cx);
+                                app.status_toast =
+                                    "Account verified & saved to OS keyring".to_string();
+                                app.trigger_sync(cx);
+                            }
+                            Err(err) => {
+                                app.add_error = Some(err);
+                                app.status_toast = "Account verification failed".to_string();
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn remove_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        self.config.accounts.retain(|a| a.id != account_id);
+        let _ = self.config.save();
+        let _ = secrets::delete_password(account_id);
+        if let Some(db) = &mut self.db {
+            let _ = db.purge_account_data(account_id);
+        }
+        if self.active_account.as_deref() == Some(account_id) {
+            self.active_account = None;
+        }
+        if self.config.accounts.is_empty() {
+            self.demo_mode = true;
+            self.show_onboarding = true;
+            self.settings_open = false;
+            self.store = mock::seed_store();
+            self.selected_thread_id = None;
+            self.active_input = ActiveInput::AddEmail;
+        } else {
+            self.store.accounts = build_accounts_from_config(&self.config);
+            if let Some(db) = &self.db {
+                if let Ok(mbs) = db.load_mailboxes() {
+                    self.store.mailboxes = mbs;
+                }
+                if let Ok(threads) = db.load_threads() {
+                    self.store.threads = threads;
+                }
+            }
+            self.ensure_valid_selection(cx);
+        }
+        self.sync_braille_state(cx);
+        self.status_toast = "Removed account".to_string();
+        cx.notify();
+    }
+
+    fn open_html_in_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_thread_index() else {
+            self.status_toast = "No conversation selected".to_string();
+            cx.notify();
+            return;
+        };
+        let thread = &self.store.threads[idx];
+        let Some(raw_html) = thread.combined_raw_html() else {
+            self.status_toast = "Selected conversation has no HTML part".to_string();
+            cx.notify();
+            return;
+        };
+
+        match open_sanitized_html_preview(
+            &thread.id,
+            &thread.subject,
+            &raw_html,
+            self.allow_remote_images_once,
+        ) {
+            Ok(path) => {
+                self.status_toast = format!("Opened sanitized HTML: {}", path.display());
+            }
+            Err(err) => {
+                self.status_toast = format!("Failed to launch browser preview: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn filtered_palette_commands(&self) -> Vec<&'static PaletteCommand> {
+        let q = self.palette_query.as_str().trim().to_lowercase();
+        PALETTE_COMMANDS
+            .iter()
+            .filter(|cmd| q.is_empty() || cmd.label.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.active_input = ActiveInput::None;
+        match action {
+            PaletteAction::Compose => self.open_compose(cx),
+            PaletteAction::CloseThread => self.close_selected_thread(cx),
+            PaletteAction::OpenSettings => self.open_settings(cx),
+            PaletteAction::AddAccount => self.open_add_account(cx),
+            PaletteAction::Sync => self.trigger_sync(cx),
+            PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::ToggleHtmlReader => {
+                self.config.prefer_html = !self.config.prefer_html;
+                let _ = self.config.save();
+                cx.notify();
+            }
+            PaletteAction::FilterAll => {
+                self.filter_mode = FilterMode::All;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+            PaletteAction::FilterUnread => {
+                self.filter_mode = FilterMode::Unread;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+            PaletteAction::FilterFlagged => {
+                self.filter_mode = FilterMode::Flagged;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+            PaletteAction::ArchiveSelected => self.archive_selected(cx),
+            PaletteAction::FlagSelected => self.toggle_flag_selected(cx),
+            PaletteAction::ToggleUnreadSelected => self.toggle_unread_selected(cx),
+            PaletteAction::OpenHtmlPreview => self.open_html_in_browser(cx),
+        }
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
+        match self.active_input {
+            ActiveInput::Search => Some(&mut self.search_query),
+            ActiveInput::QuickReply => Some(&mut self.quick_reply_draft),
+            ActiveInput::Palette => Some(&mut self.palette_query),
+            ActiveInput::ComposeTo => Some(&mut self.compose_to),
+            ActiveInput::ComposeCc => Some(&mut self.compose_cc),
+            ActiveInput::ComposeBcc => Some(&mut self.compose_bcc),
+            ActiveInput::ComposeSubject => Some(&mut self.compose_subject),
+            ActiveInput::ComposeBody => Some(&mut self.compose_body),
+            ActiveInput::AddEmail => Some(&mut self.add_email),
+            ActiveInput::AddPassword => Some(&mut self.add_password),
+            ActiveInput::AddImapHost => Some(&mut self.add_imap_host),
+            ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
+            ActiveInput::None => None,
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        let key = ks.key.as_str();
+
+        // Global shortcuts
+        if ctrl_or_cmd && key == "k" && !self.show_onboarding {
+            self.compose_open = false;
+            self.add_account_open = false;
+            self.settings_open = false;
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+            self.palette_index = 0;
+            self.active_input = if self.palette_open {
+                ActiveInput::Palette
+            } else {
+                ActiveInput::None
+            };
+            cx.notify();
+            return;
+        }
+        if ctrl_or_cmd && key == "t" {
+            self.toggle_theme(cx);
+            return;
+        }
+        if ctrl_or_cmd && key == "," && !self.show_onboarding {
+            if self.settings_open {
+                self.settings_open = false;
+                self.active_input = ActiveInput::None;
+                cx.notify();
+            } else {
+                self.open_settings(cx);
+            }
+            return;
+        }
+        if ctrl_or_cmd && key == "w" {
+            if self.palette_open {
+                self.palette_open = false;
+                self.palette_query.clear();
+                self.active_input = ActiveInput::None;
+                cx.notify();
+            } else if self.compose_open {
+                self.compose_open = false;
+                self.active_input = ActiveInput::None;
+                cx.notify();
+            } else if self.add_account_open {
+                self.add_account_open = false;
+                self.active_input = ActiveInput::None;
+                cx.notify();
+            } else if self.settings_open {
+                self.settings_open = false;
+                self.active_input = ActiveInput::None;
+                cx.notify();
+            } else if !self.show_onboarding {
+                self.close_selected_thread(cx);
+            }
+            return;
+        }
+
+        // Escape always unwinds overlays / active inputs / selection
+        if key == "escape" {
+            if self.palette_open {
+                self.palette_open = false;
+                self.palette_query.clear();
+                self.active_input = ActiveInput::None;
+            } else if self.compose_open {
+                self.compose_open = false;
+                self.active_input = ActiveInput::None;
+            } else if self.add_account_open {
+                self.add_account_open = false;
+                self.active_input = ActiveInput::None;
+            } else if self.settings_open {
+                self.settings_open = false;
+                self.active_input = ActiveInput::None;
+            } else if self.active_input != ActiveInput::None && !self.show_onboarding {
+                self.active_input = ActiveInput::None;
+            } else if !self.show_onboarding {
+                self.close_selected_thread(cx);
+                return;
+            }
+            cx.notify();
+            return;
+        }
+
+        // Route to active text input
+        if self.active_input != ActiveInput::None {
+            if self.palette_open && self.active_input == ActiveInput::Palette {
+                let cmds = self.filtered_palette_commands();
+                match key {
+                    "down" => {
+                        if !cmds.is_empty() {
+                            self.palette_index = (self.palette_index + 1).min(cmds.len() - 1);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "up" => {
+                        self.palette_index = self.palette_index.saturating_sub(1);
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        if let Some(cmd) = cmds.get(self.palette_index) {
+                            let action = cmd.action;
+                            self.execute_palette_action(action, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
+            if key == "tab" && self.compose_open {
+                self.active_input = match self.active_input {
+                    ActiveInput::ComposeTo => {
+                        if self.compose_show_cc {
+                            ActiveInput::ComposeCc
+                        } else if self.compose_show_bcc {
+                            ActiveInput::ComposeBcc
+                        } else {
+                            ActiveInput::ComposeSubject
+                        }
+                    }
+                    ActiveInput::ComposeCc => {
+                        if self.compose_show_bcc {
+                            ActiveInput::ComposeBcc
+                        } else {
+                            ActiveInput::ComposeSubject
+                        }
+                    }
+                    ActiveInput::ComposeBcc => ActiveInput::ComposeSubject,
+                    ActiveInput::ComposeSubject => ActiveInput::ComposeBody,
+                    _ => ActiveInput::ComposeTo,
+                };
+                cx.notify();
+                return;
+            }
+
+            if key == "tab" && (self.add_account_open || self.show_onboarding) {
+                self.active_input = match self.active_input {
+                    ActiveInput::AddEmail => ActiveInput::AddPassword,
+                    ActiveInput::AddPassword => ActiveInput::AddImapHost,
+                    ActiveInput::AddImapHost => ActiveInput::AddSmtpHost,
+                    _ => ActiveInput::AddEmail,
+                };
+                cx.notify();
+                return;
+            }
+
+            let active = self.active_input;
+            let multiline = matches!(active, ActiveInput::QuickReply | ActiveInput::ComposeBody);
+            let masked = active == ActiveInput::AddPassword;
+
+            let outcome = if let Some(buf) = self.active_buffer_mut() {
+                buf.handle_keystroke(ks, multiline, masked, cx)
+            } else {
+                InputKeyOutcome::Ignored
+            };
+
+            match outcome {
+                InputKeyOutcome::Consumed => {
+                    if active == ActiveInput::Search {
+                        self.refresh_search_fts();
+                        self.ensure_valid_selection(cx);
+                    } else if active == ActiveInput::Palette {
+                        self.palette_index = 0;
+                    }
+                    cx.notify();
+                }
+                InputKeyOutcome::Submit => match active {
+                    ActiveInput::Search => {
+                        self.active_input = ActiveInput::None;
+                        self.refresh_search_fts();
+                        self.ensure_valid_selection(cx);
+                        cx.notify();
+                    }
+                    ActiveInput::QuickReply => self.send_quick_reply(cx),
+                    ActiveInput::ComposeTo
+                    | ActiveInput::ComposeCc
+                    | ActiveInput::ComposeBcc
+                    | ActiveInput::ComposeSubject => {
+                        if ctrl_or_cmd {
+                            self.send_compose(cx);
+                        } else {
+                            self.active_input = match active {
+                                ActiveInput::ComposeTo => ActiveInput::ComposeSubject,
+                                ActiveInput::ComposeSubject => ActiveInput::ComposeBody,
+                                _ => ActiveInput::ComposeSubject,
+                            };
+                            cx.notify();
+                        }
+                    }
+                    ActiveInput::ComposeBody => self.send_compose(cx),
+                    ActiveInput::AddEmail => {
+                        if ctrl_or_cmd {
+                            self.submit_add_account(cx);
+                        } else {
+                            self.active_input = ActiveInput::AddPassword;
+                            cx.notify();
+                        }
+                    }
+                    ActiveInput::AddPassword | ActiveInput::AddSmtpHost => {
+                        self.submit_add_account(cx);
+                    }
+                    ActiveInput::AddImapHost => {
+                        if ctrl_or_cmd {
+                            self.submit_add_account(cx);
+                        } else {
+                            self.active_input = ActiveInput::AddSmtpHost;
+                            cx.notify();
+                        }
+                    }
+                    ActiveInput::Palette | ActiveInput::None => {}
+                },
+                InputKeyOutcome::Ignored => {}
+            }
+            return;
+        }
+
+        if self.show_onboarding {
+            return;
+        }
+
+        // Single-key triage shortcuts
+        let char_val = ks.key_char.as_deref();
+        match (key, char_val) {
+            ("j", _) | ("down", _) => self.move_selection(1, cx),
+            ("k", _) | ("up", _) => self.move_selection(-1, cx),
+            ("e", _) => self.archive_selected(cx),
+            ("delete", _) | (_, Some("#")) => self.delete_selected(cx),
+            ("s", _) => self.toggle_flag_selected(cx),
+            ("u", _) => self.toggle_unread_selected(cx),
+            ("a", _) if ks.modifiers.shift => self.open_reply_all_compose(cx),
+            ("r", _) if ks.modifiers.shift => self.trigger_sync(cx),
+            ("r", _) => {
+                if self.selected_thread_id.is_some() {
+                    self.active_input = ActiveInput::QuickReply;
+                    cx.notify();
+                }
+            }
+            ("f", _) => self.open_forward_compose(cx),
+            ("c", _) => self.open_compose(cx),
+            ("a", _) => self.open_add_account(cx),
+            ("v", _) => {
+                self.config.prefer_html = !self.config.prefer_html;
+                let _ = self.config.save();
+                cx.notify();
+            }
+            ("h", _) => self.open_html_in_browser(cx),
+            ("/", _) | (_, Some("/")) => {
+                self.active_input = ActiveInput::Search;
+                cx.notify();
+            }
+            ("1", _) => {
+                self.filter_mode = FilterMode::All;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+            ("2", _) => {
+                self.filter_mode = FilterMode::Unread;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+            ("3", _) => {
+                self.filter_mode = FilterMode::Flagged;
+                self.ensure_valid_selection(cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_window_controls(
+        &self,
+        theme: &FilamentTheme,
+        is_maximized: bool,
+    ) -> impl IntoElement {
+        let hover_bg = theme.surf2;
+        let close_hover_bg = theme.sig;
+        let line_col = theme.ink;
+        let close_hover_fg = theme.on_sig;
+
+        let min_btn = div()
+            .id("win-min")
+            .w(px(38.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(|_, window, _| window.minimize_window())
+            .child(div().w(px(10.0)).h(px(1.0)).bg(line_col));
+
+        let max_icon = if is_maximized {
+            div()
+                .w(px(10.0))
+                .h(px(10.0))
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .border_1()
+                        .border_color(line_col),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .bg(theme.surf)
+                        .border_1()
+                        .border_color(line_col),
+                )
+        } else {
+            div()
+                .w(px(9.0))
+                .h(px(9.0))
+                .border_1()
+                .border_color(line_col)
+        };
+
+        let max_btn = div()
+            .id("win-max")
+            .w(px(38.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(|_, window, _| window.zoom_window())
+            .child(max_icon);
+
+        let close_btn = div()
+            .id("win-close")
+            .w(px(40.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(close_hover_bg))
+            .on_click(|_, window, cx| {
+                window.remove_window();
+                cx.quit();
+            })
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let cx_pt = bounds.origin.x + bounds.size.width * 0.5;
+                        let cy_pt = bounds.origin.y + bounds.size.height * 0.5;
+                        let r = px(4.5);
+                        let stroke_col = if bounds.contains(&window.mouse_position()) {
+                            close_hover_fg
+                        } else {
+                            line_col
+                        };
+
+                        let mut b1 = PathBuilder::stroke(px(1.0));
+                        b1.move_to(point(cx_pt - r, cy_pt - r));
+                        b1.line_to(point(cx_pt + r, cy_pt + r));
+                        if let Ok(p1) = b1.build() {
+                            window.paint_path(p1, stroke_col);
+                        }
+
+                        let mut b2 = PathBuilder::stroke(px(1.0));
+                        b2.move_to(point(cx_pt + r, cy_pt - r));
+                        b2.line_to(point(cx_pt - r, cy_pt + r));
+                        if let Ok(p2) = b2.build() {
+                            window.paint_path(p2, stroke_col);
+                        }
+                    },
+                )
+                .w_full()
+                .h_full(),
+            );
+
+        div()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .border_l_1()
+            .border_color(theme.line)
+            .child(min_btn)
+            .child(max_btn)
+            .child(close_btn)
+    }
+
+    fn render_top_bar(
+        &self,
+        theme: &FilamentTheme,
+        visible_count: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_csd = matches!(window.window_decorations(), Decorations::Client { .. });
+        let is_maximized = window.is_maximized();
+
+        let folder_label = match &self.folder_selection {
+            FolderSelection::Role(r) => r.display_name().to_string(),
+            FolderSelection::Custom { mailbox_name, .. } => mailbox_name.clone(),
+        };
+
+        let scope_label = match &self.active_account {
+            Some(acc_id) => self
+                .store
+                .account_by_id(acc_id)
+                .map(|a| format!("{} / {folder_label}", a.label))
+                .unwrap_or(folder_label),
+            None => format!("Unified / {folder_label}"),
+        };
+
+        let mut segmented = div()
+            .flex()
+            .flex_row()
+            .border_1()
+            .border_color(theme.line);
+
+        for (idx, mode) in FilterMode::ALL.iter().copied().enumerate() {
+            let active = self.filter_mode == mode;
+            let bg = if active {
+                theme.ink
+            } else {
+                gpui::transparent_black()
+            };
+            let fg = if active { theme.bg } else { theme.mute };
+            if idx > 0 {
+                segmented = segmented.child(div().w(px(1.0)).h(px(28.0)).bg(theme.line));
+            }
+            segmented = segmented.child(
+                div()
+                    .id(SharedString::from(format!("seg-{}", mode.label())))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .bg(bg)
+                    .text_color(fg)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.filter_mode = mode;
+                        this.ensure_valid_selection(cx);
+                        cx.notify();
+                    }))
+                    .child(mode.label()),
+            );
+        }
+
+        let sync_label = if self.is_syncing {
+            format!("{} Syncing", SPINNER_FRAMES[self.spinner_frame])
+        } else {
+            "Sync".to_string()
+        };
+
+        let mut right_cluster = div()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .when(!is_csd, |d| d.pr(px(12.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if !self.show_onboarding {
+            right_cluster = right_cluster
+                .child(segmented)
+                .child(
+                    fl_button("btn-sync", sync_label, None, ButtonVariant::Ghost, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx))),
+                )
+                .child(
+                    fl_button(
+                        "btn-palette",
+                        "Commands",
+                        Some("Ctrl+K"),
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.palette_open = true;
+                        this.palette_query.clear();
+                        this.palette_index = 0;
+                        this.active_input = ActiveInput::Palette;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    fl_button(
+                        "btn-settings",
+                        "Settings",
+                        Some("Ctrl+,"),
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                );
+        } else {
+            right_cluster = right_cluster.child(
+                fl_button(
+                    "btn-theme-onboard",
+                    theme.mode.toggle().label(),
+                    Some("Ctrl+T"),
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+            );
+        }
+
+        if is_csd {
+            right_cluster = right_cluster.child(self.render_window_controls(theme, is_maximized));
+        }
+
+        let mut left_cluster = div()
+            .pl(px(16.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_color(theme.ink)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Filament Mail"),
+            );
+
+        if !self.show_onboarding {
+            left_cluster = left_cluster
+                .child(div().w(px(1.0)).h(px(16.0)).bg(theme.line))
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(px(13.0))
+                        .child(scope_label),
+                )
+                .child(fl_chip(format!("{visible_count} threads"), false, theme));
+        }
+
+        div()
+            .id("filament-titlebar")
+            .h(px(44.0))
+            .w_full()
+            .bg(theme.surf)
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .when(is_csd, |bar| {
+                bar.on_mouse_down(MouseButton::Left, |e, window, cx| {
+                    cx.stop_propagation();
+                    if e.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                    cx.stop_propagation();
+                    window.show_window_menu(e.position);
+                })
+            })
+            .child(left_cluster)
+            .child(div().flex_1().h_full())
+            .child(right_cluster)
+    }
+
+    fn render_left_rail(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_bg = theme.surf2;
+        let mut folder_list = div().flex().flex_col();
+        for role in FolderRole::SIDEBAR_ROLES {
+            let active = self.folder_selection == FolderSelection::Role(role);
+            let unread = self
+                .store
+                .unread_count(self.active_account.as_deref(), role);
+            let row_bg = if active {
+                theme.surf2
+            } else {
+                gpui::transparent_black()
+            };
+            let label_color = if active { theme.ink } else { theme.mute };
+
+            folder_list = folder_list.child(
+                div()
+                    .id(SharedString::from(format!("folder-{}", role.display_name())))
+                    .h(px(36.0))
+                    .pr(px(14.0))
+                    .bg(row_bg)
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.folder_selection = FolderSelection::Role(role);
+                        this.ensure_valid_selection(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h_full()
+                            .gap(px(12.0))
+                            .child(div().w(px(1.0)).h_full().bg(if active {
+                                theme.ink
+                            } else {
+                                gpui::transparent_black()
+                            }))
+                            .child(
+                                div()
+                                    .text_color(label_color)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(role.display_name()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(if unread > 0 { theme.ink } else { theme.mute })
+                            .text_size(px(12.0))
+                            .child(if unread > 0 {
+                                format!("{unread}")
+                            } else {
+                                String::new()
+                            }),
+                    ),
+            );
+        }
+
+        let unified_active = self.active_account.is_none();
+        let mut account_list = div().flex().flex_col().child(
+            div()
+                .id("acc-unified")
+                .h(px(36.0))
+                .px(px(14.0))
+                .bg(if unified_active {
+                    theme.surf2
+                } else {
+                    gpui::transparent_black()
+                })
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_account = None;
+                    if matches!(this.folder_selection, FolderSelection::Custom { .. }) {
+                        this.folder_selection = FolderSelection::Role(FolderRole::Inbox);
+                    }
+                    this.ensure_valid_selection(cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(fl_status_square(StatusKind::Active, theme))
+                        .child(
+                            div()
+                                .text_color(if unified_active { theme.ink } else { theme.mute })
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("All accounts"),
+                        ),
+                ),
+        );
+
+        for acc in &self.store.accounts {
+            let acc_id = acc.id.clone();
+            let active = self.active_account.as_deref() == Some(acc.id.as_str());
+            let unread = self.store.account_unread_count(&acc.id);
+            let status_kind = match &acc.status {
+                AccountStatus::Connected => StatusKind::Active,
+                AccountStatus::Syncing => StatusKind::Idle,
+                AccountStatus::NeedsAuth(_) | AccountStatus::Error(_) => StatusKind::Error,
+            };
+
+            account_list = account_list.child(
+                div()
+                    .id(SharedString::from(format!("acc-{}", acc.id)))
+                    .h(px(42.0))
+                    .px(px(14.0))
+                    .bg(if active {
+                        theme.surf2
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_account = Some(acc_id.clone());
+                        if let FolderSelection::Custom { account_id, .. } = &this.folder_selection
+                            && *account_id != acc_id
+                        {
+                            this.folder_selection = FolderSelection::Role(FolderRole::Inbox);
+                        }
+                        this.ensure_valid_selection(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(fl_status_square(status_kind, theme))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_color(if active { theme.ink } else { theme.mute })
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(acc.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.mute)
+                                            .text_size(px(11.0))
+                                            .truncate()
+                                            .child(acc.email.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(if acc.status.needs_attention() {
+                                theme.sig
+                            } else {
+                                theme.mute
+                            })
+                            .text_size(px(12.0))
+                            .child(if acc.status.needs_attention() {
+                                "auth".to_string()
+                            } else if unread > 0 {
+                                format!("{unread}")
+                            } else {
+                                String::new()
+                            }),
+                    ),
+            );
+        }
+
+        // Upstream custom folders discovered from IMAP LIST
+        let custom_mbs: Vec<&MailboxInfo> = self
+            .store
+            .mailboxes
+            .iter()
+            .filter(|m| {
+                m.role.is_none()
+                    && self
+                        .active_account
+                        .as_deref()
+                        .map(|a| a == m.account_id)
+                        .unwrap_or(true)
+            })
+            .collect();
+
+        let mut custom_list = div().flex().flex_col();
+        for (idx, mb) in custom_mbs.iter().enumerate() {
+            let acc_id = mb.account_id.clone();
+            let mb_name = mb.name.clone();
+            let active = matches!(
+                &self.folder_selection,
+                FolderSelection::Custom { account_id, mailbox_name }
+                if *account_id == mb.account_id && *mailbox_name == mb.name
+            );
+            let unread = self.store.custom_folder_unread_count(&mb.account_id, &mb.name);
+            let indent = (mb.depth().min(3) as f32) * 10.0;
+
+            custom_list = custom_list.child(
+                div()
+                    .id(SharedString::from(format!("custom-mb-{idx}")))
+                    .h(px(32.0))
+                    .pr(px(14.0))
+                    .bg(if active {
+                        theme.surf2
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_custom_folder(acc_id.clone(), mb_name.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().w(px(1.0)).h_full().bg(if active {
+                                theme.ink
+                            } else {
+                                gpui::transparent_black()
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl(px(indent))
+                                    .text_color(if active { theme.ink } else { theme.mute })
+                                    .text_size(px(12.0))
+                                    .truncate()
+                                    .child(mb.leaf_name().to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(if unread > 0 { theme.ink } else { theme.mute })
+                            .text_size(px(11.0))
+                            .child(if unread > 0 {
+                                format!("{unread}")
+                            } else {
+                                String::new()
+                            }),
+                    ),
+            );
+        }
+
+        let mut rail_scroll = div()
+            .id("left-rail-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(14.0))
+                    .pt(px(10.0))
+                    .pb(px(4.0))
+                    .text_color(theme.mute)
+                    .text_size(px(11.0))
+                    .child("Mailboxes"),
+            )
+            .child(folder_list)
+            .child(
+                div()
+                    .px(px(14.0))
+                    .pt(px(14.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(11.0))
+                            .child(if self.demo_mode {
+                                "Accounts (sample)"
+                            } else {
+                                "Accounts"
+                            }),
+                    )
+                    .child(
+                        fl_button("btn-add-account", "+ Add", None, ButtonVariant::Ghost, theme)
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_add_account(cx))),
+                    ),
+            )
+            .child(account_list);
+
+        if !custom_mbs.is_empty() {
+            rail_scroll = rail_scroll
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .pt(px(14.0))
+                        .pb(px(4.0))
+                        .text_color(theme.mute)
+                        .text_size(px(11.0))
+                        .child("Folders"),
+                )
+                .child(custom_list);
+        }
+
+        div()
+            .w(px(240.0))
+            .h_full()
+            .bg(theme.surf)
+            .border_r_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .child(
+                        fl_button(
+                            "btn-compose",
+                            "Compose",
+                            Some("C"),
+                            ButtonVariant::Signal,
+                            theme,
+                        )
+                        .w_full()
+                        .h(px(34.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx))),
+                    ),
+            )
+            .child(rail_scroll)
+            .child(
+                div()
+                    .p(px(10.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .text_color(theme.mute)
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .child(self.status_toast.clone()),
+            )
+    }
+
+    fn render_thread_list(
+        &self,
+        theme: &FilamentTheme,
+        visible: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let search_focused = self.active_input == ActiveInput::Search;
+        let search_border = if search_focused {
+            theme.sig
+        } else {
+            theme.line
+        };
+
+        let search_bar = div()
+            .id("search-box")
+            .h(px(40.0))
+            .w_full()
+            .px(px(12.0))
+            .bg(theme.bg)
+            .border_b_1()
+            .border_color(search_border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_input = ActiveInput::Search;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.search_query.render_content(
+                        "Search messages…",
+                        search_focused,
+                        false,
+                        false,
+                        13.0,
+                        18.0,
+                        theme,
+                    )),
+            )
+            .child(if self.search_query.is_empty() {
+                fl_kbd("/", theme).into_any_element()
+            } else {
+                fl_button("btn-clear-search", "Clear", None, ButtonVariant::Ghost, theme)
+                    .h(px(24.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_query.clear();
+                        this.fts_hits = None;
+                        this.ensure_valid_selection(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            });
+
+        let list_body: AnyElement = if visible.is_empty() {
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(20.0))
+                .child(
+                    fl_panel(theme, true, false)
+                        .p(px(20.0))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Nothing here yet."),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(13.0))
+                                .child("No conversations match the current mailbox or filter."),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let visible_indices = visible.clone();
+            let theme_copy = *theme;
+            let selected_id = self.selected_thread_id.clone();
+            let compact = self.config.compact_list;
+            let row_h = if compact { 66.0 } else { 86.0 };
+
+            uniform_list(
+                "thread-list",
+                visible_indices.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    for vis_idx in range {
+                        let thread_idx = visible_indices[vis_idx];
+                        let thread = &this.store.threads[thread_idx];
+                        let thread_id = thread.id.clone();
+                        let is_selected = selected_id.as_deref() == Some(thread.id.as_str());
+                        let provider_tag = this
+                            .store
+                            .account_by_id(&thread.account_id)
+                            .map(|a| a.provider.short_tag())
+                            .unwrap_or("mail");
+                        let msg_count = thread.messages.len();
+                        let sender_line = if msg_count > 1 {
+                            format!("{} ({msg_count})", thread.latest_sender_short())
+                        } else {
+                            thread.latest_sender_short().to_string()
+                        };
+
+                        let row_bg = if is_selected {
+                            theme_copy.surf2
+                        } else {
+                            theme_copy.bg
+                        };
+
+                        let mut col = div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px(px(14.0))
+                            .py(px(if compact { 7.0 } else { 10.0 }))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div().w(px(6.0)).h(px(6.0)).flex_shrink_0().bg(
+                                                    if thread.unread {
+                                                        theme_copy.ink
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    },
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(if thread.unread {
+                                                        theme_copy.ink
+                                                    } else {
+                                                        theme_copy.mute
+                                                    })
+                                                    .text_size(px(13.0))
+                                                    .font_weight(if thread.unread {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .truncate()
+                                                    .child(sender_line),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_color(theme_copy.sig)
+                                                    .text_size(px(11.0))
+                                                    .child(if thread.flagged { "*" } else { "" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme_copy.mute)
+                                                    .text_size(px(12.0))
+                                                    .whitespace_nowrap()
+                                                    .child(thread.last_timestamp.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(theme_copy.ink)
+                                            .text_size(px(14.0))
+                                            .font_weight(if thread.unread {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .truncate()
+                                            .child(thread.subject.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(theme_copy.mute)
+                                            .text_size(px(11.0))
+                                            .whitespace_nowrap()
+                                            .child(provider_tag),
+                                    ),
+                            );
+
+                        if !compact {
+                            col = col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_color(theme_copy.mute)
+                                    .text_size(px(13.0))
+                                    .truncate()
+                                    .child(thread.snippet.clone()),
+                            );
+                        }
+
+                        rows.push(
+                            div()
+                                .id(SharedString::from(format!("row-{}", thread.id)))
+                                .h(px(row_h))
+                                .w_full()
+                                .overflow_hidden()
+                                .bg(row_bg)
+                                .border_b_1()
+                                .border_color(theme_copy.line)
+                                .flex()
+                                .flex_row()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme_copy.surf2))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_thread(thread_id.clone(), cx);
+                                }))
+                                .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(
+                                    if is_selected {
+                                        theme_copy.ink
+                                    } else {
+                                        gpui::transparent_black()
+                                    },
+                                ))
+                                .child(col),
+                        )
+                    }
+                    rows
+                }),
+            )
+            .track_scroll(self.thread_list_scroll.clone())
+            .flex_1()
+            .w_full()
+            .into_any_element()
+        };
+
+        div()
+            .w(px(370.0))
+            .h_full()
+            .bg(theme.bg)
+            .border_r_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .child(search_bar)
+            .child(list_body)
+    }
+
+    fn render_message_card(
+        &self,
+        msg: &Message,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let to_line = msg
+            .to
+            .iter()
+            .map(|a| a.display_full())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let body_el: AnyElement = if self.config.prefer_html
+            && let Some(raw_html) = &msg.raw_html
+        {
+            render_html_body(
+                &msg.id,
+                raw_html,
+                self.db.as_ref(),
+                HtmlRenderOptions {
+                    paper_bg: self.config.html_paper_bg,
+                    allow_remote_images: !self.config.block_remote_images
+                        || self.allow_remote_images_once,
+                },
+                theme,
+                cx,
+            )
+        } else {
+            let mut body_col = div().flex().flex_col().gap(px(10.0));
+            for block in &msg.body_blocks {
+                match block {
+                    BodyBlock::Heading(text) => {
+                        body_col = body_col.child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(text.clone()),
+                        );
+                    }
+                    BodyBlock::Paragraph(text) => {
+                        body_col = body_col.child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(px(15.0))
+                                .line_height(px(23.0))
+                                .child(text.clone()),
+                        );
+                    }
+                    BodyBlock::Quote(text) => {
+                        body_col = body_col.child(
+                            div()
+                                .pl(px(12.0))
+                                .py(px(4.0))
+                                .border_l_1()
+                                .border_color(theme.line2)
+                                .text_color(theme.mute)
+                                .text_size(px(14.0))
+                                .line_height(px(21.0))
+                                .child(text.clone()),
+                        );
+                    }
+                    BodyBlock::Code(text) => {
+                        body_col = body_col.child(
+                            div()
+                                .p(px(12.0))
+                                .bg(theme.surf)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_color(theme.ink)
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .child(text.clone()),
+                        );
+                    }
+                    BodyBlock::BulletList(items) => {
+                        let mut list = div().flex().flex_col().gap(px(6.0)).pl(px(8.0));
+                        for item in items {
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_color(theme.mute)
+                                            .text_size(px(14.0))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(theme.ink)
+                                            .text_size(px(14.0))
+                                            .line_height(px(21.0))
+                                            .child(item.clone()),
+                                    ),
+                            );
+                        }
+                        body_col = body_col.child(list);
+                    }
+                    BodyBlock::Divider => {
+                        body_col = body_col.child(fl_divider_h(theme));
+                    }
+                }
+            }
+            body_col.into_any_element()
+        };
+
+        let mut card = div()
+            .py(px(16.0))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_color(theme.ink)
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(msg.from.display_full()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.mute)
+                                    .text_size(px(12.0))
+                                    .child(format!("to {to_line}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(12.0))
+                            .whitespace_nowrap()
+                            .child(msg.timestamp.clone()),
+                    ),
+            )
+            .child(body_el);
+
+        if !msg.attachments.is_empty() {
+            let mut att_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+            for (att_idx, att) in msg.attachments.iter().enumerate() {
+                let msg_id = msg.id.clone();
+                let fname = att.filename.clone();
+                att_row = att_row.child(
+                    fl_button(
+                        SharedString::from(format!("att-{}-{att_idx}", msg.id)),
+                        format!("{} · {}", att.filename, att.human_size()),
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .h(px(26.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.demo_mode {
+                            this.status_toast =
+                                format!("Sample attachment: {fname} (connect an account to download)");
+                        } else if let Some(db) = &this.db {
+                            match db.save_attachment_to_downloads(&msg_id, &fname) {
+                                Ok(path) => {
+                                    this.status_toast =
+                                        format!("Saved attachment: {}", path.display());
+                                }
+                                Err(err) => {
+                                    this.status_toast = format!("Attachment save failed: {err}");
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            card = card.child(att_row);
+        }
+
+        card
+    }
+
+    fn render_reading_pane(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(idx) = self.selected_thread_index() else {
+            return div()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .relative()
+                .bg(theme.bg)
+                .child(self.empty_field.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            fl_panel(theme, true, false)
+                                .p(px(24.0))
+                                .w(px(440.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .text_color(theme.ink)
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("No conversation selected."),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.mute)
+                                        .text_size(px(14.0))
+                                        .line_height(px(20.0))
+                                        .child("Pick a thread from the list, or move through your inbox from the keyboard."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(fl_kbd("j / k", theme))
+                                        .child(fl_kbd("c compose", theme))
+                                        .child(fl_kbd("Ctrl+W close", theme))
+                                        .child(fl_kbd("Ctrl+K", theme)),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        };
+
+        let thread = &self.store.threads[idx];
+        let account_label = self
+            .store
+            .account_by_id(&thread.account_id)
+            .map(|a| format!("{} · {}", a.label, a.email))
+            .unwrap_or_else(|| thread.account_id.clone());
+
+        let mut action_bar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(
+                fl_button("act-reply", "Reply", Some("R"), ButtonVariant::Primary, theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_input = ActiveInput::QuickReply;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                fl_button(
+                    "act-reply-all",
+                    "Reply All",
+                    Some("Shift+A"),
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_reply_all_compose(cx))),
+            )
+            .child(
+                fl_button("act-fwd", "Forward", Some("F"), ButtonVariant::Secondary, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_forward_compose(cx))),
+            )
+            .child(
+                fl_button("act-archive", "Archive", Some("E"), ButtonVariant::Secondary, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.archive_selected(cx))),
+            )
+            .child(
+                fl_button(
+                    "act-flag",
+                    if thread.flagged { "Unflag" } else { "Flag" },
+                    Some("S"),
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
+            )
+            .child(
+                fl_button(
+                    "act-unread",
+                    if thread.unread { "Mark read" } else { "Mark unread" },
+                    Some("U"),
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx))),
+            );
+
+        if thread.has_html() {
+            action_bar = action_bar
+                .child(
+                    fl_button(
+                        "act-toggle-html",
+                        if self.config.prefer_html {
+                            "View: HTML"
+                        } else {
+                            "View: Plain"
+                        },
+                        Some("V"),
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.prefer_html = !this.config.prefer_html;
+                        let _ = this.config.save();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    fl_button(
+                        "act-html-surface",
+                        if self.config.html_paper_bg {
+                            "Paper"
+                        } else {
+                            "Dark"
+                        },
+                        None,
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.html_paper_bg = !this.config.html_paper_bg;
+                        let _ = this.config.save();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    fl_button(
+                        "act-html",
+                        "Browser",
+                        Some("H"),
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx))),
+                );
+        }
+
+        action_bar = action_bar.child(
+            fl_button("act-delete", "Delete", Some("#"), ButtonVariant::Ghost, theme)
+                .text_color(theme.sig)
+                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+        );
+
+        let header_panel = fl_panel(theme, true, false)
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(fl_chip(account_label, true, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_color(theme.mute)
+                                    .text_size(px(12.0))
+                                    .child(format!(
+                                        "{} message{}",
+                                        thread.messages.len(),
+                                        if thread.messages.len() == 1 { "" } else { "s" }
+                                    )),
+                            )
+                            .child(
+                                fl_button(
+                                    "act-close-thread",
+                                    "Close",
+                                    Some("Ctrl+W"),
+                                    ButtonVariant::Ghost,
+                                    theme,
+                                )
+                                .h(px(24.0))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.close_selected_thread(cx)),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(theme.ink)
+                    .text_size(px(22.0))
+                    .line_height(px(28.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(thread.subject.clone()),
+            )
+            .child(action_bar);
+
+        let mut thread_scroll = div()
+            .id("reader-scroll")
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(header_panel);
+
+        if thread.has_remote_images() && self.config.block_remote_images && !self.allow_remote_images_once {
+            let notice_btn = fl_button(
+                "btn-preview-html-notice",
+                "Open in browser",
+                Some("H"),
+                ButtonVariant::Secondary,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx)))
+            .into_any_element();
+
+            thread_scroll = thread_scroll.child(fl_notice(
+                NoticeKind::Info,
+                "Remote tracking images blocked",
+                "Inline data/cid images render here; external URLs are withheld for privacy.",
+                Some(notice_btn),
+                theme,
+            ));
+        }
+
+        for msg in &thread.messages {
+            thread_scroll = thread_scroll.child(self.render_message_card(msg, theme, cx));
+        }
+
+        let reply_focused = self.active_input == ActiveInput::QuickReply;
+        let reply_to = thread.latest_sender_short().to_string();
+        let composer = div()
+            .p(px(16.0))
+            .border_t_1()
+            .border_color(theme.line)
+            .bg(theme.bg)
+            .child(
+                fl_panel(theme, true, reply_focused)
+                    .id("quick-reply-panel")
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_input = ActiveInput::QuickReply;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(13.0))
+                            .child(if self.quick_reply_draft.is_empty() && !reply_focused {
+                                "Press R or click here to write a quick reply…"
+                            } else {
+                                "Reply"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_h(px(48.0))
+                            .w_full()
+                            .child(self.quick_reply_draft.render_content(
+                                "",
+                                reply_focused,
+                                false,
+                                true,
+                                14.0,
+                                20.0,
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(fl_chip(format!("to {reply_to}"), false, theme))
+                            .child(
+                                fl_button(
+                                    "btn-send-reply",
+                                    "Send reply",
+                                    Some("Ctrl+Enter"),
+                                    ButtonVariant::Primary,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.send_quick_reply(cx))),
+                            ),
+                    ),
+            );
+
+        div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .bg(theme.bg)
+            .flex()
+            .flex_col()
+            .child(thread_scroll)
+            .child(composer)
+            .into_any_element()
+    }
+
+    fn render_account_form_fields(
+        &self,
+        theme: &FilamentTheme,
+        id_prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let presets = [
+            (ProviderKind::Purelymail, "Purelymail"),
+            (ProviderKind::Gmail, "Gmail (App Password)"),
+            (ProviderKind::Outlook, "Outlook (OAuth2 · Phase 3)"),
+        ];
+
+        let mut preset_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        for (kind, label) in presets {
+            let active = self.add_preset == kind;
+            preset_row = preset_row.child(
+                fl_button(
+                    SharedString::from(format!("{id_prefix}-preset-{}", kind.short_tag())),
+                    label,
+                    None,
+                    if active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_add_preset(kind);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let email_active = self.active_input == ActiveInput::AddEmail;
+        let pass_active = self.active_input == ActiveInput::AddPassword;
+        let imap_active = self.active_input == ActiveInput::AddImapHost;
+        let smtp_active = self.active_input == ActiveInput::AddSmtpHost;
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Provider"))
+                    .child(preset_row),
+            );
+
+        if self.add_preset == ProviderKind::Outlook {
+            body = body.child(fl_notice(
+                NoticeKind::Info,
+                "Personal Outlook requires OAuth2 PKCE",
+                "Microsoft retired basic password login for personal Outlook accounts. OAuth2 PKCE lands in Phase 3; Purelymail and Gmail App Passwords connect live now.",
+                None,
+                theme,
+            ));
+        }
+
+        if let Some(err) = &self.add_error {
+            body = body.child(fl_notice(
+                NoticeKind::Error,
+                "Connection failed",
+                err.clone(),
+                None,
+                theme,
+            ));
+        }
+
+        body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_color(theme.mute).text_size(px(13.0)).child("Email address"))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-email-field")))
+                        .h(px(40.0))
+                        .px(px(12.0))
+                        .bg(theme.bg)
+                        .border_1()
+                        .border_color(if email_active { theme.sig } else { theme.line2 })
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_input = ActiveInput::AddEmail;
+                            cx.notify();
+                        }))
+                        .child(self.add_email.render_content(
+                            "you@example.com",
+                            email_active,
+                            false,
+                            false,
+                            14.0,
+                            20.0,
+                            theme,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(px(13.0))
+                        .child("Password / App Password (stored in OS keyring)"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-password-field")))
+                        .h(px(40.0))
+                        .px(px(12.0))
+                        .bg(theme.bg)
+                        .border_1()
+                        .border_color(if pass_active { theme.sig } else { theme.line2 })
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_input = ActiveInput::AddPassword;
+                            cx.notify();
+                        }))
+                        .child(self.add_password.render_content(
+                            "••••••••••••",
+                            pass_active,
+                            true,
+                            false,
+                            14.0,
+                            20.0,
+                            theme,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(13.0))
+                                .child("IMAP host (993 TLS)"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-imap-field")))
+                                .h(px(40.0))
+                                .px(px(12.0))
+                                .bg(theme.bg)
+                                .border_1()
+                                .border_color(if imap_active { theme.sig } else { theme.line2 })
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_input = ActiveInput::AddImapHost;
+                                    cx.notify();
+                                }))
+                                .child(self.add_imap_host.render_content(
+                                    "imap.purelymail.com",
+                                    imap_active,
+                                    false,
+                                    false,
+                                    13.0,
+                                    18.0,
+                                    theme,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(13.0))
+                                .child("SMTP host (465 TLS)"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-smtp-field")))
+                                .h(px(40.0))
+                                .px(px(12.0))
+                                .bg(theme.bg)
+                                .border_1()
+                                .border_color(if smtp_active { theme.sig } else { theme.line2 })
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_input = ActiveInput::AddSmtpHost;
+                                    cx.notify();
+                                }))
+                                .child(self.add_smtp_host.render_content(
+                                    "smtp.purelymail.com",
+                                    smtp_active,
+                                    false,
+                                    false,
+                                    13.0,
+                                    18.0,
+                                    theme,
+                                )),
+                        ),
+                ),
+        )
+    }
+
+    fn render_onboarding(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let connect_label = if self.add_connecting {
+            "Connecting…"
+        } else {
+            "Connect & Start"
+        };
+
+        let card = fl_panel(theme, true, true)
+            .w(px(620.0))
+            .border_color(theme.line2)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(24.0))
+                            .line_height(px(28.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Welcome to Filament Mail"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .child("A fast, local-first mail client. Connect your first mailbox to sync mail into encrypted keyring + local SQLite FTS5 storage."),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(24.0))
+                    .child(self.render_account_form_fields(theme, "onboard", cx)),
+            )
+            .child(
+                div()
+                    .px(px(24.0))
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        fl_button(
+                            "btn-onboard-sample",
+                            "Explore with sample inbox",
+                            None,
+                            ButtonVariant::Ghost,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_onboarding = false;
+                            this.demo_mode = true;
+                            this.active_input = ActiveInput::None;
+                            this.selected_thread_id = this
+                                .store
+                                .filtered_threads(None, FolderRole::Inbox, FilterMode::All, "")
+                                .first()
+                                .and_then(|&i| this.store.threads.get(i))
+                                .map(|t| t.id.clone());
+                            this.sync_braille_state(cx);
+                            this.status_toast = "Sample inbox · open Settings anytime to connect an account".to_string();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        fl_button(
+                            "btn-onboard-connect",
+                            connect_label,
+                            Some("Ctrl+Enter"),
+                            ButtonVariant::Signal,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_add_account(cx))),
+                    ),
+            );
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .relative()
+            .bg(theme.bg)
+            .child(self.empty_field.clone())
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    fn render_command_palette(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let hover_bg = theme.surf2;
+        let cmds = self.filtered_palette_commands();
+        let mut list = div().flex().flex_col().py(px(4.0));
+        if cmds.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(16.0))
+                    .text_color(theme.mute)
+                    .text_size(px(14.0))
+                    .child("No matching commands."),
+            );
+        } else {
+            for (idx, cmd) in cmds.iter().enumerate() {
+                let selected = idx == self.palette_index;
+                let action = cmd.action;
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("pal-{idx}")))
+                        .h(px(36.0))
+                        .pr(px(14.0))
+                        .bg(if selected {
+                            theme.surf2
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.execute_palette_action(action, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .h_full()
+                                .gap(px(13.0))
+                                .child(div().w(px(1.0)).h_full().bg(if selected {
+                                    theme.ink
+                                } else {
+                                    gpui::transparent_black()
+                                }))
+                                .child(
+                                    div()
+                                        .text_color(theme.ink)
+                                        .text_size(px(14.0))
+                                        .child(cmd.label),
+                                ),
+                        )
+                        .child(fl_kbd(cmd.shortcut, theme)),
+                );
+            }
+        }
+
+        let palette_card = div()
+            .id("palette-card")
+            .relative()
+            .w(px(560.0))
+            .bg(theme.surf)
+            .border_1()
+            .border_color(theme.line2)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(44.0))
+                    .px(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.palette_query.render_content(
+                                "Type a command…",
+                                true,
+                                false,
+                                false,
+                                15.0,
+                                20.0,
+                                theme,
+                            )),
+                    )
+                    .child(fl_kbd("Esc", theme)),
+            )
+            .child(list);
+
+        div()
+            .id("palette-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(96.0))
+            .child(
+                div()
+                    .id("palette-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.palette_open = false;
+                            this.active_input = ActiveInput::None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(palette_card)
+            .into_any_element()
+    }
+
+    fn render_compose_modal(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mut account_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        for acc in &self.store.accounts {
+            let acc_id = acc.id.clone();
+            let active = self.compose_account_id == acc.id;
+            account_row = account_row.child(
+                fl_button(
+                    SharedString::from(format!("comp-acc-{}", acc.id)),
+                    format!("{} ({})", acc.label, acc.email),
+                    None,
+                    if active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.compose_account_id = acc_id.clone();
+                    cx.notify();
+                })),
+            );
+        }
+
+        let to_active = self.active_input == ActiveInput::ComposeTo;
+        let cc_active = self.active_input == ActiveInput::ComposeCc;
+        let bcc_active = self.active_input == ActiveInput::ComposeBcc;
+        let subj_active = self.active_input == ActiveInput::ComposeSubject;
+        let body_active = self.active_input == ActiveInput::ComposeBody;
+
+        let mut fields_col = div()
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_color(theme.mute).text_size(px(13.0)).child("From"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(
+                                        fl_button(
+                                            "comp-toggle-cc",
+                                            if self.compose_show_cc { "Hide Cc" } else { "+ Cc" },
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            theme,
+                                        )
+                                        .h(px(22.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.compose_show_cc = !this.compose_show_cc;
+                                            if this.compose_show_cc {
+                                                this.active_input = ActiveInput::ComposeCc;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        fl_button(
+                                            "comp-toggle-bcc",
+                                            if self.compose_show_bcc { "Hide Bcc" } else { "+ Bcc" },
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            theme,
+                                        )
+                                        .h(px(22.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.compose_show_bcc = !this.compose_show_bcc;
+                                            if this.compose_show_bcc {
+                                                this.active_input = ActiveInput::ComposeBcc;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(account_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("To"))
+                    .child(
+                        div()
+                            .id("compose-to-field")
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(if to_active { theme.sig } else { theme.line2 })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::ComposeTo;
+                                cx.notify();
+                            }))
+                            .child(self.compose_to.render_content(
+                                "recipient@example.com (comma-separated)",
+                                to_active,
+                                false,
+                                false,
+                                14.0,
+                                20.0,
+                                theme,
+                            )),
+                    ),
+            );
+
+        if self.compose_show_cc {
+            fields_col = fields_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Cc"))
+                    .child(
+                        div()
+                            .id("compose-cc-field")
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(if cc_active { theme.sig } else { theme.line2 })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::ComposeCc;
+                                cx.notify();
+                            }))
+                            .child(self.compose_cc.render_content(
+                                "cc@example.com",
+                                cc_active,
+                                false,
+                                false,
+                                14.0,
+                                20.0,
+                                theme,
+                            )),
+                    ),
+            );
+        }
+
+        if self.compose_show_bcc {
+            fields_col = fields_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Bcc"))
+                    .child(
+                        div()
+                            .id("compose-bcc-field")
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(if bcc_active { theme.sig } else { theme.line2 })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::ComposeBcc;
+                                cx.notify();
+                            }))
+                            .child(self.compose_bcc.render_content(
+                                "bcc@example.com",
+                                bcc_active,
+                                false,
+                                false,
+                                14.0,
+                                20.0,
+                                theme,
+                            )),
+                    ),
+            );
+        }
+
+        let fmt_toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child(
+                        fl_button("fmt-bold", "B", None, ButtonVariant::Secondary, theme)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compose_body.wrap_selection("**", "**", "bold");
+                                this.active_input = ActiveInput::ComposeBody;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fl_button("fmt-italic", "I", None, ButtonVariant::Secondary, theme)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compose_body.wrap_selection("*", "*", "italic");
+                                this.active_input = ActiveInput::ComposeBody;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fl_button("fmt-code", "Code", None, ButtonVariant::Secondary, theme)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compose_body.wrap_selection("`", "`", "code");
+                                this.active_input = ActiveInput::ComposeBody;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fl_button("fmt-quote", "Quote", None, ButtonVariant::Secondary, theme)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compose_body.prefix_current_line("> ");
+                                this.active_input = ActiveInput::ComposeBody;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fl_button("fmt-list", "List", None, ButtonVariant::Secondary, theme)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compose_body.prefix_current_line("- ");
+                                this.active_input = ActiveInput::ComposeBody;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fl_button("fmt-link", "Link", None, ButtonVariant::Secondary, theme)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compose_body.wrap_selection("[", "](https://)", "text");
+                                this.active_input = ActiveInput::ComposeBody;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                fl_button(
+                    "fmt-mode",
+                    if self.compose_rich_html {
+                        "Format: Rich MD→HTML"
+                    } else {
+                        "Format: Plain text"
+                    },
+                    None,
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .h(px(26.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.compose_rich_html = !this.compose_rich_html;
+                    cx.notify();
+                })),
+            );
+
+        fields_col = fields_col
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Subject"))
+                    .child(
+                        div()
+                            .id("compose-subj-field")
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(if subj_active { theme.sig } else { theme.line2 })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::ComposeSubject;
+                                cx.notify();
+                            }))
+                            .child(self.compose_subject.render_content(
+                                "Subject line",
+                                subj_active,
+                                false,
+                                false,
+                                14.0,
+                                20.0,
+                                theme,
+                            )),
+                    ),
+            )
+            .child(fmt_toolbar)
+            .child(
+                div()
+                    .id("compose-body-field")
+                    .min_h(px(160.0))
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .p(px(12.0))
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(if body_active { theme.sig } else { theme.line2 })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_input = ActiveInput::ComposeBody;
+                        cx.notify();
+                    }))
+                    .child(self.compose_body.render_content(
+                        "Write your message (supports **bold**, *italic*, `code`, > quote, - lists)…",
+                        body_active,
+                        false,
+                        true,
+                        14.0,
+                        20.0,
+                        theme,
+                    )),
+            );
+
+        if !self.compose_attachments.is_empty() {
+            let mut att_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+            for (idx, path) in self.compose_attachments.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                att_chips = att_chips.child(
+                    fl_button(
+                        SharedString::from(format!("comp-att-rm-{idx}")),
+                        format!("{name} ×"),
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .h(px(26.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if idx < this.compose_attachments.len() {
+                            this.compose_attachments.remove(idx);
+                            cx.notify();
+                        }
+                    })),
+                );
+            }
+            fields_col = fields_col.child(att_chips);
+        }
+
+        let panel = fl_panel(theme, true, true)
+            .w(px(680.0))
+            .border_color(theme.line2)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New message"),
+                    )
+                    .child(fl_kbd("Tab to advance", theme)),
+            )
+            .child(fields_col)
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                fl_button(
+                                    "btn-compose-attach",
+                                    "+ Attach file",
+                                    None,
+                                    ButtonVariant::Secondary,
+                                    theme,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
+                                ),
+                            )
+                            .child(
+                                fl_button(
+                                    "btn-compose-draft",
+                                    "Save draft",
+                                    None,
+                                    ButtonVariant::Ghost,
+                                    theme,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                fl_button(
+                                    "btn-compose-cancel",
+                                    "Cancel",
+                                    Some("Esc"),
+                                    ButtonVariant::Secondary,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.compose_open = false;
+                                    this.active_input = ActiveInput::None;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                fl_button(
+                                    "btn-compose-send",
+                                    "Send",
+                                    Some("Ctrl+Enter"),
+                                    ButtonVariant::Signal,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx))),
+                            ),
+                    ),
+            );
+
+        div()
+            .id("compose-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("compose-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.compose_open = false;
+                            this.active_input = ActiveInput::None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("compose-card-wrap")
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+
+    fn render_add_account_modal(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let connect_label = if self.add_connecting {
+            "Connecting…"
+        } else {
+            "Connect & Save"
+        };
+
+        let panel = fl_panel(theme, true, true)
+            .w(px(600.0))
+            .border_color(theme.line2)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Add mail account"),
+                    )
+                    .child(fl_kbd("Tab to advance", theme)),
+            )
+            .child(
+                div()
+                    .p(px(20.0))
+                    .child(self.render_account_form_fields(theme, "add", cx)),
+            )
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        fl_button(
+                            "btn-add-cancel",
+                            "Cancel",
+                            Some("Esc"),
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.add_account_open = false;
+                            this.active_input = ActiveInput::None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        fl_button(
+                            "btn-add-submit",
+                            connect_label,
+                            Some("Ctrl+Enter"),
+                            ButtonVariant::Signal,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_add_account(cx))),
+                    ),
+            );
+
+        div()
+            .id("add-account-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("add-account-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.add_account_open = false;
+                            this.active_input = ActiveInput::None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("add-account-card-wrap")
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_modal(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs_row = div()
+            .px(px(20.0))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .gap(px(16.0));
+
+        for tab in SettingsTab::ALL {
+            let active = self.settings_tab == tab;
+            tabs_row = tabs_row.child(
+                div()
+                    .id(SharedString::from(format!("set-tab-{}", tab.label())))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(if active {
+                        theme.ink
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if active { theme.ink } else { theme.mute })
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let setting_row = |title: &'static str, desc: &'static str, control: AnyElement| {
+            div()
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(12.0))
+                                .child(desc),
+                        ),
+                )
+                .child(control)
+        };
+
+        let tab_body: AnyElement = match self.settings_tab {
+            SettingsTab::Accounts => {
+                let mut col = div().flex().flex_col().gap(px(10.0));
+                if self.config.accounts.is_empty() {
+                    col = col.child(fl_notice(
+                        NoticeKind::Info,
+                        "No live accounts configured",
+                        "You are currently viewing the sample inbox. Add your Purelymail or Gmail account to sync real mail.",
+                        None,
+                        theme,
+                    ));
+                } else {
+                    for acc in &self.config.accounts {
+                        let acc_id = acc.id.clone();
+                        let status_text = self
+                            .store
+                            .account_by_id(&acc.id)
+                            .map(|a| a.status.label())
+                            .unwrap_or("configured");
+                        col = col.child(
+                            div()
+                                .p(px(12.0))
+                                .bg(theme.bg)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_color(theme.ink)
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(format!("{} · {}", acc.label, acc.email)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme.mute)
+                                                .text_size(px(12.0))
+                                                .child(format!(
+                                                    "{}:{} · {} ({})",
+                                                    acc.imap_host,
+                                                    acc.imap_port,
+                                                    acc.smtp_host,
+                                                    status_text
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    fl_button(
+                                        SharedString::from(format!("rm-acc-{}", acc.id)),
+                                        "Remove",
+                                        None,
+                                        ButtonVariant::Ghost,
+                                        theme,
+                                    )
+                                    .text_color(theme.sig)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_account(&acc_id, cx);
+                                    })),
+                                ),
+                        );
+                    }
+                }
+                col = col.child(
+                    div().pt(px(4.0)).child(
+                        fl_button(
+                            "set-add-acc",
+                            "+ Add mail account",
+                            None,
+                            ButtonVariant::Primary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_add_account(cx))),
+                    ),
+                );
+                col.into_any_element()
+            }
+            SettingsTab::Appearance => {
+                let b_mode = BrailleMode::from_config_str(&self.config.braille_mode);
+                let mut braille_btns = div().flex().flex_row().gap(px(6.0));
+                for mode in [BrailleMode::Animated, BrailleMode::Static, BrailleMode::Off] {
+                    let active = b_mode == mode;
+                    braille_btns = braille_btns.child(
+                        fl_button(
+                            SharedString::from(format!("set-braille-{}", mode.as_config_str())),
+                            mode.label(),
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            theme,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.braille_mode = mode.as_config_str().to_string();
+                            let _ = this.config.save();
+                            this.sync_braille_state(cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(setting_row(
+                        "Theme",
+                        "Drafting-sheet dark ground or paper light sheet.",
+                        fl_button(
+                            "set-theme-toggle",
+                            self.theme_mode.label(),
+                            Some("Ctrl+T"),
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                        .into_any_element(),
+                    ))
+                    .child(setting_row(
+                        "Braille dot field",
+                        "Empty-state background dithering mode.",
+                        braille_btns.into_any_element(),
+                    ))
+                    .child(setting_row(
+                        "Message list density",
+                        "Comfortable (3-line preview) or compact (2-line).",
+                        fl_button(
+                            "set-density",
+                            if self.config.compact_list {
+                                "Compact"
+                            } else {
+                                "Comfortable"
+                            },
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.compact_list = !this.config.compact_list;
+                            let _ = this.config.save();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    ))
+                    .into_any_element()
+            }
+            SettingsTab::Reading => div()
+                .flex()
+                .flex_col()
+                .child(setting_row(
+                    "Default body renderer",
+                    "Render HTML emails natively in-app or force plain-text blocks.",
+                    fl_button(
+                        "set-prefer-html",
+                        if self.config.prefer_html {
+                            "Rich HTML"
+                        } else {
+                            "Plain text"
+                        },
+                        Some("V"),
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.prefer_html = !this.config.prefer_html;
+                        let _ = this.config.save();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ))
+                .child(setting_row(
+                    "HTML canvas surface",
+                    "Paper background matches traditional email contrast; Dark keeps Filament ink.",
+                    fl_button(
+                        "set-html-paper",
+                        if self.config.html_paper_bg {
+                            "Paper (#fbfaf7)"
+                        } else {
+                            "Dark"
+                        },
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.html_paper_bg = !this.config.html_paper_bg;
+                        let _ = this.config.save();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Block remote tracking images",
+                    "Withhold external http(s) images while allowing inline data/cid graphics.",
+                    fl_button(
+                        "set-block-remote",
+                        if self.config.block_remote_images {
+                            "Blocked"
+                        } else {
+                            "Allowed"
+                        },
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.block_remote_images = !this.config.block_remote_images;
+                        let _ = this.config.save();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ))
+                .into_any_element(),
+            SettingsTab::Sync => {
+                let mut limit_btns = div().flex().flex_row().gap(px(6.0));
+                for lim in [25usize, 50, 100] {
+                    let active = self.config.initial_sync_limit == lim;
+                    limit_btns = limit_btns.child(
+                        fl_button(
+                            SharedString::from(format!("set-lim-{lim}")),
+                            format!("{lim}"),
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            theme,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.initial_sync_limit = lim;
+                            let _ = this.config.save();
+                            cx.notify();
+                        })),
+                    );
+                }
+                let db_path_str = MailDb::db_path().display().to_string();
+                let cfg_path_str = AppConfig::config_path().display().to_string();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(setting_row(
+                        "Initial sync window per folder",
+                        "Maximum recent messages pulled on first folder sync.",
+                        limit_btns.into_any_element(),
+                    ))
+                    .child(setting_row(
+                        "Cached store",
+                        "Messages and FTS5 search index.",
+                        fl_chip(
+                            format!(
+                                "{} threads · {} folders",
+                                self.store.threads.len(),
+                                self.store.mailboxes.len()
+                            ),
+                            false,
+                            theme,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(
+                        div()
+                            .pt(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_color(theme.mute)
+                                    .text_size(px(12.0))
+                                    .child(format!("Config: {cfg_path_str}")),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.mute)
+                                    .text_size(px(12.0))
+                                    .child(format!("Database: {db_path_str}")),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let panel = fl_panel(theme, true, true)
+            .w(px(640.0))
+            .border_color(theme.line2)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(fl_kbd("Esc", theme)),
+            )
+            .child(tabs_row)
+            .child(div().p(px(20.0)).min_h(px(260.0)).child(tab_body))
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        fl_button("btn-settings-done", "Done", Some("Esc"), ButtonVariant::Primary, theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                this.active_input = ActiveInput::None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("settings-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings_open = false;
+                            this.active_input = ActiveInput::None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-card-wrap")
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+}
+
+fn resize_edge(pos: Point<Pixels>, inset: Pixels, size: Size<Pixels>) -> Option<ResizeEdge> {
+    if pos.y < inset && pos.x < inset {
+        Some(ResizeEdge::TopLeft)
+    } else if pos.y < inset && pos.x > size.width - inset {
+        Some(ResizeEdge::TopRight)
+    } else if pos.y < inset {
+        Some(ResizeEdge::Top)
+    } else if pos.y > size.height - inset && pos.x < inset {
+        Some(ResizeEdge::BottomLeft)
+    } else if pos.y > size.height - inset && pos.x > size.width - inset {
+        Some(ResizeEdge::BottomRight)
+    } else if pos.y > size.height - inset {
+        Some(ResizeEdge::Bottom)
+    } else if pos.x < inset {
+        Some(ResizeEdge::Left)
+    } else if pos.x > size.width - inset {
+        Some(ResizeEdge::Right)
+    } else {
+        None
+    }
+}
+
+impl Render for MailApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = FilamentTheme::from_mode(self.theme_mode);
+        let visible = self.visible_thread_indices();
+        let decorations = window.window_decorations();
+        let resize_inset = px(6.0);
+
+        let body_area: AnyElement = if self.show_onboarding {
+            self.render_onboarding(&theme, cx)
+        } else {
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(self.render_left_rail(&theme, cx))
+                .child(self.render_thread_list(&theme, visible.clone(), cx))
+                .child(self.render_reading_pane(&theme, cx))
+                .into_any_element()
+        };
+
+        let mut app_frame = div()
+            .id("filament-mail-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .relative()
+            .bg(theme.bg)
+            .text_color(theme.ink)
+            .flex()
+            .flex_col()
+            .child(self.render_top_bar(&theme, visible.len(), window, cx))
+            .child(body_area);
+
+        if self.palette_open {
+            app_frame = app_frame.child(self.render_command_palette(&theme, cx));
+        } else if self.compose_open {
+            app_frame = app_frame.child(self.render_compose_modal(&theme, cx));
+        } else if self.add_account_open {
+            app_frame = app_frame.child(self.render_add_account_modal(&theme, cx));
+        } else if self.settings_open {
+            app_frame = app_frame.child(self.render_settings_modal(&theme, cx));
+        }
+
+        match decorations {
+            Decorations::Server => app_frame,
+            Decorations::Client { tiling } => {
+                window.set_client_inset(resize_inset);
+
+                let app_frame = app_frame
+                    .cursor(CursorStyle::Arrow)
+                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .border_color(theme.line2)
+                    .when(!tiling.top, |d| d.border_t_1())
+                    .when(!tiling.bottom, |d| d.border_b_1())
+                    .when(!tiling.left, |d| d.border_l_1())
+                    .when(!tiling.right, |d| d.border_r_1());
+
+                div()
+                    .id("window-frame-root")
+                    .size_full()
+                    .bg(gpui::transparent_black())
+                    .child(
+                        canvas(
+                            |_bounds, window, _cx| {
+                                window.insert_hitbox(
+                                    Bounds::new(
+                                        point(px(0.0), px(0.0)),
+                                        window.window_bounds().get_bounds().size,
+                                    ),
+                                    HitboxBehavior::Normal,
+                                )
+                            },
+                            move |_bounds, hitbox, window, _cx| {
+                                let mouse = window.mouse_position();
+                                let win_size = window.window_bounds().get_bounds().size;
+                                if let Some(edge) = resize_edge(mouse, resize_inset, win_size) {
+                                    window.set_cursor_style(
+                                        match edge {
+                                            ResizeEdge::Top | ResizeEdge::Bottom => {
+                                                CursorStyle::ResizeUpDown
+                                            }
+                                            ResizeEdge::Left | ResizeEdge::Right => {
+                                                CursorStyle::ResizeLeftRight
+                                            }
+                                            ResizeEdge::TopLeft | ResizeEdge::BottomRight => {
+                                                CursorStyle::ResizeUpLeftDownRight
+                                            }
+                                            ResizeEdge::TopRight | ResizeEdge::BottomLeft => {
+                                                CursorStyle::ResizeUpRightDownLeft
+                                            }
+                                        },
+                                        &hitbox,
+                                    );
+                                }
+                            },
+                        )
+                        .size_full()
+                        .absolute(),
+                    )
+                    .when(!tiling.top, |d| d.pt(resize_inset))
+                    .when(!tiling.bottom, |d| d.pb(resize_inset))
+                    .when(!tiling.left, |d| d.pl(resize_inset))
+                    .when(!tiling.right, |d| d.pr(resize_inset))
+                    .on_mouse_move(|_, window, _| window.refresh())
+                    .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                        let win_size = window.window_bounds().get_bounds().size;
+                        if let Some(edge) = resize_edge(e.position, resize_inset, win_size) {
+                            window.start_window_resize(edge);
+                        }
+                    })
+                    .child(app_frame)
+            }
+        }
+    }
+}

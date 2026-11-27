@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mail-core",
+    "crates/filament-ui",
+    "crates/filament-app",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+anyhow = "1"
+thiserror = "2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+keyring = "4.2.0"
+imap = "3.0.0-alpha.15"
+lettre = "0.11.24"
+mail-parser = { version = "1.0.2", features = ["full_encoding"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+smallvec = "1.16.6"
+scraper = { version = "0.29.0", default-features = false }
+base64 = "0.22"
+mail-core = { path = "crates/mail-core" }
+filament-ui = { path = "crates/filament-ui" }
+
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

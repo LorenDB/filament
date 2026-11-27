@@ -1,0 +1,19 @@
+pub mod config;
+pub mod html_preview;
+pub mod imap_smtp;
+pub mod mime;
+pub mod mock;
+pub mod model;
+pub mod provider;
+pub mod secrets;
+pub mod storage;
+
+pub use config::{AccountConfig, AppConfig, AuthConfig};
+pub use html_preview::{open_sanitized_html_preview, sanitize_html_for_preview};
+pub use mime::markdown_to_simple_html;
+pub use model::{
+    Account, AccountStatus, Address, Attachment, BodyBlock, FilterMode, Folder, FolderRole,
+    FolderSelection, MailStore, MailboxInfo, Message, ProviderKind, Thread,
+};
+pub use provider::{MailProvider, SendDraft, SyncEvent};
+pub use storage::MailDb;
