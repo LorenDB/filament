@@ -38,7 +38,9 @@ packaging/flatpak/make-tarball.sh
 
 The file is `dist/filamentmail-<version>-linux-x86_64.tar.gz` with a single top-level directory `filamentmail/` containing `filament-app`. Tag the same version and upload that asset to the GitHub release. The filename has to stay `filamentmail-<version>-linux-x86_64.tar.gz` so `packaging/flatpark/resolve-update.sh` can see it.
 
-`.github/workflows/release-linux.yml` does this on a `v*` tag, then notifies FlatPark. The notification does nothing until the app is listed.
+`.github/workflows/release-linux.yml` does this on GitHub-hosted runners. Push a tag `vX.Y.Z` that matches the `version` in `Cargo.toml`, and the workflow builds the tarball, attaches it to that GitHub release, and notifies FlatPark. The notification does nothing until the app is listed, and it is allowed to fail. Running the workflow by hand uploads the tarball as an artifact and does not publish a release.
+
+The runner installs the SDK system-wide and calls `FLATPAK_SYSTEM=1 packaging/flatpak/build.sh`. A local build leaves that variable unset and uses your per-user Flatpak install.
 
 ## After Cargo.lock changes
 

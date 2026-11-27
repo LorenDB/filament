@@ -1,7 +1,8 @@
-# Builds the official linux-x86_64 tarball inside the Freedesktop 26.08 SDK
-# and attaches it to the GitHub release for a v* tag. FlatPark's publish-action
-# then asks FlatPark to re-pin that asset. The notification 404s until the app
-# is listed, and that job is allowed to fail so the release still succeeds.
+# Official linux-x86_64 tarball, compiled inside the Freedesktop 26.08 SDK.
+#
+# Push a tag vX.Y.Z that matches Cargo.toml, or run this workflow by hand.
+# A tag push also creates the GitHub release and tells FlatPark. A manual
+# run only uploads the tarball as an artifact.
 name: Release Linux tarball
 
 on:
@@ -16,36 +17,12 @@ permissions:
 jobs:
   tarball:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Flatpak
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install -y --user flathub \
-            org.flatpak.Builder \
-            org.freedesktop.Platform//26.08 \
-            org.freedesktop.Sdk//26.08 \
-            org.freedesktop.Sdk.Extension.rust-stable//26.08 \
-            org.freedesktop.Sdk.Extension.llvm23//26.08
-
-      - name: Build inside the SDK
-        run: packaging/flatpak/build.sh
-
-      - name: Pack the release tarball
-        run: packaging/flatpak/make-tarball.sh
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: filamentmail-linux-x86_64
-          path: dist/filamentmail-*-linux-x86_64.tar.gz
-
-      - name: Publish the GitHub release
+      - name: Check the tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
@@ -54,6 +31,63 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}" >&2
             exit 1
           fi
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/share/miniconda || true
+          df -h /
+
+      - name: Install the Freedesktop SDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive flathub \
+            org.freedesktop.Platform//26.08 \
+            org.freedesktop.Sdk//26.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+            org.freedesktop.Sdk.Extension.llvm23//26.08
+
+      - name: Build inside the SDK
+        run: FLATPAK_SYSTEM=1 packaging/flatpak/build.sh
+
+      - name: Check the binary links the runtime OpenSSL
+        run: |
+          set -euo pipefail
+          needed=$(objdump -p packaging/flatpak/_build/files/bin/filament-app)
+          echo "$needed" | grep -q 'NEEDED.*libssl.so.3'
+          echo "$needed" | grep -q 'NEEDED.*libcrypto.so.3'
+          if echo "$needed" | grep -q 'libssl.so.60'; then
+            echo "binary links the host OpenSSL, not the runtime" >&2
+            exit 1
+          fi
+
+      - name: Pack the release tarball
+        run: packaging/flatpak/make-tarball.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: filamentmail-linux-x86_64
+          path: dist/filamentmail-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Publish the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           asset="dist/filamentmail-${cargo_version}-linux-x86_64.tar.gz"
           test -f "$asset"
           {

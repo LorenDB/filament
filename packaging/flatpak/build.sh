@@ -36,13 +36,23 @@ tar -C "$root" \
   --exclude ./dist \
   -cf - . | tar -C "$stage" -xf -
 
+# GitHub Actions has no per-user Flatpak session. FLATPAK_SYSTEM=1 uses the
+# system installation, which `sudo flatpak install` populates on the runner.
+# That mode needs flatpak-builder on PATH. Locally, leave it unset.
 args=(
   --force-clean
   --keep-build-dirs
   --disable-rofiles-fuse
-  --user
   --install-deps-from=flathub
 )
+if [[ ${FLATPAK_SYSTEM:-} == 1 ]]; then
+  if ! command -v flatpak-builder >/dev/null 2>&1; then
+    echo "FLATPAK_SYSTEM=1 needs flatpak-builder on PATH." >&2
+    exit 1
+  fi
+else
+  args+=(--user)
+fi
 if [[ $install_app -eq 1 ]]; then
   args+=(--install)
 fi
