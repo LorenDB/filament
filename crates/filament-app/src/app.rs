@@ -1,13 +1,13 @@
-use crate::html_view::{HtmlRenderOptions, render_html_body};
+use crate::html_view::{BlitzHtmlView, HtmlRenderOptions};
 use filament_ui::{
     BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant, FilamentTheme,
-    InputKeyOutcome, NoticeKind, SPINNER_FRAMES, StatusKind, TextBuffer, ThemeMode, fl_button,
-    fl_chip, fl_divider_h, fl_kbd, fl_notice, fl_panel, fl_status_square,
+    InputKeyOutcome, NoticeKind, SPINNER_FRAMES, SelectableText, StatusKind, TextBuffer, ThemeMode,
+    fl_button, fl_chip, fl_divider_h, fl_kbd, fl_notice, fl_panel, fl_status_square,
 };
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Decorations, Entity, FocusHandle, FontWeight,
-    HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder, PathPromptOptions, Pixels, Point,
-    Render, ResizeEdge, ScrollStrategy, SharedString, Size, UniformListScrollHandle, Window,
+    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, FocusHandle,
+    FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder, PathPromptOptions, Pixels,
+    Point, Render, ResizeEdge, ScrollStrategy, SharedString, Size, UniformListScrollHandle, Window,
     canvas, div, point, prelude::*, px, uniform_list,
 };
 use mail_core::{
@@ -15,7 +15,7 @@ use mail_core::{
     FolderRole, FolderSelection, MailDb, MailStore, MailboxInfo, Message, ProviderKind, SendDraft,
     imap_smtp, markdown_to_simple_html, mock, open_sanitized_html_preview, secrets,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -202,6 +202,8 @@ pub struct MailApp {
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
     empty_field: Entity<BrailleField>,
+    html_views: HashMap<String, Entity<BlitzHtmlView>>,
+    plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
 }
 
 fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
@@ -346,6 +348,8 @@ impl MailApp {
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
             empty_field,
+            html_views: HashMap::new(),
+            plain_views: HashMap::new(),
         };
 
         if !app.demo_mode {
@@ -406,6 +410,8 @@ impl MailApp {
 
         self.selected_thread_id = Some(thread_id.clone());
         self.allow_remote_images_once = false;
+        self.html_views.clear();
+        self.plain_views.clear();
         self.store.mark_read(&thread_id);
         self.sync_braille_state(cx);
 
@@ -417,9 +423,119 @@ impl MailApp {
 
     fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
         self.selected_thread_id = None;
+        self.allow_remote_images_once = false;
+        self.html_views.clear();
+        self.plain_views.clear();
         self.active_input = ActiveInput::None;
         self.sync_braille_state(cx);
         cx.notify();
+    }
+
+    fn plain_text_of_message(msg: &Message) -> String {
+        let mut out = Vec::new();
+        for block in &msg.body_blocks {
+            match block {
+                BodyBlock::Heading(s)
+                | BodyBlock::Paragraph(s)
+                | BodyBlock::Quote(s)
+                | BodyBlock::Code(s) => out.push(s.clone()),
+                BodyBlock::BulletList(items) => {
+                    for it in items {
+                        out.push(format!("- {it}"));
+                    }
+                }
+                BodyBlock::Divider => out.push("---".to_string()),
+            }
+        }
+        out.join("\n\n")
+    }
+
+    fn ensure_thread_views(
+        &mut self,
+        thread_idx: usize,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) {
+        let allow_remote = !self.config.block_remote_images || self.allow_remote_images_once;
+        let paper_bg = self.config.html_paper_bg;
+        let prefer_html = self.config.prefer_html;
+        let theme_mode = self.theme_mode;
+
+        let messages = self.store.threads[thread_idx].messages.clone();
+        for msg in &messages {
+            if prefer_html && let Some(raw_html) = &msg.raw_html {
+                let key = format!("{}|{}|{}", msg.id, paper_bg, allow_remote);
+                if !self.html_views.contains_key(&key) {
+                    let mut inline_blobs = HashMap::new();
+                    if let Some(db) = &self.db
+                        && let Ok(rows) = db.load_all_attachments_for_message(&msg.id)
+                    {
+                        for (fname, _mime, bytes) in rows {
+                            inline_blobs.insert(fname, bytes);
+                        }
+                    }
+                    let opts = HtmlRenderOptions {
+                        paper_bg,
+                        allow_remote_images: allow_remote,
+                    };
+                    let view = cx.new(|cx| BlitzHtmlView::new(raw_html, inline_blobs, opts, cx));
+                    self.html_views.insert(key, view);
+                }
+            } else {
+                let pkey = format!("{}|{:?}", msg.id, theme_mode);
+                if !self.plain_views.contains_key(&pkey) {
+                    let mut entities = Vec::new();
+                    for block in &msg.body_blocks {
+                        match block {
+                            BodyBlock::Heading(text) => {
+                                let t = text.clone();
+                                let col = theme.ink;
+                                let sel = theme.selection_bg;
+                                entities.push(cx.new(|_| {
+                                    SelectableText::new(t, col, sel, 18.0, 24.0, true, false)
+                                }));
+                            }
+                            BodyBlock::Paragraph(text) => {
+                                let t = text.clone();
+                                let col = theme.ink;
+                                let sel = theme.selection_bg;
+                                entities.push(cx.new(|_| {
+                                    SelectableText::new(t, col, sel, 15.0, 23.0, false, false)
+                                }));
+                            }
+                            BodyBlock::Quote(text) => {
+                                let t = text.clone();
+                                let col = theme.mute;
+                                let sel = theme.selection_bg;
+                                entities.push(cx.new(|_| {
+                                    SelectableText::new(t, col, sel, 14.0, 21.0, false, false)
+                                }));
+                            }
+                            BodyBlock::Code(text) => {
+                                let t = text.clone();
+                                let col = theme.ink;
+                                let sel = theme.selection_bg;
+                                entities.push(cx.new(|_| {
+                                    SelectableText::new(t, col, sel, 13.0, 19.0, false, true)
+                                }));
+                            }
+                            BodyBlock::BulletList(items) => {
+                                for item in items {
+                                    let t = item.clone();
+                                    let col = theme.ink;
+                                    let sel = theme.selection_bg;
+                                    entities.push(cx.new(|_| {
+                                        SelectableText::new(t, col, sel, 14.0, 21.0, false, false)
+                                    }));
+                                }
+                            }
+                            BodyBlock::Divider => {}
+                        }
+                    }
+                    self.plain_views.insert(pkey, entities);
+                }
+            }
+        }
     }
 
     fn ensure_valid_selection(&mut self, cx: &mut Context<Self>) {
@@ -466,6 +582,8 @@ impl MailApp {
         let mode = self.theme_mode;
         self.config.theme = mode.label().to_lowercase();
         let _ = self.config.save();
+        self.html_views.clear();
+        self.plain_views.clear();
         self.sync_braille_state(cx);
         self.status_toast = format!("Switched to {} theme", mode.label());
         cx.notify();
@@ -1603,6 +1721,42 @@ impl MailApp {
             }
             return;
         }
+        if ctrl_or_cmd
+            && key == "c"
+            && self.active_input == ActiveInput::None
+            && !self.palette_open
+            && !self.compose_open
+            && !self.add_account_open
+            && !self.settings_open
+            && !self.show_onboarding
+        {
+            for view in self.html_views.values() {
+                if let Some(sel) = view.read(cx).selected_text()
+                    && !sel.is_empty()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    self.status_toast = "Copied selection".to_string();
+                    cx.notify();
+                    return;
+                }
+            }
+            let mut plain_sel = Vec::new();
+            for views in self.plain_views.values() {
+                for v in views {
+                    if let Some(sel) = v.read(cx).selected_text()
+                        && !sel.is_empty()
+                    {
+                        plain_sel.push(sel);
+                    }
+                }
+            }
+            if !plain_sel.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(plain_sel.join("\n")));
+                self.status_toast = "Copied selection".to_string();
+                cx.notify();
+                return;
+            }
+        }
 
         // Escape always unwinds overlays / active inputs / selection
         if key == "escape" {
@@ -1822,7 +1976,7 @@ impl MailApp {
         theme: &FilamentTheme,
         is_maximized: bool,
     ) -> impl IntoElement {
-        let hover_bg = theme.surf2;
+        let hover_bg = theme.win_hover;
         let close_hover_bg = theme.sig;
         let line_col = theme.ink;
         let close_hover_fg = theme.on_sig;
@@ -1839,38 +1993,43 @@ impl MailApp {
             .on_click(|_, window, _| window.minimize_window())
             .child(div().w(px(10.0)).h(px(1.0)).bg(line_col));
 
-        let max_icon = if is_maximized {
-            div()
-                .w(px(10.0))
-                .h(px(10.0))
-                .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .border_1()
-                        .border_color(line_col),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .bg(theme.surf)
-                        .border_1()
-                        .border_color(line_col),
-                )
+        let max_icon: AnyElement = if is_maximized {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let x0 = bounds.origin.x + px(1.0);
+                    let y0 = bounds.origin.y + px(1.0);
+                    let mut front = PathBuilder::stroke(px(1.0));
+                    front.move_to(point(x0, y0 + px(2.5)));
+                    front.line_to(point(x0 + px(7.0), y0 + px(2.5)));
+                    front.line_to(point(x0 + px(7.0), y0 + px(9.5)));
+                    front.line_to(point(x0, y0 + px(9.5)));
+                    front.close();
+                    if let Ok(p) = front.build() {
+                        window.paint_path(p, line_col);
+                    }
+
+                    let mut back = PathBuilder::stroke(px(1.0));
+                    back.move_to(point(x0 + px(2.5), y0 + px(2.5)));
+                    back.line_to(point(x0 + px(2.5), y0));
+                    back.line_to(point(x0 + px(9.5), y0));
+                    back.line_to(point(x0 + px(9.5), y0 + px(7.0)));
+                    back.line_to(point(x0 + px(7.0), y0 + px(7.0)));
+                    if let Ok(p) = back.build() {
+                        window.paint_path(p, line_col);
+                    }
+                },
+            )
+            .w(px(12.0))
+            .h(px(12.0))
+            .into_any_element()
         } else {
             div()
                 .w(px(9.0))
                 .h(px(9.0))
                 .border_1()
                 .border_color(line_col)
+                .into_any_element()
         };
 
         let max_btn = div()
@@ -2818,72 +2977,79 @@ impl MailApp {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let body_el: AnyElement = if self.config.prefer_html
-            && let Some(raw_html) = &msg.raw_html
-        {
-            render_html_body(
-                &msg.id,
-                raw_html,
-                self.db.as_ref(),
-                HtmlRenderOptions {
-                    paper_bg: self.config.html_paper_bg,
-                    allow_remote_images: !self.config.block_remote_images
-                        || self.allow_remote_images_once,
-                },
-                theme,
-                cx,
-            )
+        let allow_remote = !self.config.block_remote_images || self.allow_remote_images_once;
+        let body_el: AnyElement = if self.config.prefer_html && msg.raw_html.is_some() {
+            let key = format!("{}|{}|{}", msg.id, self.config.html_paper_bg, allow_remote);
+            if let Some(view) = self.html_views.get(&key) {
+                div().w_full().min_w_0().child(view.clone()).into_any_element()
+            } else {
+                div()
+                    .text_color(theme.mute)
+                    .text_size(px(13.0))
+                    .child("Rendering HTML…")
+                    .into_any_element()
+            }
         } else {
+            let pkey = format!("{}|{:?}", msg.id, self.theme_mode);
+            let cached = self.plain_views.get(&pkey);
+            let mut si = 0usize;
             let mut body_col = div().flex().flex_col().gap(px(10.0));
             for block in &msg.body_blocks {
                 match block {
                     BodyBlock::Heading(text) => {
-                        body_col = body_col.child(
-                            div()
-                                .text_color(theme.ink)
-                                .text_size(px(18.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(text.clone()),
-                        );
+                        let node: AnyElement = cached
+                            .and_then(|v| v.get(si))
+                            .map(|e| e.clone().into_any_element())
+                            .unwrap_or_else(|| text.clone().into_any_element());
+                        si += 1;
+                        body_col = body_col.child(node);
                     }
                     BodyBlock::Paragraph(text) => {
-                        body_col = body_col.child(
-                            div()
-                                .text_color(theme.ink)
-                                .text_size(px(15.0))
-                                .line_height(px(23.0))
-                                .child(text.clone()),
-                        );
+                        let node: AnyElement = cached
+                            .and_then(|v| v.get(si))
+                            .map(|e| e.clone().into_any_element())
+                            .unwrap_or_else(|| text.clone().into_any_element());
+                        si += 1;
+                        body_col = body_col.child(node);
                     }
                     BodyBlock::Quote(text) => {
+                        let node: AnyElement = cached
+                            .and_then(|v| v.get(si))
+                            .map(|e| e.clone().into_any_element())
+                            .unwrap_or_else(|| text.clone().into_any_element());
+                        si += 1;
                         body_col = body_col.child(
                             div()
                                 .pl(px(12.0))
                                 .py(px(4.0))
                                 .border_l_1()
                                 .border_color(theme.line2)
-                                .text_color(theme.mute)
-                                .text_size(px(14.0))
-                                .line_height(px(21.0))
-                                .child(text.clone()),
+                                .child(node),
                         );
                     }
                     BodyBlock::Code(text) => {
+                        let node: AnyElement = cached
+                            .and_then(|v| v.get(si))
+                            .map(|e| e.clone().into_any_element())
+                            .unwrap_or_else(|| text.clone().into_any_element());
+                        si += 1;
                         body_col = body_col.child(
                             div()
                                 .p(px(12.0))
                                 .bg(theme.surf)
                                 .border_1()
                                 .border_color(theme.line)
-                                .text_color(theme.ink)
-                                .text_size(px(13.0))
-                                .line_height(px(19.0))
-                                .child(text.clone()),
+                                .child(node),
                         );
                     }
                     BodyBlock::BulletList(items) => {
                         let mut list = div().flex().flex_col().gap(px(6.0)).pl(px(8.0));
                         for item in items {
+                            let node: AnyElement = cached
+                                .and_then(|v| v.get(si))
+                                .map(|e| e.clone().into_any_element())
+                                .unwrap_or_else(|| item.clone().into_any_element());
+                            si += 1;
                             list = list.child(
                                 div()
                                     .flex()
@@ -2895,14 +3061,7 @@ impl MailApp {
                                             .text_size(px(14.0))
                                             .child("·"),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_color(theme.ink)
-                                            .text_size(px(14.0))
-                                            .line_height(px(21.0))
-                                            .child(item.clone()),
-                                    ),
+                                    .child(div().flex_1().min_w_0().child(node)),
                             );
                         }
                         body_col = body_col.child(list);
@@ -2914,6 +3073,9 @@ impl MailApp {
             }
             body_col.into_any_element()
         };
+
+        let copy_payload = Self::plain_text_of_message(msg);
+        let copy_id = SharedString::from(format!("copy-msg-{}", msg.id));
 
         let mut card = div()
             .py(px(16.0))
@@ -2951,10 +3113,28 @@ impl MailApp {
                     )
                     .child(
                         div()
-                            .text_color(theme.mute)
-                            .text_size(px(12.0))
-                            .whitespace_nowrap()
-                            .child(msg.timestamp.clone()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                fl_button(copy_id, "Copy", None, ButtonVariant::Ghost, theme)
+                                    .h(px(22.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_payload.clone(),
+                                        ));
+                                        this.status_toast = "Copied message text".to_string();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.mute)
+                                    .text_size(px(12.0))
+                                    .whitespace_nowrap()
+                                    .child(msg.timestamp.clone()),
+                            ),
                     ),
             )
             .child(body_el);
@@ -2999,7 +3179,7 @@ impl MailApp {
     }
 
     fn render_reading_pane(
-        &self,
+        &mut self,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -3056,6 +3236,7 @@ impl MailApp {
                 .into_any_element();
         };
 
+        self.ensure_thread_views(idx, theme, cx);
         let thread = &self.store.threads[idx];
         let account_label = self
             .store
@@ -3148,6 +3329,7 @@ impl MailApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.html_paper_bg = !this.config.html_paper_bg;
+                        this.html_views.clear();
                         let _ = this.config.save();
                         cx.notify();
                     })),
@@ -3237,21 +3419,43 @@ impl MailApp {
             .child(header_panel);
 
         if thread.has_remote_images() && self.config.block_remote_images && !self.allow_remote_images_once {
-            let notice_btn = fl_button(
-                "btn-preview-html-notice",
-                "Open in browser",
-                Some("H"),
-                ButtonVariant::Secondary,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx)))
-            .into_any_element();
+            let notice_actions = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    fl_button(
+                        "btn-load-remote-images",
+                        "Load images",
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.allow_remote_images_once = true;
+                        this.html_views.clear();
+                        this.status_toast = "Loading remote images for this thread…".to_string();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    fl_button(
+                        "btn-preview-html-notice",
+                        "Browser",
+                        Some("H"),
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx))),
+                )
+                .into_any_element();
 
             thread_scroll = thread_scroll.child(fl_notice(
                 NoticeKind::Info,
                 "Remote tracking images blocked",
                 "Inline data/cid images render here; external URLs are withheld for privacy.",
-                Some(notice_btn),
+                Some(notice_actions),
                 theme,
             ));
         }
@@ -4667,6 +4871,7 @@ impl MailApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.html_paper_bg = !this.config.html_paper_bg;
+                        this.html_views.clear();
                         let _ = this.config.save();
                         cx.notify();
                     }))
@@ -4688,6 +4893,7 @@ impl MailApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.block_remote_images = !this.config.block_remote_images;
+                        this.html_views.clear();
                         let _ = this.config.save();
                         cx.notify();
                     }))

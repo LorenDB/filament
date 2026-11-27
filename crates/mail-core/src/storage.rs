@@ -250,7 +250,9 @@ impl MailDb {
             let flagged_i: i64 = row.get(15)?;
             let blocks_json: String = row.get(16)?;
             let raw_html: Option<String> = row.get(17)?;
+            let raw_html = raw_html.filter(|h| !crate::mime::is_synthetic_plain_html(h));
             let has_remote_i: i64 = row.get(18)?;
+            let has_remote_images = raw_html.is_some() && has_remote_i != 0;
             let att_json: String = row.get(19)?;
 
             Ok((
@@ -272,7 +274,7 @@ impl MailDb {
                 flagged_i != 0,
                 blocks_json,
                 raw_html,
-                has_remote_i != 0,
+                has_remote_images,
                 att_json,
             ))
         })?;
@@ -714,6 +716,23 @@ impl MailDb {
             )
             .optional()?;
         Ok(fuzzy)
+    }
+
+    pub fn load_all_attachments_for_message(
+        &self,
+        message_id: &str,
+    ) -> anyhow::Result<Vec<(String, String, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT filename, mime_type, data FROM attachments_blob WHERE message_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![message_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn purge_account_data(&mut self, account_id: &str) -> anyhow::Result<()> {

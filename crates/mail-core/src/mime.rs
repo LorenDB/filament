@@ -1,5 +1,5 @@
 use crate::model::{Address, Attachment, BodyBlock, FolderRole};
-use mail_parser::{DateTime, Mailbox, MessageParser};
+use mail_parser::{DateTime, Mailbox, MessageParser, PartKind};
 
 #[derive(Debug, Clone)]
 pub struct ParsedAttachment {
@@ -62,6 +62,25 @@ pub fn normalize_subject(subj: &str) -> String {
     } else {
         clean
     }
+}
+
+pub fn is_synthetic_plain_html(html: &str) -> bool {
+    let trimmed = html.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("<html><body>")
+        .and_then(|s| s.strip_suffix("</body></html>"))
+    else {
+        return false;
+    };
+    let mut rest = inner;
+    while let Some(pos) = rest.find('<') {
+        let after = &rest[pos..];
+        if !after.starts_with("<br/>") {
+            return false;
+        }
+        rest = &after["<br/>".len()..];
+    }
+    true
 }
 
 pub fn detect_remote_images(html: &str) -> bool {
@@ -432,7 +451,11 @@ pub fn parse_rfc822(
         .join("\n\n");
 
     let html_combined = {
-        let parts: Vec<String> = msg.html_bodies().map(|cow| cow.into_owned()).collect();
+        let parts: Vec<String> = msg
+            .html_body()
+            .filter(|part| matches!(part.kind(), PartKind::Html))
+            .filter_map(|part| part.text().map(|cow| cow.into_owned()))
+            .collect();
         if parts.is_empty() {
             None
         } else {
@@ -459,8 +482,12 @@ pub fn parse_rfc822(
     for part in msg.attachments() {
         let filename = part
             .attachment_name()
-            .unwrap_or("attachment.bin")
-            .to_string();
+            .map(|s| s.to_string())
+            .or_else(|| {
+                part.content_id()
+                    .map(|cid| cid.trim().trim_matches(|c| c == '<' || c == '>').to_string())
+            })
+            .unwrap_or_else(|| "attachment.bin".to_string());
         let mime_type = part
             .content_type()
             .map(|ct| match ct.subtype() {

@@ -10,7 +10,7 @@ pub mod storage;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
 pub use html_preview::{open_sanitized_html_preview, sanitize_html_for_preview};
-pub use mime::markdown_to_simple_html;
+pub use mime::{is_synthetic_plain_html, markdown_to_simple_html};
 pub use model::{
     Account, AccountStatus, Address, Attachment, BodyBlock, FilterMode, Folder, FolderRole,
     FolderSelection, MailStore, MailboxInfo, Message, ProviderKind, Thread,
