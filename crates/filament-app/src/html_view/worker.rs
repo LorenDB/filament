@@ -349,8 +349,9 @@ struct DocSlot {
     events: flume::Sender<ViewEvent>,
     net: Arc<DocNet>,
     opts: HtmlRenderOptions,
-    /// Dark adaptation still to run (once, after the first resolve).
-    adapt_pending: bool,
+    /// Dark adaptation still to run (once, after the first resolve), with how
+    /// the email handles dark mode itself.
+    adapt_pending: Option<html_dark::DarkSupport>,
     created: Instant,
     active: bool,
 
@@ -413,8 +414,10 @@ impl DocSlot {
             })),
             ..Default::default()
         };
-        let adapt_pending =
-            args.opts.adapt_dark && !html_dark::declares_dark_support(&args.html);
+        let adapt_pending = args
+            .opts
+            .adapt_dark
+            .then(|| html_dark::dark_support(&args.html));
         let doc = HtmlDocument::from_html(&args.html, config);
         let timing = super::timing_enabled();
         if timing {
@@ -576,15 +579,14 @@ impl DocSlot {
         let arrivals = self.net.arrivals.load(Ordering::Acquire);
         let _ = self.net.take_arrived();
         self.content_h = self.resolve_converged(key);
-        if first && self.adapt_pending {
-            self.adapt_pending = false;
+        if first && let Some(support) = self.adapt_pending.take() {
             let p = &self.opts.palette;
             let palette = html_dark::DarkPalette {
                 bg: p.bg,
                 fg: p.fg,
                 link: p.link,
             };
-            if html_dark::adapt_for_dark(&mut self.doc, &palette) {
+            if html_dark::adapt_for_dark(&mut self.doc, &palette, support) {
                 self.content_h = self.resolve_converged(key);
             }
         }

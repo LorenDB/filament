@@ -254,6 +254,19 @@ fn worker_dark_adaptation_respects_opt_out_and_dark_support() {
         declared[0] > 230 && declared[1] > 230 && declared[2] > 230,
         "expected self-dark email to skip adaptation, got {declared:?}"
     );
+
+    // A `prefers-color-scheme: dark` rule that leaves the email light is not
+    // dark support: still adapted.
+    let partial_html = r#"<html><head><style>
+        @media (prefers-color-scheme: dark) { .footer { color: #283943 !important; } }
+        </style></head>
+        <body style="margin:0;background:#ffffff;color:#111111;height:200px">
+        <p style="margin:0">Body</p><p class="footer">Footer</p></body></html>"#;
+    let partial = render_corner(partial_html, true);
+    assert!(
+        partial[0] < 40 && partial[1] < 40 && partial[2] < 40,
+        "expected a partial dark media query to still be adapted, got {partial:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -76,7 +76,8 @@ impl HtmlPalette {
 pub struct HtmlRenderOptions {
     pub palette: HtmlPalette,
     /// Run dark adaptation (only meaningful with a dark palette; skipped for
-    /// emails that declare their own dark-mode support).
+    /// emails that declare a dark `color-scheme`, and for ones whose own
+    /// `prefers-color-scheme: dark` rules already make them dark).
     pub adapt_dark: bool,
     pub allow_remote_images: bool,
     /// Load `cid:` parts from the local database.

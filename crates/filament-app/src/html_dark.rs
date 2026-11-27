@@ -1,8 +1,11 @@
 //! Dark-mode adaptation for HTML email designed for light backgrounds.
 //!
-//! [`declares_dark_support`] spots emails that handle dark mode themselves, which
-//! are rendered as-is. [`adapt_for_dark`] reads the computed colors of a resolved
-//! Blitz document and rewrites them for a dark reading pane:
+//! [`dark_support`] tells how an email handles dark mode itself. One that
+//! declares a dark `color-scheme` is rendered as-is. One with only
+//! `prefers-color-scheme: dark` rules is adapted like a light email, with those
+//! rules applied, unless they already make it dark: such rules often restyle
+//! only a few elements. [`adapt_for_dark`] reads the computed colors of a
+//! resolved Blitz document and rewrites them for a dark reading pane:
 //!
 //! - light backgrounds are mirrored in OKLab lightness into a band just above the
 //!   palette background (white becomes the palette background, light greys become
@@ -17,6 +20,9 @@
 //! - borders, outlines and explicit text-decoration colors follow like text, but
 //!   keep their original contrast without a minimum (so subtle separators stay
 //!   subtle) and keep their alpha.
+//!
+//! Text color means the color text paints with: `-webkit-text-fill-color` when
+//! one is set, else `color`. Both are rewritten.
 //!
 //! Images, inline SVG and anything sitting on a `background-image` (or gradient)
 //! are left alone.
@@ -43,24 +49,48 @@ pub struct DarkPalette {
     pub link: [u8; 3],
 }
 
-/// Whether the email opts into dark mode itself: a `color-scheme` (or
-/// `supported-color-schemes`) meta tag that includes `dark`, a CSS
-/// `color-scheme` that includes `dark` on `:root`/`html`/`body`, or any
-/// `prefers-color-scheme: dark` media query.
-pub fn declares_dark_support(raw_html: &str) -> bool {
+/// How an email handles dark mode itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DarkSupport {
+    /// Not at all: a light design.
+    None,
+    /// Only `prefers-color-scheme: dark` media queries. They apply in the dark
+    /// theme but may restyle just a few elements (some templates ship a single
+    /// rule, for clients that invert everything else), so the email can still
+    /// be a light design.
+    MediaQuery,
+    /// A dark `color-scheme`: a `color-scheme` (or `supported-color-schemes`)
+    /// meta tag that includes `dark`, or a CSS `color-scheme` that includes
+    /// `dark` on `:root`/`html`/`body`. Such an email is rendered as-is.
+    ColorScheme,
+}
+
+pub fn dark_support(raw_html: &str) -> DarkSupport {
     let s = raw_html.to_ascii_lowercase();
-    meta_declares_dark(&s) || css_color_scheme_declares_dark(&s) || has_prefers_dark_query(&s)
+    if meta_declares_dark(&s) || css_color_scheme_declares_dark(&s) {
+        DarkSupport::ColorScheme
+    } else if has_prefers_dark_query(&s) {
+        DarkSupport::MediaQuery
+    } else {
+        DarkSupport::None
+    }
 }
 
 /// Rewrites the colors of a light email for a dark background.
 ///
-/// Call after the doc has been resolved at least once (styles + layout); returns
-/// true if it changed anything, in which case the caller resolves again. Returns
-/// false without touching the document when the content already sits mostly on
-/// dark backgrounds.
-pub fn adapt_for_dark(doc: &mut BaseDocument, palette: &DarkPalette) -> bool {
+/// Call after the doc has been resolved at least once (styles + layout) with a
+/// dark color scheme, so the email's own `prefers-color-scheme: dark` rules
+/// apply. Returns true if it changed anything, in which case the caller
+/// resolves again. Returns false without touching the document when `support`
+/// is [`DarkSupport::ColorScheme`], when the content already sits mostly on
+/// dark backgrounds, or, for [`DarkSupport::MediaQuery`], when the email's dark
+/// rules left nothing light.
+pub fn adapt_for_dark(doc: &mut BaseDocument, palette: &DarkPalette, support: DarkSupport) -> bool {
+    if support == DarkSupport::ColorScheme {
+        return false;
+    }
     let pal = Pal::new(palette);
-    let Some(writes) = plan(doc, &pal) else {
+    let Some(writes) = plan(doc, &pal, support == DarkSupport::MediaQuery) else {
         return false;
     };
     if writes.is_empty() {
@@ -149,13 +179,16 @@ struct Rec {
     visible_area: f32,
     color_target: Rgba8,
     write_color: bool,
+    /// Text paints with `-webkit-text-fill-color` here, so it is written too.
+    fill_set: bool,
     borders: [Option<Rgba8>; 4],
     decoration: Option<Rgba8>,
     outline: Option<Rgba8>,
 }
 
 /// Computes the inline style rewrites, or `None` if the email is already dark.
-fn plan(doc: &BaseDocument, pal: &Pal) -> Option<Vec<(NodeId, String)>> {
+/// `own_dark_rules`: the email's `prefers-color-scheme: dark` rules are applied.
+fn plan(doc: &BaseDocument, pal: &Pal, own_dark_rules: bool) -> Option<Vec<(NodeId, String)>> {
     let root = doc.try_root_element()?;
     let root_size = root.final_layout().size;
     let root_area = (root_size.width * root_size.height).max(1.0);
@@ -194,9 +227,12 @@ fn plan(doc: &BaseDocument, pal: &Pal) -> Option<Vec<(NodeId, String)>> {
         };
         let idx = recs.len();
 
-        // Computed colors.
+        // Computed colors. `color` is the color text paints with:
+        // `-webkit-text-fill-color` when one is set (it inherits), else `color`.
         let current = style.clone_color();
-        let color = to_rgba8(current.as_color_color());
+        let fill = &style.get_inherited_text()._webkit_text_fill_color;
+        let fill_set = !fill.is_currentcolor();
+        let color = to_rgba8(fill.resolve_to_absolute(&current).as_color_color());
         let background = style.get_background();
         let bg = to_rgba8(
             background
@@ -384,6 +420,7 @@ fn plan(doc: &BaseDocument, pal: &Pal) -> Option<Vec<(NodeId, String)>> {
             visible_area: if painted == Some(idx) { area } else { 0.0 },
             color_target,
             write_color,
+            fill_set,
             borders,
             decoration,
             outline,
@@ -406,6 +443,12 @@ fn plan(doc: &BaseDocument, pal: &Pal) -> Option<Vec<(NodeId, String)>> {
     if dark_area > light_area {
         return None;
     }
+    // The email's own dark rules left no light background and no dark text on
+    // the canvas: they did the job, perhaps relying on the dark canvas, and
+    // mirroring their light text as if it sat on white would only dim it.
+    if own_dark_rules && light_area <= 0.0 {
+        return None;
+    }
 
     let mut writes = Vec::new();
     for rec in &recs {
@@ -415,6 +458,11 @@ fn plan(doc: &BaseDocument, pal: &Pal) -> Option<Vec<(NodeId, String)>> {
         }
         if rec.write_color {
             push_decl(&mut decls, "color", rec.color_target);
+            if rec.fill_set {
+                // The same color rather than `currentcolor`, so descendants that
+                // inherit the fill keep painting what was planned for them.
+                push_decl(&mut decls, "-webkit-text-fill-color", rec.color_target);
+            }
         }
         const SIDES: [&str; 4] = [
             "border-top-color",
@@ -1020,10 +1068,11 @@ mod tests {
         doc
     }
 
-    /// Loads, adapts and re-resolves; returns the doc and adapt_for_dark's result.
+    /// Loads, adapts (as the worker does, with the email's detected dark
+    /// support) and re-resolves; returns the doc and adapt_for_dark's result.
     fn adapted(html: &str) -> (HtmlDocument, bool) {
         let mut doc = load(html);
-        let changed = adapt_for_dark(&mut doc, &PALETTE);
+        let changed = adapt_for_dark(&mut doc, &PALETTE, dark_support(html));
         if changed {
             doc.resolve(0.0);
         }
@@ -1049,7 +1098,13 @@ mod tests {
             .background_color
             .resolve_to_absolute(&current)
             .as_color_color();
-        (to_rgba8(bg), to_rgba8(current.as_color_color()))
+        // The text color as painted: the fill color when one is set.
+        let text = style
+            .get_inherited_text()
+            ._webkit_text_fill_color
+            .resolve_to_absolute(&current)
+            .as_color_color();
+        (to_rgba8(bg), to_rgba8(text))
     }
 
     /// Nearest ancestor-or-self opaque background, else the palette background.
@@ -1381,49 +1436,156 @@ mod tests {
     }
 
     #[test]
+    fn partial_dark_media_query_is_adapted() {
+        // A light template whose only dark rule recolors the footer (for clients
+        // that invert the rest), via `-webkit-text-fill-color` too, which text
+        // paints with and the span inherits. Its body text has no color, so
+        // without adaptation the theme's light text sat on the white card.
+        let html = r##"<html><head><style>
+                @media (prefers-color-scheme: dark) {
+                  .muted { color: #283943 !important; -webkit-text-fill-color: #283943 !important; }
+                }
+            </style></head><body>
+            <table id="page" width="100%" style="background-color:#f1f1f1"><tr><td>
+              <table id="card" width="100%" style="background-color:#fff"><tr>
+                <td style="font-size:14px">
+                  <p id="p">Hi, a new build is available.</p>
+                  <p>Learn <a id="link" href="#" style="color:#385898">how to switch</a>.</p>
+                </td></tr>
+                <tr><td style="color:#000000">
+                  <a id="footer" class="muted" href="#" style="color:#5B5B5B">Privacy Policy</a>
+                </td></tr>
+                <tr><td id="legal" class="muted" style="color:#5B5B5B">
+                  © 2026 Example, <span id="legal-span">1 Example Way</span>
+                </td></tr>
+              </table>
+            </td></tr></table>
+            </body></html>"##;
+        assert_eq!(dark_support(html), DarkSupport::MediaQuery);
+        let before = load(html);
+        assert!(
+            wcag(rgb(colors(&before, "p").1), [255; 3]) < 1.5,
+            "fixture: invisible as-is"
+        );
+        assert_eq!(
+            rgb(colors(&before, "legal-span").1),
+            [0x28, 0x39, 0x43],
+            "fixture: fill"
+        );
+
+        let (doc, changed) = adapted(html);
+        assert!(changed);
+        let (card, _) = colors(&doc, "card");
+        assert!(lightness(card) < 0.3, "card {card:?} should be dark");
+        for id in ["p", "link", "footer", "legal", "legal-span"] {
+            assert_legible(&doc, id);
+        }
+    }
+
+    #[test]
+    fn dark_media_query_design_is_left_alone() {
+        // Dark rules that repaint the backgrounds.
+        let html = r#"<html><head><style>
+                .bg { background-color: #ffffff; } .t { color: #222222; }
+                @media (prefers-color-scheme: dark) {
+                  .bg { background-color: #1b1b1b !important; } .t { color: #f0f0f0 !important; }
+                }
+            </style></head><body>
+              <table id="bg" class="bg" width="100%"><tr><td id="t" class="t">Dark aware</td></tr></table>
+            </body></html>"#;
+        let before = load(html);
+        let (doc, changed) = adapted(html);
+        assert!(!changed);
+        for id in ["bg", "t"] {
+            assert_eq!(colors(&doc, id), colors(&before, id), "#{id} changed");
+        }
+
+        // Dark rules that only lighten the text, relying on the dark canvas: the
+        // light text must not be mirrored as if it sat on white.
+        let html = r#"<html><head><style>
+                .t { color: #222222; }
+                @media (prefers-color-scheme: dark) { .t { color: #eeeeee !important; } }
+            </style></head><body><p id="t" class="t">On the canvas</p></body></html>"#;
+        let (doc, changed) = adapted(html);
+        assert!(!changed);
+        assert_eq!(rgb(colors(&doc, "t").1), [0xee, 0xee, 0xee]);
+    }
+
+    #[test]
+    fn declared_color_scheme_is_left_alone() {
+        let html = r#"<html><head><meta name="color-scheme" content="light dark"></head>
+            <body style="background:#ffffff;color:#111111"><p id="p">Hello</p></body></html>"#;
+        let before = load(html);
+        let (doc, changed) = adapted(html);
+        assert!(!changed);
+        assert_eq!(colors(&doc, "p"), colors(&before, "p"));
+    }
+
+    #[test]
     fn dark_support_meta() {
-        assert!(declares_dark_support(
+        let scheme = |html| dark_support(html) == DarkSupport::ColorScheme;
+        assert!(scheme(
             r#"<head><meta name="color-scheme" content="light dark"></head>"#
         ));
-        assert!(declares_dark_support(
+        assert!(scheme(
             "<META  Name = 'supported-color-schemes'\n content='light   DARK' />"
         ));
-        assert!(declares_dark_support(r#"<meta content=dark name=color-scheme>"#));
-        assert!(!declares_dark_support(r#"<meta name="color-scheme" content="light">"#));
-        assert!(!declares_dark_support(r#"<meta name="description" content="dark chocolate">"#));
+        assert!(scheme(r#"<meta content=dark name=color-scheme>"#));
+        assert!(!scheme(r#"<meta name="color-scheme" content="light">"#));
+        assert!(!scheme(
+            r#"<meta name="description" content="dark chocolate">"#
+        ));
     }
 
     #[test]
     fn dark_support_color_scheme_css() {
-        assert!(declares_dark_support(
+        let scheme = |html| dark_support(html) == DarkSupport::ColorScheme;
+        assert!(scheme(
             "<style>:root { color-scheme: light dark; supported-color-schemes: light dark; }</style>"
         ));
-        assert!(declares_dark_support("<style>body{COLOR-SCHEME :dark}</style>"));
-        assert!(declares_dark_support("<style>p{} html > body { color-scheme: only dark }</style>"));
-        assert!(declares_dark_support(r#"<html style="color-scheme: light dark">"#));
-        assert!(!declares_dark_support("<style>.panel { color-scheme: dark }</style>"));
-        assert!(!declares_dark_support("<style>.body { color-scheme: dark }</style>"));
-        assert!(!declares_dark_support("<style>:root { color-scheme: light }</style>"));
-        assert!(!declares_dark_support("<style>:root { --color-scheme: dark }</style>"));
-        assert!(!declares_dark_support(r#"<div style="color-scheme: dark">"#));
+        assert!(scheme("<style>body{COLOR-SCHEME :dark}</style>"));
+        assert!(scheme(
+            "<style>p{} html > body { color-scheme: only dark }</style>"
+        ));
+        assert!(scheme(r#"<html style="color-scheme: light dark">"#));
+        assert!(!scheme("<style>.panel { color-scheme: dark }</style>"));
+        assert!(!scheme("<style>.body { color-scheme: dark }</style>"));
+        assert!(!scheme("<style>:root { color-scheme: light }</style>"));
+        assert!(!scheme("<style>:root { --color-scheme: dark }</style>"));
+        assert!(!scheme(r#"<div style="color-scheme: dark">"#));
     }
 
     #[test]
     fn dark_support_media_query() {
-        assert!(declares_dark_support(
+        let query = |html| dark_support(html) == DarkSupport::MediaQuery;
+        assert!(query(
             "<style>@media (prefers-color-scheme: dark) { .x { color: #fff } }</style>"
         ));
-        assert!(declares_dark_support(
+        assert!(query(
             "<style>@MEDIA (PREFERS-COLOR-SCHEME :\n DARK){}</style>"
         ));
-        assert!(declares_dark_support(
+        assert!(query(
             r#"<link rel="stylesheet" media="(prefers-color-scheme:dark)" href="d.css">"#
         ));
-        assert!(!declares_dark_support(
-            "<style>@media (prefers-color-scheme: light) { .x { color: #000 } }</style>"
-        ));
-        assert!(!declares_dark_support(
-            "<html><body style='background:#fff'><p>dark roast coffee</p></body></html>"
-        ));
+        // A declared color scheme wins over media queries.
+        assert_eq!(
+            dark_support(
+                r#"<meta name="color-scheme" content="light dark">
+                <style>@media (prefers-color-scheme: dark) { .x { color: #fff } }</style>"#
+            ),
+            DarkSupport::ColorScheme
+        );
+        assert_eq!(
+            dark_support(
+                "<style>@media (prefers-color-scheme: light) { .x { color: #000 } }</style>"
+            ),
+            DarkSupport::None
+        );
+        assert_eq!(
+            dark_support(
+                "<html><body style='background:#fff'><p>dark roast coffee</p></body></html>"
+            ),
+            DarkSupport::None
+        );
     }
 }
