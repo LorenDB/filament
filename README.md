@@ -12,7 +12,7 @@ filamentmail/
     └── filament-app/   # 3-pane mail client shell, triage keybindings, CommandPalette, Compose modal
 ```
 
-- **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (Purelymail, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, dark/light theme switching, and sanitized local HTML browser preview (`[H]`).
+- **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (Purelymail, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, customizable keyboard shortcuts, and dark/light theme switching.
 - **Phase 2–3 (Next):** Wire `mail-core::MailProvider` to SQLite + FTS5 local cache, OS keyring (`keyring`), and `async-imap` + `lettre`. Gmail and Outlook sign in with OAuth2 PKCE only (`XOAUTH2` in the browser; no mailbox password).
 - **Long-term:** In-app HTML email rendering via an offscreen pure-Rust HTML/CSS layout engine (e.g., Blitz) without embedding WebKit/Chromium.
 
@@ -76,6 +76,8 @@ The listing name is Filament Mail. FilamentPHP and Google's Filament renderer ar
 
 ## Keyboard Shortcuts
 
+Defaults:
+
 | Key | Action |
 |---|---|
 | `j` / `Down` | Next conversation |
@@ -85,13 +87,32 @@ The listing name is Filament Mail. FilamentPHP and Google's Filament renderer ar
 | `s` | Toggle Flagged |
 | `u` | Toggle Unread |
 | `r` | Focus quick reply composer |
+| `Shift+A` | Reply all |
+| `f` / `Shift+F` | Forward / forward as attachment |
 | `c` | Open new message modal |
-| `h` | Open sanitized HTML snapshot in browser |
+| `a` | Add mail account |
+| `v` | Toggle HTML / plain text |
 | `/` | Focus search bar |
+| `1` / `2` / `3` | Show all / unread / flagged |
+| `Shift+R` | Sync all accounts |
 | `Ctrl+K` | Open Command Palette |
+| `Ctrl+,` | Settings |
 | `Ctrl+T` | Toggle Dark / Light theme |
+| `Ctrl+W` | Close dialog or conversation |
 | `Ctrl+Enter` | Send active reply or compose draft |
 | `Esc` | Close overlay / exit input / deselect conversation |
+
+Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or removed in **Settings → Shortcuts**. List shortcuts only fire with no dialog open and no text field focused. Turning off **Single-key shortcuts** stops letter, digit and symbol keys from doing anything; `Ctrl` combinations, arrows and `Delete` keep working. The changes are saved in `config.toml`:
+
+```toml
+single_key_shortcuts = true
+
+[shortcuts]
+archive = ["e", "y"]   # replaces the default keys
+delete = []            # no shortcut
+```
+
+The window's size and maximized state are restored on the next launch (`~/.local/state/filamentmail/window.toml`).
 
 ---
 

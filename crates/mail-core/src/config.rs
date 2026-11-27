@@ -1,6 +1,7 @@
 use crate::model::ProviderKind;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -148,6 +149,15 @@ pub struct AppConfig {
     pub block_remote_images: bool,
     #[serde(default = "default_sync_limit")]
     pub initial_sync_limit: usize,
+    /// Whether shortcuts on a bare letter, digit or symbol key (J, E, #, /) fire.
+    /// Off, only shortcuts with Ctrl/Alt/Super and named keys (arrows, Delete) work.
+    #[serde(default = "default_true")]
+    pub single_key_shortcuts: bool,
+    /// Shortcut overrides, by command id. Each value lists key bindings such as
+    /// `"e"`, `"shift-r"` or `"ctrl-k"`; an empty list turns that shortcut off.
+    /// Commands not listed keep their default keys.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
     /// Set when the on-disk config could not be loaded. A read-only config
@@ -182,6 +192,8 @@ impl Default for AppConfig {
             html_paper_bg: true,
             block_remote_images: true,
             initial_sync_limit: default_sync_limit(),
+            single_key_shortcuts: true,
+            shortcuts: BTreeMap::new(),
             accounts: Vec::new(),
             read_only_reason: None,
         }
@@ -411,6 +423,36 @@ mod tests {
             .filter(|n| n.contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shortcut_overrides_round_trip_and_default_off() {
+        let dir = scratch_dir();
+        let path = dir.join("config.toml");
+        let mut cfg = sample();
+        assert!(cfg.single_key_shortcuts);
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!raw.contains("[shortcuts]"), "{raw}");
+
+        cfg.single_key_shortcuts = false;
+        cfg.shortcuts
+            .insert("archive".to_string(), vec!["y".to_string(), "ctrl-e".to_string()]);
+        cfg.shortcuts.insert("delete".to_string(), Vec::new());
+        cfg.save_to(&path).unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        // No accounts: `accounts = []` is a plain value that must not follow a table.
+        let mut bare = AppConfig::default();
+        bare.shortcuts.insert("sync".to_string(), vec!["ctrl-r".to_string()]);
+        bare.save_to(&path).unwrap();
+        assert_eq!(AppConfig::load_from(&path).unwrap(), bare);
+
+        // Older files without the keys load with shortcuts on and no overrides.
+        let old: AppConfig = toml::from_str("theme = \"light\"\n").unwrap();
+        assert!(old.single_key_shortcuts);
+        assert!(old.shortcuts.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -5,6 +5,7 @@
 //! Home/End/Enter/Space from `MailApp::on_key_down` while open.
 
 use super::links::{self, MailtoLink};
+use super::shortcuts::Command as Cmd;
 use super::{ActiveInput, MailApp, SettingsTab};
 use filament_ui::{
     FilamentTheme, MenuItem, SelectableText, fl_menu, menu_first_selectable,
@@ -12,7 +13,7 @@ use filament_ui::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Entity, Keystroke, MouseButton, MouseDownEvent, Pixels,
-    Point, Window, anchored, deferred, div, prelude::*, px,
+    Point, SharedString, Window, anchored, deferred, div, prelude::*, px,
 };
 use mail_core::{FolderRole, FolderSelection, Message};
 use std::process::{Command, Stdio};
@@ -64,7 +65,6 @@ pub(super) enum ContextAction {
     CopyBodySelection,
     SelectAllBody,
     CopyMessageText,
-    OpenInBrowser,
     ToggleHtml,
     OpenAttachment,
     SaveAttachment,
@@ -97,14 +97,14 @@ struct MenuBuilder {
 }
 
 impl MenuBuilder {
-    fn item(&mut self, label: impl Into<String>, kbd: Option<&'static str>, action: ContextAction) {
+    fn item(&mut self, label: impl Into<String>, kbd: Option<SharedString>, action: ContextAction) {
         self.item_enabled(label, kbd, action, true);
     }
 
     fn item_enabled(
         &mut self,
         label: impl Into<String>,
-        kbd: Option<&'static str>,
+        kbd: Option<SharedString>,
         action: ContextAction,
         enabled: bool,
     ) {
@@ -116,7 +116,7 @@ impl MenuBuilder {
         self.actions.push(Some(action));
     }
 
-    fn danger(&mut self, label: impl Into<String>, kbd: Option<&'static str>, action: ContextAction) {
+    fn danger(&mut self, label: impl Into<String>, kbd: Option<SharedString>, action: ContextAction) {
         self.item(label, kbd, action);
         if let Some(last) = self.items.pop() {
             self.items.push(last.danger());
@@ -394,20 +394,20 @@ impl MailApp {
                 };
                 m.item("Open", None, A::OpenThread);
                 m.separator();
-                m.item("Reply", Some("R"), A::Reply);
-                m.item("Reply all", Some("Shift+A"), A::ReplyAll);
-                m.item("Forward", Some("F"), A::Forward);
-                m.item("Forward as attachment", Some("Shift+F"), A::ForwardAsAttachment);
+                m.item("Reply", self.hint(Cmd::Reply), A::Reply);
+                m.item("Reply all", self.hint(Cmd::ReplyAll), A::ReplyAll);
+                m.item("Forward", self.hint(Cmd::Forward), A::Forward);
+                m.item("Forward as attachment", self.hint(Cmd::ForwardAsAttachment), A::ForwardAsAttachment);
                 m.separator();
                 m.item_enabled(
                     "Archive",
-                    Some("E"),
+                    self.hint(Cmd::Archive),
                     A::Archive,
                     thread.folder != FolderRole::Archive,
                 );
                 m.item(
                     if thread.flagged { "Unflag" } else { "Flag" },
-                    Some("S"),
+                    self.hint(Cmd::ToggleFlag),
                     A::ToggleFlag,
                 );
                 m.item(
@@ -416,7 +416,7 @@ impl MailApp {
                     } else {
                         "Mark unread"
                     },
-                    Some("U"),
+                    self.hint(Cmd::ToggleUnread),
                     A::ToggleRead,
                 );
                 m.separator();
@@ -426,7 +426,7 @@ impl MailApp {
                     } else {
                         "Delete"
                     },
-                    Some("#"),
+                    self.hint(Cmd::Delete),
                     A::Delete,
                 );
             }
@@ -439,18 +439,18 @@ impl MailApp {
                     self.folder_unread_count(sel) > 0,
                 );
                 m.separator();
-                m.item_enabled("Sync now", Some("Shift+R"), A::SyncNow, !self.is_syncing);
+                m.item_enabled("Sync now", self.hint(Cmd::Sync), A::SyncNow, !self.is_syncing);
                 m.separator();
-                m.item("Account settings…", Some("Ctrl+,"), A::AccountSettings);
+                m.item("Account settings…", self.hint(Cmd::Settings), A::AccountSettings);
             }
             ContextTarget::Account(account) => {
                 m.item("Open", None, A::OpenAccount);
                 if let Some(acc) = account.as_deref().and_then(|a| self.store.account_by_id(a)) {
                     m.item(format!("Compose from {}", acc.label), None, A::ComposeFromAccount);
                 }
-                m.item_enabled("Sync now", Some("Shift+R"), A::SyncNow, !self.is_syncing);
+                m.item_enabled("Sync now", self.hint(Cmd::Sync), A::SyncNow, !self.is_syncing);
                 m.separator();
-                m.item("Account settings…", Some("Ctrl+,"), A::AccountSettings);
+                m.item("Account settings…", self.hint(Cmd::Settings), A::AccountSettings);
             }
             ContextTarget::Message {
                 message_id,
@@ -458,7 +458,7 @@ impl MailApp {
             } => {
                 if *plain_body {
                     let has_sel = self.plain_body_selection(message_id, cx).is_some();
-                    m.item_enabled("Copy", Some("Ctrl+C"), A::CopyBodySelection, has_sel);
+                    m.item_enabled("Copy", Some("Ctrl+C".into()), A::CopyBodySelection, has_sel);
                     m.item_enabled(
                         "Select all",
                         None,
@@ -476,7 +476,7 @@ impl MailApp {
             } => {
                 m.item_enabled(
                     "Copy",
-                    Some("Ctrl+C"),
+                    Some("Ctrl+C".into()),
                     A::CopyBodySelection,
                     selection.is_some(),
                 );
@@ -497,8 +497,8 @@ impl MailApp {
                 self.message_items(&mut m, message_id);
             }
             ContextTarget::ForwardButton => {
-                m.item("Forward", Some("F"), A::Forward);
-                m.item("Forward as attachment", Some("Shift+F"), A::ForwardAsAttachment);
+                m.item("Forward", self.hint(Cmd::Forward), A::Forward);
+                m.item("Forward as attachment", self.hint(Cmd::ForwardAsAttachment), A::ForwardAsAttachment);
             }
             ContextTarget::Attachment { .. } => {
                 m.item("Open", None, A::OpenAttachment);
@@ -515,11 +515,11 @@ impl MailApp {
                     .read_from_clipboard()
                     .and_then(|c| c.text())
                     .is_some_and(|t| !t.is_empty());
-                m.item_enabled("Cut", Some("Ctrl+X"), A::Cut, can_copy);
-                m.item_enabled("Copy", Some("Ctrl+C"), A::Copy, can_copy);
-                m.item_enabled("Paste", Some("Ctrl+V"), A::Paste, can_paste);
+                m.item_enabled("Cut", Some("Ctrl+X".into()), A::Cut, can_copy);
+                m.item_enabled("Copy", Some("Ctrl+C".into()), A::Copy, can_copy);
+                m.item_enabled("Paste", Some("Ctrl+V".into()), A::Paste, can_paste);
                 m.separator();
-                m.item_enabled("Select all", Some("Ctrl+A"), A::SelectAll, has_text);
+                m.item_enabled("Select all", Some("Ctrl+A".into()), A::SelectAll, has_text);
             }
         }
         m.finish()
@@ -537,18 +537,21 @@ impl MailApp {
             self.find_message(message_id).is_some(),
         );
         m.separator();
-        m.item("Reply", Some("R"), A::Reply);
-        m.item("Forward", Some("F"), A::Forward);
-        m.item("Forward as attachment", None, A::ForwardAsAttachment);
+        m.item("Reply", self.hint(Cmd::Reply), A::Reply);
+        m.item("Forward", self.hint(Cmd::Forward), A::Forward);
+        m.item(
+            "Forward as attachment",
+            self.hint(Cmd::ForwardAsAttachment),
+            A::ForwardAsAttachment,
+        );
         m.separator();
-        m.item_enabled("Open in browser", Some("H"), A::OpenInBrowser, thread_has_html);
         m.item_enabled(
             if self.config.prefer_html {
                 "Show plain text"
             } else {
                 "Show HTML"
             },
-            Some("V"),
+            self.hint(Cmd::ToggleHtml),
             A::ToggleHtml,
             thread_has_html,
         );
@@ -702,12 +705,7 @@ impl MailApp {
                     self.status_toast = "Copied message text".to_string();
                 }
             }
-            A::OpenInBrowser => self.open_html_in_browser(cx),
-            A::ToggleHtml => {
-                self.config.prefer_html = !self.config.prefer_html;
-                let _ = self.config.save();
-                self.refresh_html_views(cx);
-            }
+            A::ToggleHtml => self.toggle_prefer_html(cx),
             A::OpenAttachment | A::SaveAttachment => {
                 if let T::Attachment {
                     message_id,
@@ -851,7 +849,7 @@ mod tests {
         m.item("Open", None, ContextAction::OpenThread);
         m.separator();
         m.separator();
-        m.danger("Delete", Some("#"), ContextAction::Delete);
+        m.danger("Delete", Some("#".into()), ContextAction::Delete);
         m.separator();
         let (items, actions) = m.finish();
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_ref()).collect();
@@ -871,7 +869,7 @@ mod tests {
     #[test]
     fn disabled_items_keep_their_action_but_are_not_selectable() {
         let mut m = MenuBuilder::default();
-        m.item_enabled("Cut", Some("Ctrl+X"), ContextAction::Cut, false);
+        m.item_enabled("Cut", Some("Ctrl+X".into()), ContextAction::Cut, false);
         let (items, actions) = m.finish();
         assert!(!items[0].is_selectable());
         assert_eq!(actions[0], Some(ContextAction::Cut));

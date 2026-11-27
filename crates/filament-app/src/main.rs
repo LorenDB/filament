@@ -5,8 +5,8 @@ mod html_view;
 
 use app::MailApp;
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, prelude::*, px, size,
+    App, Application, TitlebarOptions, WindowBackgroundAppearance, WindowDecorations,
+    WindowOptions, prelude::*,
 };
 
 /// Sample inbox, for screenshots and UI work. Live mail is unchanged.
@@ -17,10 +17,9 @@ fn demo_requested() -> bool {
 fn main() {
     let demo_mode = demo_requested();
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(app::initial_window_bounds(cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Filament Mail".into()),
                     ..Default::default()

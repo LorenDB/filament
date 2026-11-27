@@ -1,0 +1,622 @@
+//! Keyboard shortcuts: the commands a key can run, their default keys, and the
+//! user's overrides from `config.toml` (`[shortcuts]` and `single_key_shortcuts`).
+//!
+//! Escape, Ctrl+C and text editing keys are fixed and not listed here.
+
+use gpui::{Keystroke, SharedString};
+use mail_core::AppConfig;
+use std::collections::BTreeMap;
+
+/// Where a command's keys are listened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    /// Anywhere, including over dialogs. A single-key binding is skipped while
+    /// a text field has focus, so typing never triggers it.
+    Global,
+    /// Only in the main window with no dialog open and no text field focused.
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Command {
+    CommandPalette,
+    Settings,
+    ToggleTheme,
+    Close,
+    NextThread,
+    PreviousThread,
+    Reply,
+    ReplyAll,
+    Forward,
+    ForwardAsAttachment,
+    Compose,
+    Archive,
+    Delete,
+    ToggleFlag,
+    ToggleUnread,
+    Search,
+    Sync,
+    ToggleHtml,
+    AddAccount,
+    FilterAll,
+    FilterUnread,
+    FilterFlagged,
+}
+
+impl Command {
+    pub(super) const ALL: [Self; 22] = [
+        Self::CommandPalette,
+        Self::Settings,
+        Self::ToggleTheme,
+        Self::Close,
+        Self::NextThread,
+        Self::PreviousThread,
+        Self::Reply,
+        Self::ReplyAll,
+        Self::Forward,
+        Self::ForwardAsAttachment,
+        Self::Compose,
+        Self::Archive,
+        Self::Delete,
+        Self::ToggleFlag,
+        Self::ToggleUnread,
+        Self::Search,
+        Self::Sync,
+        Self::ToggleHtml,
+        Self::AddAccount,
+        Self::FilterAll,
+        Self::FilterUnread,
+        Self::FilterFlagged,
+    ];
+
+    /// Key under `[shortcuts]` in config.toml.
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::CommandPalette => "command_palette",
+            Self::Settings => "settings",
+            Self::ToggleTheme => "toggle_theme",
+            Self::Close => "close",
+            Self::NextThread => "next_conversation",
+            Self::PreviousThread => "previous_conversation",
+            Self::Reply => "reply",
+            Self::ReplyAll => "reply_all",
+            Self::Forward => "forward",
+            Self::ForwardAsAttachment => "forward_as_attachment",
+            Self::Compose => "compose",
+            Self::Archive => "archive",
+            Self::Delete => "delete",
+            Self::ToggleFlag => "toggle_flag",
+            Self::ToggleUnread => "toggle_unread",
+            Self::Search => "search",
+            Self::Sync => "sync",
+            Self::ToggleHtml => "toggle_html",
+            Self::AddAccount => "add_account",
+            Self::FilterAll => "filter_all",
+            Self::FilterUnread => "filter_unread",
+            Self::FilterFlagged => "filter_flagged",
+        }
+    }
+
+    /// Name shown in Settings → Shortcuts.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::CommandPalette => "Command palette",
+            Self::Settings => "Settings",
+            Self::ToggleTheme => "Toggle dark / light theme",
+            Self::Close => "Close dialog or conversation",
+            Self::NextThread => "Next conversation",
+            Self::PreviousThread => "Previous conversation",
+            Self::Reply => "Reply",
+            Self::ReplyAll => "Reply all",
+            Self::Forward => "Forward",
+            Self::ForwardAsAttachment => "Forward as attachment",
+            Self::Compose => "Compose new message",
+            Self::Archive => "Archive",
+            Self::Delete => "Delete",
+            Self::ToggleFlag => "Flag / unflag",
+            Self::ToggleUnread => "Mark read / unread",
+            Self::Search => "Search",
+            Self::Sync => "Sync all accounts",
+            Self::ToggleHtml => "Toggle HTML / plain text",
+            Self::AddAccount => "Add mail account",
+            Self::FilterAll => "Show all conversations",
+            Self::FilterUnread => "Show unread only",
+            Self::FilterFlagged => "Show flagged only",
+        }
+    }
+
+    pub(super) fn scope(self) -> Scope {
+        match self {
+            Self::CommandPalette | Self::Settings | Self::ToggleTheme | Self::Close => {
+                Scope::Global
+            }
+            _ => Scope::List,
+        }
+    }
+
+    pub(super) fn default_bindings(self) -> &'static [&'static str] {
+        match self {
+            Self::CommandPalette => &["ctrl-k"],
+            Self::Settings => &["ctrl-,"],
+            Self::ToggleTheme => &["ctrl-t"],
+            Self::Close => &["ctrl-w"],
+            Self::NextThread => &["j", "down"],
+            Self::PreviousThread => &["k", "up"],
+            Self::Reply => &["r"],
+            Self::ReplyAll => &["shift-a"],
+            Self::Forward => &["f"],
+            Self::ForwardAsAttachment => &["shift-f"],
+            Self::Compose => &["c"],
+            Self::Archive => &["e"],
+            Self::Delete => &["#", "delete"],
+            Self::ToggleFlag => &["s"],
+            Self::ToggleUnread => &["u"],
+            Self::Search => &["/"],
+            Self::Sync => &["shift-r"],
+            Self::ToggleHtml => &["v"],
+            Self::AddAccount => &["a"],
+            Self::FilterAll => &["1"],
+            Self::FilterUnread => &["2"],
+            Self::FilterFlagged => &["3"],
+        }
+    }
+
+    fn defaults(self) -> Vec<KeyBinding> {
+        self.default_bindings()
+            .iter()
+            .map(|s| KeyBinding::parse(s).expect("default shortcut parses"))
+            .collect()
+    }
+}
+
+/// One key combination, e.g. `shift-r` or `ctrl-k`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct KeyBinding {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    /// Lowercase key name (`a`, `delete`, `down`) or the literal symbol (`#`, `/`).
+    key: String,
+}
+
+/// Keys that cannot be bound: Escape always unwinds, and modifier keys only
+/// make sense as part of a combination.
+const UNBINDABLE: &[&str] = &[
+    "escape", "shift", "control", "ctrl", "alt", "platform", "super", "cmd", "function", "fn",
+    "capslock",
+];
+
+impl KeyBinding {
+    /// Parses `ctrl-shift-k`, `Ctrl+Shift+K`, `#`, `delete`. A lone uppercase
+    /// letter means Shift plus that letter.
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let mut rest = text.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let (mut ctrl, mut alt, mut shift, mut platform) = (false, false, false, false);
+        'strip: loop {
+            for (names, flag) in [
+                (&["ctrl", "control"][..], &mut ctrl),
+                (&["alt", "option"][..], &mut alt),
+                (&["shift"][..], &mut shift),
+                (&["super", "cmd", "platform", "win", "meta"][..], &mut platform),
+            ] {
+                for name in names {
+                    // Keep at least one character after the separator: that is the key.
+                    if rest.len() > name.len() + 1
+                        && rest[..name.len()].eq_ignore_ascii_case(name)
+                        && matches!(rest.as_bytes()[name.len()], b'-' | b'+')
+                    {
+                        *flag = true;
+                        rest = &rest[name.len() + 1..];
+                        continue 'strip;
+                    }
+                }
+            }
+            break;
+        }
+        let mut key = rest.to_string();
+        let mut chars = key.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && c.is_ascii_uppercase()
+        {
+            shift = true;
+            key = c.to_ascii_lowercase().to_string();
+        } else if key.chars().count() > 1 {
+            key = key.to_ascii_lowercase();
+        }
+        if UNBINDABLE.contains(&key.as_str()) {
+            return None;
+        }
+        Some(Self {
+            ctrl,
+            alt,
+            shift,
+            platform,
+            key,
+        })
+    }
+
+    /// Text stored in config.toml, e.g. `ctrl-shift-k`.
+    pub(super) fn unparse(&self) -> String {
+        let mut out = String::new();
+        for (on, name) in [
+            (self.ctrl, "ctrl-"),
+            (self.alt, "alt-"),
+            (self.shift, "shift-"),
+            (self.platform, "super-"),
+        ] {
+            if on {
+                out.push_str(name);
+            }
+        }
+        out.push_str(&self.key);
+        out
+    }
+
+    /// Text for keycaps and tooltips, e.g. `Ctrl+Shift+K`, `#`, `Down`.
+    pub(super) fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (on, name) in [
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+            (self.platform, "Super"),
+        ] {
+            if on {
+                parts.push(name.to_string());
+            }
+        }
+        parts.push(display_key(&self.key));
+        parts.join("+")
+    }
+
+    /// The binding a key press records in Settings, or `None` for a press that
+    /// cannot be bound (Escape, a bare modifier).
+    pub(super) fn from_keystroke(ks: &Keystroke) -> Option<Self> {
+        let m = &ks.modifiers;
+        if UNBINDABLE.contains(&ks.key.to_ascii_lowercase().as_str()) {
+            return None;
+        }
+        // A symbol typed without Ctrl/Alt/Super is stored as the symbol itself, so
+        // `#` stays `#` whichever key and Shift state the keyboard layout needs for it.
+        if !m.control && !m.alt && !m.platform
+            && let Some(ch) = ks.key_char.as_deref()
+            && is_symbol(ch)
+        {
+            return Self::parse(ch);
+        }
+        Some(Self {
+            ctrl: m.control,
+            alt: m.alt,
+            shift: m.shift,
+            platform: m.platform,
+            key: ks.key.to_ascii_lowercase(),
+        })
+    }
+
+    pub(super) fn matches(&self, ks: &Keystroke) -> bool {
+        let m = &ks.modifiers;
+        if m.control == self.ctrl
+            && m.alt == self.alt
+            && m.platform == self.platform
+            && m.shift == self.shift
+            && ks.key.eq_ignore_ascii_case(&self.key)
+        {
+            return true;
+        }
+        // Symbols match on the character typed, with any Shift state.
+        !self.ctrl
+            && !self.alt
+            && !self.platform
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && is_symbol(&self.key)
+            && ks.key_char.as_deref() == Some(self.key.as_str())
+    }
+
+    /// A bare letter, digit, symbol or Space (Shift allowed): a key that also types
+    /// text. These are what `single_key_shortcuts = false` turns off.
+    pub(super) fn is_single_key(&self) -> bool {
+        !self.ctrl
+            && !self.alt
+            && !self.platform
+            && (self.key.chars().count() == 1 || self.key == "space")
+    }
+}
+
+/// One printable character that is not a letter or digit.
+fn is_symbol(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None)
+        if !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control())
+}
+
+fn display_key(key: &str) -> String {
+    match key {
+        "escape" => "Esc".to_string(),
+        "pageup" => "PgUp".to_string(),
+        "pagedown" => "PgDn".to_string(),
+        k if k.chars().count() == 1 => k.to_uppercase(),
+        k => {
+            let mut chars = k.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// The keys in effect: defaults merged with the user's overrides.
+#[derive(Debug, Clone)]
+pub(super) struct Keymap {
+    single_key: bool,
+    bindings: BTreeMap<Command, Vec<KeyBinding>>,
+}
+
+impl Keymap {
+    /// Builds the keymap from config. The second value lists overrides that could
+    /// not be read (unknown command ids, unparsable keys), for a status message.
+    pub(super) fn from_config(config: &AppConfig) -> (Self, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut bindings: BTreeMap<Command, Vec<KeyBinding>> =
+            Command::ALL.iter().map(|&c| (c, c.defaults())).collect();
+        for (id, keys) in &config.shortcuts {
+            let Some(cmd) = Command::ALL.iter().copied().find(|c| c.id() == id) else {
+                problems.push(format!("unknown shortcut \"{id}\""));
+                continue;
+            };
+            let mut parsed = Vec::new();
+            for key in keys {
+                match KeyBinding::parse(key) {
+                    Some(b) if !parsed.contains(&b) => parsed.push(b),
+                    Some(_) => {}
+                    None => problems.push(format!("{id}: cannot use key \"{key}\"")),
+                }
+            }
+            bindings.insert(cmd, parsed);
+        }
+        (
+            Self {
+                single_key: config.single_key_shortcuts,
+                bindings,
+            },
+            problems,
+        )
+    }
+
+    pub(super) fn single_key_enabled(&self) -> bool {
+        self.single_key
+    }
+
+    /// Every key bound to `cmd`, including single keys while they are turned off.
+    pub(super) fn bindings(&self, cmd: Command) -> &[KeyBinding] {
+        self.bindings.get(&cmd).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(super) fn is_active(&self, binding: &KeyBinding) -> bool {
+        self.single_key || !binding.is_single_key()
+    }
+
+    /// The command `ks` runs in `scope`. While `typing` (a text field has focus),
+    /// single-key bindings never match.
+    pub(super) fn lookup(&self, ks: &Keystroke, scope: Scope, typing: bool) -> Option<Command> {
+        Command::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.scope() == scope)
+            .find(|&c| {
+                self.bindings(c).iter().any(|b| {
+                    self.is_active(b) && !(typing && b.is_single_key()) && b.matches(ks)
+                })
+            })
+    }
+
+    /// Keycap text for the first key that currently runs `cmd`, if any.
+    pub(super) fn hint(&self, cmd: Command) -> Option<SharedString> {
+        self.bindings(cmd)
+            .iter()
+            .find(|b| self.is_active(b))
+            .map(|b| b.display().into())
+    }
+
+    /// The command other than `except` that `binding` is bound to.
+    pub(super) fn owner_of(&self, binding: &KeyBinding, except: Command) -> Option<Command> {
+        Command::ALL
+            .iter()
+            .copied()
+            .filter(|&c| c != except)
+            .find(|&c| self.bindings(c).contains(binding))
+    }
+
+    pub(super) fn is_default(&self, cmd: Command) -> bool {
+        self.bindings(cmd) == cmd.defaults().as_slice()
+    }
+
+    pub(super) fn all_default(&self) -> bool {
+        Command::ALL.iter().all(|&c| self.is_default(c))
+    }
+}
+
+/// Stores `keys` for `cmd` in the config: an override when they differ from the
+/// defaults, nothing when they match.
+pub(super) fn store_bindings(config: &mut AppConfig, cmd: Command, keys: &[KeyBinding]) {
+    if keys == cmd.defaults().as_slice() {
+        config.shortcuts.remove(cmd.id());
+    } else {
+        config.shortcuts.insert(
+            cmd.id().to_string(),
+            keys.iter().map(KeyBinding::unparse).collect(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Modifiers;
+
+    fn ks(key: &str, key_char: Option<&str>, mods: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers: mods,
+            key: key.to_string(),
+            key_char: key_char.map(str::to_string),
+        }
+    }
+
+    fn plain(key: &str) -> Keystroke {
+        ks(key, Some(key), Modifiers::default())
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        }
+    }
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn defaults_parse_and_do_not_collide() {
+        let (map, problems) = Keymap::from_config(&AppConfig::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        let mut seen = Vec::new();
+        for cmd in Command::ALL {
+            assert!(!map.bindings(cmd).is_empty(), "{cmd:?} has no default key");
+            for b in map.bindings(cmd) {
+                assert!(!seen.contains(b), "{} bound twice", b.unparse());
+                seen.push(b.clone());
+            }
+        }
+        let ids: std::collections::HashSet<_> = Command::ALL.iter().map(|c| c.id()).collect();
+        assert_eq!(ids.len(), Command::ALL.len());
+    }
+
+    #[test]
+    fn parse_accepts_both_separators_and_round_trips() {
+        let b = KeyBinding::parse("Ctrl+Shift+K").unwrap();
+        assert_eq!(b.unparse(), "ctrl-shift-k");
+        assert_eq!(b.display(), "Ctrl+Shift+K");
+        assert_eq!(KeyBinding::parse(&b.unparse()), Some(b));
+
+        assert_eq!(KeyBinding::parse("A").unwrap().unparse(), "shift-a");
+        assert_eq!(KeyBinding::parse("ctrl--").unwrap().unparse(), "ctrl--");
+        assert_eq!(KeyBinding::parse("ctrl-+").unwrap().unparse(), "ctrl-+");
+        assert_eq!(KeyBinding::parse("-").unwrap().unparse(), "-");
+        assert_eq!(KeyBinding::parse("Delete").unwrap().display(), "Delete");
+        assert_eq!(KeyBinding::parse("ctrl-,").unwrap().display(), "Ctrl+,");
+        assert_eq!(KeyBinding::parse("escape"), None);
+        assert_eq!(KeyBinding::parse("shift"), None);
+        assert_eq!(KeyBinding::parse(""), None);
+    }
+
+    #[test]
+    fn letters_need_the_exact_shift_state() {
+        let r = KeyBinding::parse("r").unwrap();
+        let shift_r = KeyBinding::parse("shift-r").unwrap();
+        let press = plain("r");
+        let shifted = ks("r", Some("R"), shift());
+        assert!(r.matches(&press) && !r.matches(&shifted));
+        assert!(shift_r.matches(&shifted) && !shift_r.matches(&press));
+        assert!(!r.matches(&ks("r", None, ctrl())));
+    }
+
+    #[test]
+    fn symbols_match_the_typed_character() {
+        let hash = KeyBinding::parse("#").unwrap();
+        // US layout: Shift+3 types '#'.
+        assert!(hash.matches(&ks("3", Some("#"), shift())));
+        assert!(hash.matches(&ks("#", Some("#"), shift())));
+        assert!(!hash.matches(&plain("3")));
+        let three = KeyBinding::parse("3").unwrap();
+        assert!(!three.matches(&ks("3", Some("#"), shift())));
+        assert!(!hash.matches(&ks("3", Some("#"), ctrl())));
+    }
+
+    #[test]
+    fn recording_keeps_symbols_and_combinations() {
+        let rec = |k: Keystroke| KeyBinding::from_keystroke(&k).map(|b| b.unparse());
+        assert_eq!(rec(ks("3", Some("#"), shift())).as_deref(), Some("#"));
+        assert_eq!(rec(ks("a", Some("A"), shift())).as_deref(), Some("shift-a"));
+        assert_eq!(rec(ks("k", None, ctrl())).as_deref(), Some("ctrl-k"));
+        assert_eq!(rec(plain("down")).as_deref(), Some("down"));
+        assert_eq!(rec(plain("escape")), None);
+        assert_eq!(rec(ks("shift", None, shift())), None);
+    }
+
+    #[test]
+    fn overrides_replace_defaults_and_empty_lists_disable() {
+        let mut cfg = AppConfig::default();
+        cfg.shortcuts
+            .insert("archive".into(), vec!["y".into(), "ctrl-e".into()]);
+        cfg.shortcuts.insert("delete".into(), Vec::new());
+        cfg.shortcuts.insert("nonsense".into(), vec!["x".into()]);
+        cfg.shortcuts.insert("sync".into(), vec!["escape".into()]);
+        let (map, problems) = Keymap::from_config(&cfg);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(map.lookup(&plain("y"), Scope::List, false), Some(Command::Archive));
+        assert_eq!(
+            map.lookup(&ks("e", None, ctrl()), Scope::List, false),
+            Some(Command::Archive)
+        );
+        assert_eq!(map.lookup(&plain("e"), Scope::List, false), None);
+        assert_eq!(map.lookup(&plain("delete"), Scope::List, false), None);
+        assert_eq!(map.hint(Command::Delete), None);
+        assert!(map.bindings(Command::Sync).is_empty());
+    }
+
+    #[test]
+    fn single_key_switch_and_typing_leave_combinations_working() {
+        let mut cfg = AppConfig::default();
+        cfg.single_key_shortcuts = false;
+        cfg.shortcuts.insert("toggle_theme".into(), vec!["t".into()]);
+        let (map, _) = Keymap::from_config(&cfg);
+        assert_eq!(map.lookup(&plain("j"), Scope::List, false), None);
+        assert_eq!(
+            map.lookup(&plain("down"), Scope::List, false),
+            Some(Command::NextThread)
+        );
+        assert_eq!(map.lookup(&plain("delete"), Scope::List, false), Some(Command::Delete));
+        assert_eq!(map.hint(Command::NextThread), Some("Down".into()));
+        assert_eq!(map.lookup(&plain("t"), Scope::Global, false), None);
+
+        cfg.single_key_shortcuts = true;
+        let (map, _) = Keymap::from_config(&cfg);
+        assert_eq!(
+            map.lookup(&plain("t"), Scope::Global, false),
+            Some(Command::ToggleTheme)
+        );
+        assert_eq!(map.lookup(&plain("t"), Scope::Global, true), None);
+        assert_eq!(
+            map.lookup(&ks("k", None, ctrl()), Scope::Global, true),
+            Some(Command::CommandPalette)
+        );
+        // List keys never match in the global scope.
+        assert_eq!(map.lookup(&plain("e"), Scope::Global, false), None);
+    }
+
+    #[test]
+    fn storing_defaults_removes_the_override() {
+        let mut cfg = AppConfig::default();
+        let y = KeyBinding::parse("y").unwrap();
+        store_bindings(&mut cfg, Command::Archive, std::slice::from_ref(&y));
+        assert_eq!(cfg.shortcuts.get("archive"), Some(&vec!["y".to_string()]));
+        let (map, _) = Keymap::from_config(&cfg);
+        assert!(!map.is_default(Command::Archive) && !map.all_default());
+        assert_eq!(map.owner_of(&y, Command::Reply), Some(Command::Archive));
+
+        store_bindings(&mut cfg, Command::Archive, &Command::Archive.defaults());
+        assert!(cfg.shortcuts.is_empty());
+        assert!(Keymap::from_config(&cfg).0.all_default());
+    }
+}

@@ -1,11 +1,13 @@
 mod context_menu;
 mod links;
+mod shortcuts;
 
 use crate::background::run_blocking;
 use crate::html_view::{
     BlitzHtmlView, HtmlPalette, HtmlRenderOptions, HtmlViewCache, HtmlViewEvent, HtmlViewKey,
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
+use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
     FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE, SPINNER_FRAMES,
@@ -18,7 +20,8 @@ use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, FocusHandle,
     FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder, PathPromptOptions, Pixels,
     Point, Render, ResizeEdge, ScrollHandle, ScrollStrategy, SharedString, Size,
-    UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, uniform_list,
+    UniformListScrollHandle, Window, WindowBounds, canvas, div, point, prelude::*, px, rgb,
+    uniform_list,
 };
 use futures::StreamExt;
 use mail_core::imap_smtp::{SentMessage, SyncReport};
@@ -27,7 +30,7 @@ use mail_core::{
     Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, EventSink,
     FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, MailDb, MailStore,
     InboxWatcher, MailboxInfo, Message, ProviderKind, SendDraft, WorkerEvent, imap_smtp,
-    markdown_to_simple_html, mock, oauth, open_sanitized_html_preview, secrets,
+    WindowState, markdown_to_simple_html, mock, oauth, secrets,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -64,116 +67,88 @@ enum SettingsTab {
     Accounts,
     Appearance,
     Reading,
+    Shortcuts,
     Sync,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::Accounts, Self::Appearance, Self::Reading, Self::Sync];
+    const ALL: [Self; 5] = [
+        Self::Accounts,
+        Self::Appearance,
+        Self::Reading,
+        Self::Shortcuts,
+        Self::Sync,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Accounts => "Accounts",
             Self::Appearance => "Appearance",
             Self::Reading => "Reading",
+            Self::Shortcuts => "Shortcuts",
             Self::Sync => "Sync",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PaletteAction {
-    Compose,
-    CloseThread,
-    OpenSettings,
-    AddAccount,
-    Sync,
-    ToggleTheme,
-    ToggleHtmlReader,
-    FilterAll,
-    FilterUnread,
-    FilterFlagged,
-    ArchiveSelected,
-    FlagSelected,
-    ToggleUnreadSelected,
-    OpenHtmlPreview,
-}
-
 struct PaletteCommand {
     label: &'static str,
-    shortcut: &'static str,
-    action: PaletteAction,
+    command: Command,
 }
 
+/// Command palette entries. Their keycaps come from the keymap.
 const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Compose new message",
-        shortcut: "C",
-        action: PaletteAction::Compose,
+        command: Command::Compose,
     },
     PaletteCommand {
         label: "Close open conversation",
-        shortcut: "Ctrl+W",
-        action: PaletteAction::CloseThread,
+        command: Command::Close,
     },
     PaletteCommand {
         label: "Open settings",
-        shortcut: "Ctrl+,",
-        action: PaletteAction::OpenSettings,
+        command: Command::Settings,
     },
     PaletteCommand {
         label: "Add mail account",
-        shortcut: "A",
-        action: PaletteAction::AddAccount,
+        command: Command::AddAccount,
     },
     PaletteCommand {
         label: "Sync all accounts",
-        shortcut: "Shift+R",
-        action: PaletteAction::Sync,
+        command: Command::Sync,
     },
     PaletteCommand {
         label: "Toggle Dark / Light theme",
-        shortcut: "Ctrl+T",
-        action: PaletteAction::ToggleTheme,
+        command: Command::ToggleTheme,
     },
     PaletteCommand {
         label: "Toggle Rich HTML / Plain reader",
-        shortcut: "V",
-        action: PaletteAction::ToggleHtmlReader,
+        command: Command::ToggleHtml,
     },
     PaletteCommand {
         label: "Filter: All conversations",
-        shortcut: "1",
-        action: PaletteAction::FilterAll,
+        command: Command::FilterAll,
     },
     PaletteCommand {
         label: "Filter: Unread only",
-        shortcut: "2",
-        action: PaletteAction::FilterUnread,
+        command: Command::FilterUnread,
     },
     PaletteCommand {
         label: "Filter: Flagged only",
-        shortcut: "3",
-        action: PaletteAction::FilterFlagged,
+        command: Command::FilterFlagged,
     },
     PaletteCommand {
         label: "Archive selected conversation",
-        shortcut: "E",
-        action: PaletteAction::ArchiveSelected,
+        command: Command::Archive,
     },
     PaletteCommand {
         label: "Toggle flag on selected conversation",
-        shortcut: "S",
-        action: PaletteAction::FlagSelected,
+        command: Command::ToggleFlag,
     },
     PaletteCommand {
         label: "Toggle unread on selected conversation",
-        shortcut: "U",
-        action: PaletteAction::ToggleUnreadSelected,
-    },
-    PaletteCommand {
-        label: "Open sanitized HTML snapshot in browser",
-        shortcut: "H",
-        action: PaletteAction::OpenHtmlPreview,
+        command: Command::ToggleUnread,
     },
 ];
 
@@ -219,6 +194,35 @@ enum ListFooter {
 /// the rail.
 const RAIL_STATUS_LINES: usize = 2;
 const RAIL_STATUS_LINE_HEIGHT: f32 = 15.0;
+
+/// Close-button hover and pressed fills: the red window managers use.
+const CLOSE_HOVER_BG: u32 = 0xe81123;
+const CLOSE_PRESSED_BG: u32 = 0xf1707a;
+
+/// Height of the custom title bar. Dialogs leave this strip draggable.
+const TITLEBAR_HEIGHT: f32 = 44.0;
+/// Window size on first launch, before any size has been saved.
+const DEFAULT_WINDOW_SIZE: (f32, f32) = (1360.0, 860.0);
+/// Resized windows are saved this long after the last change.
+const WINDOW_STATE_SAVE_DELAY: Duration = Duration::from_millis(800);
+
+/// Where the window opens: the saved size (centered, and no larger than the
+/// screen) and maximized state, or the default size on first launch.
+pub fn initial_window_bounds(cx: &gpui::App) -> WindowBounds {
+    let saved = WindowState::load();
+    let (mut w, mut h) = saved.map_or(DEFAULT_WINDOW_SIZE, |s| (s.width, s.height));
+    if let Some(display) = cx.primary_display() {
+        let screen = display.bounds().size;
+        w = w.min(f32::from(screen.width));
+        h = h.min(f32::from(screen.height));
+    }
+    let bounds = Bounds::centered(None, gpui::size(px(w), px(h)), cx);
+    if saved.is_some_and(|s| s.maximized) {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
 
 /// Horizontal inset of the reading pane. The pinned message header uses the same
 /// inset so its text lines up with the scrolling body.
@@ -313,6 +317,14 @@ pub struct MailApp {
     /// Account whose display name is being edited in Settings → Accounts.
     settings_name_edit: Option<String>,
     settings_name_buffer: TextBuffer,
+    /// Keys in effect, from defaults plus `config.shortcuts`.
+    keymap: Keymap,
+    /// Settings → Shortcuts is waiting for a key to add to this command.
+    shortcut_recording: Option<Command>,
+    /// Latest window size/maximized state, and the one last written to disk.
+    window_state: Option<WindowState>,
+    window_state_saved: Option<WindowState>,
+    window_state_save_pending: bool,
 }
 
 /// Everything needed to put a composed message back if sending fails.
@@ -454,9 +466,14 @@ impl MailApp {
             st.mailboxes = mailboxes;
             (st, toast)
         };
+        let (keymap, keymap_problems) = Keymap::from_config(&config);
         let status_toast = match &config_error {
             Some(err) => format!(
                 "Settings could not be loaded ({err}). Running with defaults; changes will NOT be saved until the file is fixed."
+            ),
+            None if !keymap_problems.is_empty() => format!(
+                "Some shortcuts in config.toml were ignored: {}",
+                keymap_problems.join("; ")
             ),
             None => status_toast,
         };
@@ -477,15 +494,6 @@ impl MailApp {
         })
         .detach();
 
-        let initial_thread_id = if show_onboarding {
-            None
-        } else {
-            store
-                .filtered_threads(None, FolderRole::Inbox, FilterMode::All, "")
-                .first()
-                .and_then(|&idx| store.threads.get(idx))
-                .map(|t| t.id.clone())
-        };
         let initial_account = store
             .accounts
             .first()
@@ -498,7 +506,8 @@ impl MailApp {
             ThemeMode::Dark
         };
         let braille_mode = BrailleMode::from_config_str(&config.braille_mode);
-        let initial_field_active = show_onboarding || initial_thread_id.is_none();
+        // No conversation is open at launch, so the empty-state field runs.
+        let initial_field_active = true;
 
         let empty_field = cx.new(|cx| {
             let mut bf =
@@ -521,7 +530,7 @@ impl MailApp {
             active_account: None,
             filter_mode: FilterMode::All,
             search_query: TextBuffer::new(),
-            selected_thread_id: initial_thread_id,
+            selected_thread_id: None,
             active_input: if show_onboarding {
                 ActiveInput::AddEmail
             } else {
@@ -588,7 +597,13 @@ impl MailApp {
             older_error: None,
             settings_name_edit: None,
             settings_name_buffer: TextBuffer::new(),
+            keymap,
+            shortcut_recording: None,
+            window_state: None,
+            window_state_saved: WindowState::load(),
+            window_state_save_pending: false,
         };
+        app.track_window_state(window, cx);
 
         if !app.demo_mode && !app.config.accounts.is_empty() {
             app.trigger_sync(cx);
@@ -610,6 +625,69 @@ impl MailApp {
             .detach();
         }
         app
+    }
+
+    /// Saves the window's size and maximized state shortly after it changes, and
+    /// right away when the window is closed.
+    fn track_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_state = Some(self.window_state_of(window));
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_state = Some(this.window_state_of(window));
+            if this.window_state_save_pending {
+                return;
+            }
+            this.window_state_save_pending = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(WINDOW_STATE_SAVE_DELAY).await;
+                let _ = this.update(cx, |app, _| {
+                    app.window_state_save_pending = false;
+                    app.save_window_state();
+                });
+            })
+            .detach();
+        })
+        .detach();
+        let app = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = app.update(cx, |app, _| app.save_window_state_now(window));
+            true
+        });
+    }
+
+    /// The window's state to restore next launch. A maximized window keeps the
+    /// size it had before maximizing, so un-maximizing after a restart returns there.
+    fn window_state_of(&self, window: &Window) -> WindowState {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+        };
+        let (width, height) = match (maximized, self.window_state.or(self.window_state_saved)) {
+            (true, Some(prev)) => (prev.width, prev.height),
+            _ => (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+        };
+        WindowState {
+            width,
+            height,
+            maximized,
+        }
+    }
+
+    fn save_window_state(&mut self) {
+        let Some(state) = self.window_state else {
+            return;
+        };
+        if self.window_state_saved == Some(state) {
+            return;
+        }
+        if state.save().is_ok() {
+            self.window_state_saved = Some(state);
+        }
+    }
+
+    /// Records and saves the window state at once (the window is going away).
+    fn save_window_state_now(&mut self, window: &Window) {
+        self.window_state = Some(self.window_state_of(window));
+        self.save_window_state();
     }
 
     fn sync_braille_state(&mut self, cx: &mut Context<Self>) {
@@ -932,11 +1010,15 @@ impl MailApp {
         }
     }
 
+    /// Keeps the open conversation if it is still in the list; when it is gone, opens
+    /// the first one listed instead. With none open, none is opened.
     fn ensure_valid_selection(&mut self, cx: &mut Context<Self>) {
         let visible = self.visible_thread_indices();
-        if let Some(current) = &self.selected_thread_id
-            && visible.iter().any(|&i| self.store.threads[i].id == *current)
-        {
+        let Some(current) = &self.selected_thread_id else {
+            self.sync_braille_state(cx);
+            return;
+        };
+        if visible.iter().any(|&i| self.store.threads[i].id == *current) {
             self.sync_braille_state(cx);
             return;
         }
@@ -1750,7 +1832,7 @@ impl MailApp {
     fn open_compose(&mut self, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.add_account_open = false;
-        self.settings_open = false;
+        self.close_settings();
         self.compose_open = true;
         self.compose_in_reply_to = None;
         self.compose_references.clear();
@@ -1786,7 +1868,7 @@ impl MailApp {
 
         self.palette_open = false;
         self.add_account_open = false;
-        self.settings_open = false;
+        self.close_settings();
         self.compose_open = true;
         self.compose_account_id = account_id;
         self.compose_to.set_text(to_addr);
@@ -1857,7 +1939,7 @@ impl MailApp {
     ) {
         self.palette_open = false;
         self.add_account_open = false;
-        self.settings_open = false;
+        self.close_settings();
         self.compose_open = true;
         self.compose_account_id = account_id;
         self.compose_to.clear();
@@ -2148,7 +2230,7 @@ impl MailApp {
     fn restore_compose(&mut self, snap: ComposeSnapshot) {
         self.palette_open = false;
         self.add_account_open = false;
-        self.settings_open = false;
+        self.close_settings();
         self.compose_account_id = snap.account_id;
         self.compose_to.set_text(snap.to);
         self.compose_cc.set_text(snap.cc);
@@ -2321,7 +2403,7 @@ impl MailApp {
     fn open_add_account(&mut self, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.compose_open = false;
-        self.settings_open = false;
+        self.close_settings();
         self.add_account_open = true;
         self.add_connecting = false;
         self.add_error = None;
@@ -2592,7 +2674,7 @@ impl MailApp {
         }
         if self.config.accounts.is_empty() && !self.demo_mode {
             self.show_onboarding = true;
-            self.settings_open = false;
+            self.close_settings();
             self.store = MailStore::new(Vec::new(), Vec::new());
             self.fts_hits = None;
             self.selected_thread_id = None;
@@ -2614,35 +2696,6 @@ impl MailApp {
         cx.notify();
     }
 
-    fn open_html_in_browser(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.selected_thread_index() else {
-            self.status_toast = "No conversation selected".to_string();
-            cx.notify();
-            return;
-        };
-        let thread = &self.store.threads[idx];
-        let Some(raw_html) = thread.combined_raw_html() else {
-            self.status_toast = "Selected conversation has no HTML part".to_string();
-            cx.notify();
-            return;
-        };
-
-        match open_sanitized_html_preview(
-            &thread.id,
-            &thread.subject,
-            &raw_html,
-            self.allow_remote_images_once,
-        ) {
-            Ok(path) => {
-                self.status_toast = format!("Opened sanitized HTML: {}", path.display());
-            }
-            Err(err) => {
-                self.status_toast = format!("Failed to launch browser preview: {err}");
-            }
-        }
-        cx.notify();
-    }
-
     fn filtered_palette_commands(&self) -> Vec<&'static PaletteCommand> {
         let q = self.palette_query.as_str().trim().to_lowercase();
         PALETTE_COMMANDS
@@ -2651,42 +2704,171 @@ impl MailApp {
             .collect()
     }
 
-    fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+    fn execute_palette_action(&mut self, command: Command, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.palette_query.clear();
         self.active_input = ActiveInput::None;
-        match action {
-            PaletteAction::Compose => self.open_compose(cx),
-            PaletteAction::CloseThread => self.close_selected_thread(cx),
-            PaletteAction::OpenSettings => self.open_settings(cx),
-            PaletteAction::AddAccount => self.open_add_account(cx),
-            PaletteAction::Sync => self.trigger_sync(cx),
-            PaletteAction::ToggleTheme => self.toggle_theme(cx),
-            PaletteAction::ToggleHtmlReader => {
-                self.config.prefer_html = !self.config.prefer_html;
-                let _ = self.config.save();
+        self.run_command(command, cx);
+    }
+
+    fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        self.compose_open = false;
+        self.add_account_open = false;
+        self.close_settings();
+        self.palette_open = !self.palette_open;
+        self.palette_query.clear();
+        self.palette_index = 0;
+        self.active_input = if self.palette_open {
+            ActiveInput::Palette
+        } else {
+            ActiveInput::None
+        };
+        cx.notify();
+    }
+
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.shortcut_recording = None;
+    }
+
+    /// Closes whichever dialog is open (palette, compose, add account, settings).
+    fn close_dialogs(&mut self, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.compose_open = false;
+        self.add_account_open = false;
+        self.close_settings();
+        self.active_input = ActiveInput::None;
+        cx.notify();
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.palette_open || self.compose_open || self.add_account_open || self.settings_open
+    }
+
+    fn set_filter(&mut self, mode: FilterMode, cx: &mut Context<Self>) {
+        self.filter_mode = mode;
+        self.ensure_valid_selection(cx);
+        cx.notify();
+    }
+
+    fn toggle_prefer_html(&mut self, cx: &mut Context<Self>) {
+        self.config.prefer_html = !self.config.prefer_html;
+        let _ = self.config.save();
+        self.refresh_html_views(cx);
+        cx.notify();
+    }
+
+    /// Runs what a shortcut or palette entry names.
+    fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::CommandPalette => self.toggle_palette(cx),
+            Command::Settings => {
+                if self.settings_open {
+                    self.close_settings();
+                    self.active_input = ActiveInput::None;
+                    cx.notify();
+                } else {
+                    self.open_settings(cx);
+                }
+            }
+            Command::ToggleTheme => self.toggle_theme(cx),
+            Command::Close => {
+                if self.dialog_open() {
+                    self.close_dialogs(cx);
+                } else if !self.show_onboarding {
+                    self.close_selected_thread(cx);
+                }
+            }
+            Command::NextThread => self.move_selection(1, cx),
+            Command::PreviousThread => self.move_selection(-1, cx),
+            Command::Reply => {
+                if self.selected_thread_id.is_some() {
+                    self.focus_quick_reply(cx);
+                }
+            }
+            Command::ReplyAll => self.open_reply_all_compose(cx),
+            Command::Forward => self.open_forward_compose(cx),
+            Command::ForwardAsAttachment => self.open_forward_as_attachment(None, cx),
+            Command::Compose => self.open_compose(cx),
+            Command::Archive => self.archive_selected(cx),
+            Command::Delete => self.delete_selected(cx),
+            Command::ToggleFlag => self.toggle_flag_selected(cx),
+            Command::ToggleUnread => self.toggle_unread_selected(cx),
+            Command::Search => {
+                self.active_input = ActiveInput::Search;
                 cx.notify();
             }
-            PaletteAction::FilterAll => {
-                self.filter_mode = FilterMode::All;
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
-            PaletteAction::FilterUnread => {
-                self.filter_mode = FilterMode::Unread;
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
-            PaletteAction::FilterFlagged => {
-                self.filter_mode = FilterMode::Flagged;
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
-            PaletteAction::ArchiveSelected => self.archive_selected(cx),
-            PaletteAction::FlagSelected => self.toggle_flag_selected(cx),
-            PaletteAction::ToggleUnreadSelected => self.toggle_unread_selected(cx),
-            PaletteAction::OpenHtmlPreview => self.open_html_in_browser(cx),
+            Command::Sync => self.trigger_sync(cx),
+            Command::ToggleHtml => self.toggle_prefer_html(cx),
+            Command::AddAccount => self.open_add_account(cx),
+            Command::FilterAll => self.set_filter(FilterMode::All, cx),
+            Command::FilterUnread => self.set_filter(FilterMode::Unread, cx),
+            Command::FilterFlagged => self.set_filter(FilterMode::Flagged, cx),
         }
+    }
+
+    /// Keycap text for `command`'s current key, for tooltips and menus.
+    fn hint(&self, command: Command) -> Option<SharedString> {
+        self.keymap.hint(command)
+    }
+
+    /// Replaces `command`'s keys, saves them, and rebuilds the keymap.
+    fn set_shortcut_keys(&mut self, command: Command, keys: Vec<KeyBinding>, cx: &mut Context<Self>) {
+        shortcuts::store_bindings(&mut self.config, command, &keys);
+        self.save_shortcut_config(cx);
+    }
+
+    fn save_shortcut_config(&mut self, cx: &mut Context<Self>) {
+        self.keymap = Keymap::from_config(&self.config).0;
+        if let Err(err) = self.config.save() {
+            self.status_toast = format!("Shortcut not saved: {err:#}");
+        }
+        cx.notify();
+    }
+
+    /// Settings → Shortcuts captured `ks` for the command being recorded.
+    fn record_shortcut(&mut self, command: Command, ks: &gpui::Keystroke, cx: &mut Context<Self>) {
+        if ks.key == "escape" {
+            self.shortcut_recording = None;
+            cx.notify();
+            return;
+        }
+        // Wait for the real key when only a modifier went down.
+        let Some(binding) = KeyBinding::from_keystroke(ks) else {
+            return;
+        };
+        self.shortcut_recording = None;
+        let mut moved_from = None;
+        if let Some(owner) = self.keymap.owner_of(&binding, command) {
+            let rest: Vec<KeyBinding> = self
+                .keymap
+                .bindings(owner)
+                .iter()
+                .filter(|b| **b != binding)
+                .cloned()
+                .collect();
+            shortcuts::store_bindings(&mut self.config, owner, &rest);
+            moved_from = Some(owner);
+        }
+        let mut keys = self.keymap.bindings(command).to_vec();
+        if !keys.contains(&binding) {
+            keys.push(binding.clone());
+        }
+        self.status_toast = match moved_from {
+            Some(owner) => format!(
+                "{} now runs {} (removed from {})",
+                binding.display(),
+                command.label(),
+                owner.label()
+            ),
+            None => format!("{} now runs {}", binding.display(), command.label()),
+        };
+        if !self.keymap.is_active(&binding) {
+            self.status_toast
+                .push_str(" · single-key shortcuts are off, so it will not fire until they are on");
+        }
+        self.set_shortcut_keys(command, keys, cx);
     }
 
     fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
@@ -2755,72 +2937,36 @@ impl MailApp {
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
         let key = ks.key.as_str();
 
+        // Settings → Shortcuts is waiting for a key: it takes this one, whatever it is.
+        if let Some(command) = self.shortcut_recording {
+            if self.settings_open && self.settings_tab == SettingsTab::Shortcuts {
+                self.record_shortcut(command, ks, cx);
+                return;
+            }
+            self.shortcut_recording = None;
+        }
+
         // An open context menu is modal and takes every key.
         if self.context_menu.is_some() {
             self.context_menu_key(ks, cx);
             return;
         }
 
-        // Global shortcuts
-        if ctrl_or_cmd && key == "k" && !self.show_onboarding {
-            self.compose_open = false;
-            self.add_account_open = false;
-            self.settings_open = false;
-            self.palette_open = !self.palette_open;
-            self.palette_query.clear();
-            self.palette_index = 0;
-            self.active_input = if self.palette_open {
-                ActiveInput::Palette
-            } else {
-                ActiveInput::None
-            };
-            cx.notify();
-            return;
-        }
-        if ctrl_or_cmd && key == "t" {
-            self.toggle_theme(cx);
-            return;
-        }
-        if ctrl_or_cmd && key == "," && !self.show_onboarding {
-            if self.settings_open {
-                self.settings_open = false;
-                self.active_input = ActiveInput::None;
-                cx.notify();
-            } else {
-                self.open_settings(cx);
+        // Shortcuts that work anywhere, over dialogs too. Single keys among them are
+        // skipped while a text field has focus.
+        let typing = self.active_input != ActiveInput::None;
+        if let Some(command) = self.keymap.lookup(ks, Scope::Global, typing) {
+            let blocked = self.show_onboarding
+                && matches!(command, Command::CommandPalette | Command::Settings);
+            if !blocked {
+                self.run_command(command, cx);
+                return;
             }
-            return;
-        }
-        if ctrl_or_cmd && key == "w" {
-            if self.palette_open {
-                self.palette_open = false;
-                self.palette_query.clear();
-                self.active_input = ActiveInput::None;
-                cx.notify();
-            } else if self.compose_open {
-                self.compose_open = false;
-                self.active_input = ActiveInput::None;
-                cx.notify();
-            } else if self.add_account_open {
-                self.add_account_open = false;
-                self.active_input = ActiveInput::None;
-                cx.notify();
-            } else if self.settings_open {
-                self.settings_open = false;
-                self.active_input = ActiveInput::None;
-                cx.notify();
-            } else if !self.show_onboarding {
-                self.close_selected_thread(cx);
-            }
-            return;
         }
         if ctrl_or_cmd
             && key == "c"
             && self.active_input == ActiveInput::None
-            && !self.palette_open
-            && !self.compose_open
-            && !self.add_account_open
-            && !self.settings_open
+            && !self.dialog_open()
             && !self.show_onboarding
         {
             for view in self.html_views.values() {
@@ -2853,19 +2999,9 @@ impl MailApp {
 
         // Escape always unwinds overlays / active inputs / selection
         if key == "escape" {
-            if self.palette_open {
-                self.palette_open = false;
-                self.palette_query.clear();
-                self.active_input = ActiveInput::None;
-            } else if self.compose_open {
-                self.compose_open = false;
-                self.active_input = ActiveInput::None;
-            } else if self.add_account_open {
-                self.add_account_open = false;
-                self.active_input = ActiveInput::None;
-            } else if self.settings_open {
-                self.settings_open = false;
-                self.active_input = ActiveInput::None;
+            if self.dialog_open() {
+                self.close_dialogs(cx);
+                return;
             } else if self.active_input != ActiveInput::None && !self.show_onboarding {
                 self.active_input = ActiveInput::None;
             } else if !self.show_onboarding {
@@ -2895,8 +3031,8 @@ impl MailApp {
                     }
                     "enter" => {
                         if let Some(cmd) = cmds.get(self.palette_index) {
-                            let action = cmd.action;
-                            self.execute_palette_action(action, cx);
+                            let command = cmd.command;
+                            self.execute_palette_action(command, cx);
                         }
                         return;
                     }
@@ -3009,61 +3145,12 @@ impl MailApp {
             return;
         }
 
-        if self.show_onboarding {
+        // Everything below acts on the mail list, which dialogs cover.
+        if self.show_onboarding || self.dialog_open() {
             return;
         }
-
-        // Single-key triage shortcuts. Ctrl/Alt/Super combos are never triage keys (Ctrl+E
-        // must not archive, Ctrl+C with nothing selected must not compose); Shift combos
-        // (Shift+A, Shift+R, #) are.
-        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
-            return;
-        }
-        let char_val = ks.key_char.as_deref();
-        match (key, char_val) {
-            ("j", _) | ("down", _) => self.move_selection(1, cx),
-            ("k", _) | ("up", _) => self.move_selection(-1, cx),
-            ("e", _) => self.archive_selected(cx),
-            ("delete", _) | (_, Some("#")) => self.delete_selected(cx),
-            ("s", _) => self.toggle_flag_selected(cx),
-            ("u", _) => self.toggle_unread_selected(cx),
-            ("a", _) if ks.modifiers.shift => self.open_reply_all_compose(cx),
-            ("r", _) if ks.modifiers.shift => self.trigger_sync(cx),
-            ("r", _) => {
-                if self.selected_thread_id.is_some() {
-                    self.focus_quick_reply(cx);
-                }
-            }
-            ("f", _) if ks.modifiers.shift => self.open_forward_as_attachment(None, cx),
-            ("f", _) => self.open_forward_compose(cx),
-            ("c", _) => self.open_compose(cx),
-            ("a", _) => self.open_add_account(cx),
-            ("v", _) => {
-                self.config.prefer_html = !self.config.prefer_html;
-                let _ = self.config.save();
-                cx.notify();
-            }
-            ("h", _) => self.open_html_in_browser(cx),
-            ("/", _) | (_, Some("/")) => {
-                self.active_input = ActiveInput::Search;
-                cx.notify();
-            }
-            ("1", _) => {
-                self.filter_mode = FilterMode::All;
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
-            ("2", _) => {
-                self.filter_mode = FilterMode::Unread;
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
-            ("3", _) => {
-                self.filter_mode = FilterMode::Flagged;
-                self.ensure_valid_selection(cx);
-                cx.notify();
-            }
-            _ => {}
+        if let Some(command) = self.keymap.lookup(ks, Scope::List, false) {
+            self.run_command(command, cx);
         }
     }
 
@@ -3071,11 +3158,14 @@ impl MailApp {
         &self,
         theme: &FilamentTheme,
         is_maximized: bool,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = theme.hover;
-        let close_hover_bg = theme.sig;
+        // The close button turns the usual window-manager red, in both themes.
+        let close_hover_bg = rgb(CLOSE_HOVER_BG);
+        let close_pressed_bg = rgb(CLOSE_PRESSED_BG);
         let line_col = theme.ink;
-        let close_hover_fg = theme.on_sig;
+        let close_hover_fg: gpui::Hsla = rgb(0xffffff).into();
 
         let min_btn = div()
             .id("win-min")
@@ -3149,10 +3239,12 @@ impl MailApp {
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(close_hover_bg))
-            .on_click(|_, window, cx| {
+            .active(move |s| s.bg(close_pressed_bg))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.save_window_state_now(window);
                 window.remove_window();
                 cx.quit();
-            })
+            }))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -3301,7 +3393,7 @@ impl MailApp {
                         ButtonVariant::Secondary,
                         theme,
                     )
-                    .tooltip(fl_tooltip("Command palette", Some("Ctrl+K"), theme))
+                    .tooltip(fl_tooltip("Command palette", self.hint(Command::CommandPalette), theme))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.palette_open = true;
                         this.palette_query.clear();
@@ -3319,7 +3411,7 @@ impl MailApp {
                         ButtonVariant::Ghost,
                         theme,
                     )
-                    .tooltip(fl_tooltip("Settings", Some("Ctrl+,"), theme))
+                    .tooltip(fl_tooltip("Settings", self.hint(Command::Settings), theme))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 );
         } else {
@@ -3336,13 +3428,14 @@ impl MailApp {
                     ButtonVariant::Ghost,
                     theme,
                 )
-                .tooltip(fl_tooltip("Toggle theme", Some("Ctrl+T"), theme))
+                .tooltip(fl_tooltip("Toggle theme", self.hint(Command::ToggleTheme), theme))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
             );
         }
 
         if is_csd {
-            right_cluster = right_cluster.child(self.render_window_controls(theme, is_maximized));
+            right_cluster =
+                right_cluster.child(self.render_window_controls(theme, is_maximized, cx));
         }
 
         let mut left_cluster = div()
@@ -3373,7 +3466,7 @@ impl MailApp {
 
         div()
             .id("filament-titlebar")
-            .h(px(44.0))
+            .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .bg(theme.surf)
             .border_b_1()
@@ -3399,6 +3492,346 @@ impl MailApp {
             .child(left_cluster)
             .child(div().flex_1().h_full())
             .child(right_cluster)
+    }
+
+    /// Settings → Shortcuts: the single-key switch and every command's keys, which
+    /// can be removed, added by pressing them, or reset.
+    fn render_shortcut_settings(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let single_on = self.keymap.single_key_enabled();
+        let mut col = div().flex().flex_col();
+
+        col = col.child(
+            div()
+                .pb(px(12.0))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Single-key shortcuts"),
+                        )
+                        .child(div().text_color(theme.mute).text_size(px(12.0)).child(
+                            "Letter, number and symbol keys (J, E, #, /) act on the mail list. \
+                             Turn off so a stray keypress does nothing; Ctrl shortcuts, arrows \
+                             and Delete keep working.",
+                        )),
+                )
+                .child(
+                    fl_button(
+                        "set-single-key",
+                        if single_on { "On" } else { "Off" },
+                        None,
+                        if single_on {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.single_key_shortcuts = !this.config.single_key_shortcuts;
+                        this.save_shortcut_config(cx);
+                    })),
+                ),
+        );
+
+        for (scope, heading) in [
+            (Scope::Global, "Anywhere"),
+            (Scope::List, "Mail list (no dialog open, not typing)"),
+        ] {
+            col = col.child(
+                div()
+                    .pt(px(16.0))
+                    .pb(px(4.0))
+                    .text_color(theme.mute)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(heading),
+            );
+            for command in Command::ALL.into_iter().filter(|c| c.scope() == scope) {
+                col = col.child(self.render_shortcut_row(command, theme, cx));
+            }
+        }
+
+        let all_default = self.keymap.all_default();
+        col = col.child(
+            div()
+                .pt(px(16.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.mute)
+                        .text_size(px(12.0))
+                        .child("Changes are saved under [shortcuts] in config.toml."),
+                )
+                .child(
+                    fl_button(
+                        "set-shortcuts-reset-all",
+                        "Reset all",
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .when(all_default, |b| b.opacity(0.5).cursor_default())
+                    .when(!all_default, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.config.shortcuts.clear();
+                            this.shortcut_recording = None;
+                            this.status_toast = "Shortcuts reset to defaults".to_string();
+                            this.save_shortcut_config(cx);
+                        }))
+                    }),
+                ),
+        );
+        col.into_any_element()
+    }
+
+    fn render_shortcut_row(
+        &self,
+        command: Command,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = command.id();
+        let bindings = self.keymap.bindings(command);
+        let recording = self.shortcut_recording == Some(command);
+        let mut keys = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap(px(6.0));
+
+        if bindings.is_empty() && !recording {
+            keys = keys.child(div().text_color(theme.mute).text_size(px(12.0)).child("None"));
+        }
+        for (ix, binding) in bindings.iter().enumerate() {
+            let active = self.keymap.is_active(binding);
+            let remaining: Vec<KeyBinding> = bindings
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != ix)
+                .map(|(_, b)| b.clone())
+                .collect();
+            let remove_label = format!("Remove {}", binding.display());
+            keys = keys.child(
+                div()
+                    .h(px(24.0))
+                    .pl(px(7.0))
+                    .pr(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(theme.line)
+                    .text_size(px(12.0))
+                    .text_color(if active { theme.ink } else { theme.mute })
+                    .child(binding.display())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sc-rm-{id}-{ix}")))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .tooltip(fl_tooltip(remove_label, None, theme))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.shortcut_recording = None;
+                                this.set_shortcut_keys(command, remaining.clone(), cx);
+                            }))
+                            .child(fl_icon(Icon::Close, 10.0, theme.mute)),
+                    ),
+            );
+        }
+
+        if recording {
+            keys = keys.child(
+                div()
+                    .id(SharedString::from(format!("sc-rec-{id}")))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(theme.sig)
+                    .text_color(theme.sig)
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shortcut_recording = None;
+                        cx.notify();
+                    }))
+                    .child("Press a key… (Esc cancels)"),
+            );
+        } else {
+            keys = keys.child(
+                fl_button(
+                    SharedString::from(format!("sc-add-{id}")),
+                    "Add",
+                    None,
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .h(px(24.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shortcut_recording = Some(command);
+                    this.active_input = ActiveInput::None;
+                    cx.notify();
+                })),
+            );
+        }
+        if !self.keymap.is_default(command) {
+            let defaults: Vec<KeyBinding> = command
+                .default_bindings()
+                .iter()
+                .filter_map(|k| KeyBinding::parse(k))
+                .collect();
+            keys = keys.child(
+                fl_button(
+                    SharedString::from(format!("sc-reset-{id}")),
+                    "Reset",
+                    None,
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .h(px(24.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shortcut_recording = None;
+                    this.set_shortcut_keys(command, defaults.clone(), cx);
+                })),
+            );
+        }
+
+        div()
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme.ink)
+                    .text_size(px(13.0))
+                    .child(command.label()),
+            )
+            .child(div().flex_1().min_w_0().child(keys))
+    }
+
+    /// The full-window layer a dialog sits on. It dims the app and occludes it, so
+    /// pointer hover, clicks and scrolling never reach the list or reader underneath;
+    /// a click outside the dialog closes it. With client-side decorations the
+    /// title-bar strip still moves the window and the window buttons still work.
+    fn render_dialog_layer(
+        &self,
+        id: &'static str,
+        top_aligned: bool,
+        card: AnyElement,
+        theme: &FilamentTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut layer = div()
+            .id(SharedString::from(format!("{id}-overlay")))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .map(|d| {
+                if top_aligned {
+                    d.items_start().pt(px(96.0))
+                } else {
+                    d.items_center()
+                }
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-backdrop")))
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.close_dialogs(cx)),
+                    ),
+            );
+
+        if matches!(window.window_decorations(), Decorations::Client { .. }) {
+            layer = layer.child(
+                div()
+                    .id(SharedString::from(format!("{id}-titlebar")))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(TITLEBAR_HEIGHT))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .on_mouse_down(MouseButton::Left, |e, window, cx| {
+                        cx.stop_propagation();
+                        if e.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                        cx.stop_propagation();
+                        window.show_window_menu(e.position);
+                    })
+                    .child(
+                        div()
+                            .h_full()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_window_controls(
+                                theme,
+                                window.is_maximized(),
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        layer
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-card-wrap")))
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(card),
+            )
+            .into_any_element()
     }
 
     /// The server mailboxes behind a folder selection, as (account, mailbox, role),
@@ -3879,7 +4312,7 @@ impl MailApp {
                         )
                         .w_full()
                         .h(px(34.0))
-                        .tooltip(fl_tooltip("Compose new message", Some("C"), theme))
+                        .tooltip(fl_tooltip("Compose new message", self.hint(Command::Compose), theme))
                         .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx))),
                     ),
             )
@@ -3958,7 +4391,10 @@ impl MailApp {
                     )),
             )
             .child(if self.search_query.is_empty() {
-                fl_kbd("/", theme).into_any_element()
+                match self.hint(Command::Search) {
+                    Some(key) => fl_kbd(key, theme).into_any_element(),
+                    None => div().into_any_element(),
+                }
             } else {
                 fl_button("btn-clear-search", "Clear", None, ButtonVariant::Ghost, theme)
                     .h(px(24.0))
@@ -4348,6 +4784,30 @@ impl MailApp {
         div().pb(px(16.0)).child(card)
     }
 
+    /// Keycaps under "Pick a thread": navigation, compose, close, palette, each
+    /// with its current key. Commands without one are left out.
+    fn empty_state_keycaps(&self, theme: &FilamentTheme) -> Vec<gpui::Div> {
+        let mut caps = Vec::new();
+        match (
+            self.hint(Command::NextThread),
+            self.hint(Command::PreviousThread),
+        ) {
+            (Some(next), Some(prev)) => caps.push(fl_kbd(format!("{next} / {prev}"), theme)),
+            (Some(key), None) | (None, Some(key)) => caps.push(fl_kbd(key, theme)),
+            (None, None) => {}
+        }
+        for (command, what) in [
+            (Command::Compose, "compose"),
+            (Command::Close, "close"),
+            (Command::CommandPalette, "commands"),
+        ] {
+            if let Some(key) = self.hint(command) {
+                caps.push(fl_kbd(format!("{key} {what}"), theme));
+            }
+        }
+        caps
+    }
+
     fn render_message_header(
         &self,
         msg: &Message,
@@ -4698,10 +5158,7 @@ impl MailApp {
                                         .flex_wrap()
                                         .gap(px(8.0))
                                         .pt(px(4.0))
-                                        .child(fl_kbd("j / k", theme))
-                                        .child(fl_kbd("c compose", theme))
-                                        .child(fl_kbd("Ctrl+W close", theme))
-                                        .child(fl_kbd("Ctrl+K", theme)),
+                                        .children(self.empty_state_keycaps(theme)),
                                 ),
                         ),
                 )
@@ -4726,7 +5183,7 @@ impl MailApp {
                     "act-reply",
                     Icon::Reply,
                     "Reply",
-                    Some("R"),
+                    self.hint(Command::Reply),
                     ButtonVariant::Primary,
                     None,
                     theme,
@@ -4738,7 +5195,7 @@ impl MailApp {
                     "act-reply-all",
                     Icon::ReplyAll,
                     "Reply All",
-                    Some("Shift+A"),
+                    self.hint(Command::ReplyAll),
                     ButtonVariant::Secondary,
                     None,
                     theme,
@@ -4758,7 +5215,7 @@ impl MailApp {
                     None,
                     theme,
                 )
-                .when(!menu_open, |b| b.tooltip(fl_tooltip("Forward", Some("F"), theme)))
+                .when(!menu_open, |b| b.tooltip(fl_tooltip("Forward", self.hint(Command::Forward), theme)))
                 .on_click(cx.listener(|this, _, _, cx| this.open_forward_compose(cx)))
                 .context_menu(ContextTarget::ForwardButton, cx)
             })
@@ -4767,7 +5224,7 @@ impl MailApp {
                     "act-archive",
                     Icon::Archive,
                     "Archive",
-                    Some("E"),
+                    self.hint(Command::Archive),
                     ButtonVariant::Secondary,
                     None,
                     theme,
@@ -4783,7 +5240,7 @@ impl MailApp {
                         Icon::Flag
                     },
                     if thread.flagged { "Unflag" } else { "Flag" },
-                    Some("S"),
+                    self.hint(Command::ToggleFlag),
                     ButtonVariant::Secondary,
                     thread.flagged.then_some(theme.sig),
                     theme,
@@ -4803,7 +5260,7 @@ impl MailApp {
                     } else {
                         "Mark unread"
                     },
-                    Some("U"),
+                    self.hint(Command::ToggleUnread),
                     ButtonVariant::Secondary,
                     None,
                     theme,
@@ -4826,29 +5283,12 @@ impl MailApp {
                         } else {
                             "View: Plain (switch to HTML)"
                         },
-                        Some("V"),
+                        self.hint(Command::ToggleHtml),
                         ButtonVariant::Secondary,
                         None,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.prefer_html = !this.config.prefer_html;
-                        let _ = this.config.save();
-                        this.refresh_html_views(cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    fl_icon_button(
-                        "act-html",
-                        Icon::ExternalLink,
-                        "Open in browser",
-                        Some("H"),
-                        ButtonVariant::Secondary,
-                        None,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_prefer_html(cx))),
                 );
         }
 
@@ -4857,7 +5297,7 @@ impl MailApp {
                 "act-delete",
                 Icon::Trash,
                 "Delete",
-                Some("#"),
+                self.hint(Command::Delete),
                 ButtonVariant::Secondary,
                 Some(theme.sig),
                 theme,
@@ -4899,7 +5339,7 @@ impl MailApp {
                                     "act-close-thread",
                                     Icon::Close,
                                     "Close",
-                                    Some("Ctrl+W"),
+                                    self.hint(Command::Close),
                                     ButtonVariant::Ghost,
                                     None,
                                     theme,
@@ -4952,18 +5392,6 @@ impl MailApp {
                         this.status_toast = "Loading remote images for this thread…".to_string();
                         cx.notify();
                     })),
-                )
-                .child(
-                    fl_button_with_icon(
-                        "btn-preview-html-notice",
-                        Icon::ExternalLink,
-                        "Browser",
-                        None,
-                        ButtonVariant::Ghost,
-                        theme,
-                    )
-                    .tooltip(fl_tooltip("Open in browser", Some("H"), theme))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_html_in_browser(cx))),
                 )
                 .into_any_element();
 
@@ -5096,7 +5524,7 @@ impl MailApp {
                                         "btn-send-reply",
                                         Icon::Send,
                                         "Send reply",
-                                        Some("Ctrl+Enter"),
+                                        Some("Ctrl+Enter".into()),
                                         ButtonVariant::Primary,
                                         theme,
                                     )
@@ -5142,7 +5570,9 @@ impl MailApp {
                                     reply_line
                                 }),
                         )
-                        .when(reply_blank, |row| row.child(fl_kbd("R", theme)))
+                        .when(reply_blank, |row| {
+                            row.children(self.hint(Command::Reply).map(|key| fl_kbd(key, theme)))
+                        })
                 )
                 .into_any_element()
         };
@@ -5561,7 +5991,7 @@ impl MailApp {
                         fl_button(
                             "btn-onboard-connect",
                             connect_label,
-                            Some("Ctrl+Enter"),
+                            Some("Ctrl+Enter".into()),
                             ButtonVariant::Signal,
                             theme,
                         )
@@ -5610,7 +6040,7 @@ impl MailApp {
         } else {
             for (idx, cmd) in cmds.iter().enumerate() {
                 let selected = idx == self.palette_index;
-                let action = cmd.action;
+                let command = cmd.command;
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("pal-{idx}")))
@@ -5628,7 +6058,7 @@ impl MailApp {
                         .cursor_pointer()
                         .when(!selected, |row| row.hover(move |s| s.bg(hover_bg)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.execute_palette_action(action, cx);
+                            this.execute_palette_action(command, cx);
                         }))
                         .child(
                             div()
@@ -5649,7 +6079,7 @@ impl MailApp {
                                         .child(cmd.label),
                                 ),
                         )
-                        .child(fl_kbd(cmd.shortcut, theme)),
+                        .children(self.hint(cmd.command).map(|key| fl_kbd(key, theme))),
                 );
             }
         }
@@ -5698,31 +6128,7 @@ impl MailApp {
                 list,
             ));
 
-        div()
-            .id("palette-overlay")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(96.0))
-            .child(
-                div()
-                    .id("palette-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.scrim)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.palette_open = false;
-                            this.active_input = ActiveInput::None;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(palette_card)
-            .into_any_element()
+        palette_card.into_any_element()
     }
 
     fn render_compose_modal(
@@ -6191,7 +6597,7 @@ impl MailApp {
                                 fl_button(
                                     "btn-compose-cancel",
                                     "Cancel",
-                                    Some("Esc"),
+                                    Some("Esc".into()),
                                     ButtonVariant::Secondary,
                                     theme,
                                 )
@@ -6206,7 +6612,7 @@ impl MailApp {
                                     "btn-compose-send",
                                     Icon::Send,
                                     "Send",
-                                    Some("Ctrl+Enter"),
+                                    Some("Ctrl+Enter".into()),
                                     ButtonVariant::Signal,
                                     theme,
                                 )
@@ -6215,36 +6621,7 @@ impl MailApp {
                     ),
             );
 
-        div()
-            .id("compose-overlay")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id("compose-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.scrim)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.compose_open = false;
-                            this.active_input = ActiveInput::None;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("compose-card-wrap")
-                    .relative()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(panel),
-            )
-            .into_any_element()
+        panel.into_any_element()
     }
 
     fn render_add_account_modal(
@@ -6313,7 +6690,7 @@ impl MailApp {
                         fl_button(
                             "btn-add-cancel",
                             "Cancel",
-                            Some("Esc"),
+                            Some("Esc".into()),
                             ButtonVariant::Secondary,
                             theme,
                         )
@@ -6327,7 +6704,7 @@ impl MailApp {
                         fl_button(
                             "btn-add-submit",
                             connect_label,
-                            Some("Ctrl+Enter"),
+                            Some("Ctrl+Enter".into()),
                             ButtonVariant::Signal,
                             theme,
                         )
@@ -6335,36 +6712,7 @@ impl MailApp {
                     ),
             );
 
-        div()
-            .id("add-account-overlay")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id("add-account-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.scrim)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.add_account_open = false;
-                            this.active_input = ActiveInput::None;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("add-account-card-wrap")
-                    .relative()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(panel),
-            )
-            .into_any_element()
+        panel.into_any_element()
     }
 
     fn render_settings_modal(
@@ -6399,6 +6747,7 @@ impl MailApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_tab = tab;
+                        this.shortcut_recording = None;
                         cx.notify();
                     }))
                     .child(tab.label()),
@@ -6612,7 +6961,7 @@ impl MailApp {
                                         fl_button(
                                             "set-name-save",
                                             "Save",
-                                            Some("Enter"),
+                                            Some("Enter".into()),
                                             ButtonVariant::Primary,
                                             theme,
                                         )
@@ -6696,7 +7045,7 @@ impl MailApp {
                             ButtonVariant::Secondary,
                             theme,
                         )
-                        .tooltip(fl_tooltip("Toggle theme", Some("Ctrl+T"), theme))
+                        .tooltip(fl_tooltip("Toggle theme", self.hint(Command::ToggleTheme), theme))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
                         .into_any_element(),
                     ))
@@ -6741,7 +7090,7 @@ impl MailApp {
                         } else {
                             "Plain text"
                         },
-                        Some("V"),
+                        self.hint(Command::ToggleHtml),
                         ButtonVariant::Secondary,
                         theme,
                     )
@@ -6775,6 +7124,7 @@ impl MailApp {
                     .into_any_element(),
                 ))
                 .into_any_element(),
+            SettingsTab::Shortcuts => self.render_shortcut_settings(theme, cx),
             SettingsTab::Sync => {
                 let mut limit_btns = div().flex().flex_row().gap(px(6.0));
                 for lim in [25usize, 50, 100] {
@@ -6893,45 +7243,16 @@ impl MailApp {
                     .items_center()
                     .justify_end()
                     .child(
-                        fl_button("btn-settings-done", "Done", Some("Esc"), ButtonVariant::Primary, theme)
+                        fl_button("btn-settings-done", "Done", Some("Esc".into()), ButtonVariant::Primary, theme)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = false;
+                                this.close_settings();
                                 this.active_input = ActiveInput::None;
                                 cx.notify();
                             })),
                     ),
             );
 
-        div()
-            .id("settings-overlay")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id("settings-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.scrim)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_open = false;
-                            this.active_input = ActiveInput::None;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("settings-card-wrap")
-                    .relative()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(panel),
-            )
-            .into_any_element()
+        panel.into_any_element()
     }
 }
 
@@ -7038,14 +7359,20 @@ impl Render for MailApp {
             .child(self.render_top_bar(&theme, visible.len(), window, cx))
             .child(body_area);
 
-        if self.palette_open {
-            app_frame = app_frame.child(self.render_command_palette(&theme, viewport_h, cx));
+        let dialog = if self.palette_open {
+            Some(("palette", true, self.render_command_palette(&theme, viewport_h, cx)))
         } else if self.compose_open {
-            app_frame = app_frame.child(self.render_compose_modal(&theme, viewport_h, cx));
+            Some(("compose", false, self.render_compose_modal(&theme, viewport_h, cx)))
         } else if self.add_account_open {
-            app_frame = app_frame.child(self.render_add_account_modal(&theme, viewport_h, cx));
+            Some(("add-account", false, self.render_add_account_modal(&theme, viewport_h, cx)))
         } else if self.settings_open {
-            app_frame = app_frame.child(self.render_settings_modal(&theme, viewport_h, cx));
+            Some(("settings", false, self.render_settings_modal(&theme, viewport_h, cx)))
+        } else {
+            None
+        };
+        if let Some((id, top_aligned, card)) = dialog {
+            app_frame =
+                app_frame.child(self.render_dialog_layer(id, top_aligned, card, &theme, window, cx));
         }
         if let Some(menu) = self.render_context_menu(&theme, cx) {
             app_frame = app_frame.child(menu);

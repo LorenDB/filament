@@ -192,7 +192,7 @@ fn button_variant_colors(variant: ButtonVariant, theme: &FilamentTheme) -> (Hsla
 
 struct FlTooltip {
     label: SharedString,
-    kbd: Option<&'static str>,
+    kbd: Option<SharedString>,
     theme: FilamentTheme,
 }
 
@@ -214,7 +214,7 @@ impl Render for FlTooltip {
             .whitespace_nowrap()
             .child(self.label.clone());
 
-        if let Some(kbd) = self.kbd {
+        if let Some(kbd) = self.kbd.clone() {
             tip = tip.child(fl_kbd(kbd, &self.theme));
         }
 
@@ -225,13 +225,14 @@ impl Render for FlTooltip {
 /// Builds a Filament-themed tooltip view showing an action label and optional keyboard shortcut.
 pub fn fl_tooltip(
     label: impl Into<SharedString>,
-    kbd: Option<&'static str>,
+    kbd: Option<SharedString>,
     theme: &FilamentTheme,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let label = label.into();
     let theme = *theme;
     move |_window: &mut Window, cx: &mut App| {
         let label = label.clone();
+        let kbd = kbd.clone();
         cx.new(move |_| FlTooltip { label, kbd, theme }).into()
     }
 }
@@ -239,7 +240,7 @@ pub fn fl_tooltip(
 pub fn fl_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
-    kbd_hint: Option<&'static str>,
+    kbd_hint: Option<SharedString>,
     variant: ButtonVariant,
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
@@ -251,7 +252,7 @@ pub fn fl_button_with_icon(
     id: impl Into<gpui::ElementId>,
     icon: Icon,
     label: impl Into<SharedString>,
-    kbd_hint: Option<&'static str>,
+    kbd_hint: Option<SharedString>,
     variant: ButtonVariant,
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
@@ -271,7 +272,7 @@ pub fn fl_icon_button(
     id: impl Into<gpui::ElementId>,
     icon: Icon,
     tooltip_label: impl Into<SharedString>,
-    tooltip_kbd: Option<&'static str>,
+    tooltip_kbd: Option<SharedString>,
     variant: ButtonVariant,
     icon_color: Option<Hsla>,
     theme: &FilamentTheme,
@@ -315,7 +316,7 @@ pub fn fl_button_with_leading(
     id: impl Into<gpui::ElementId>,
     leading: Option<AnyElement>,
     label: impl Into<SharedString>,
-    kbd_hint: Option<&'static str>,
+    kbd_hint: Option<SharedString>,
     variant: ButtonVariant,
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
