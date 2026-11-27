@@ -7,6 +7,7 @@ pub mod mock;
 pub mod model;
 pub mod oauth;
 pub mod provider;
+pub mod report;
 pub mod secrets;
 pub mod storage;
 pub mod sync_state;

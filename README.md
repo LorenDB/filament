@@ -9,7 +9,8 @@ filamentmail/
 └── crates/
     ├── mail-core/      # Provider-agnostic mail models, config, HTML preview sanitizer, MailProvider trait
     ├── filament-ui/    # Filament tokens (dark/light), BrailleField & instruments, GPUI components
-    └── filament-app/   # 3-pane mail client shell, triage keybindings, CommandPalette, Compose modal
+    ├── filament-app/   # 3-pane mail client shell, triage keybindings, CommandPalette, Compose modal
+    └── filament-mcp/   # Read-only MCP server over the local cache, for agents debugging the app
 ```
 
 - **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (Purelymail, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, customizable keyboard shortcuts, and dark/light theme switching.
@@ -113,6 +114,41 @@ delete = []            # no shortcut
 ```
 
 The window's size and maximized state are restored on the next launch (`~/.local/state/filamentmail/window.toml`).
+
+---
+
+## Reporting a Problem with a Message
+
+Right-click a message in the reading pane and choose **Export for bug report** (also in the command palette, and bindable under `export_bug_report`). Filament writes a folder under `~/.local/state/filamentmail/reports/` and copies its path to the clipboard, so you can paste it into an issue or give it to an agent:
+
+| File | Contents |
+|---|---|
+| `README.md` | Account, mailbox, UID, Message-ID and thread, and whether the cache still matches what this build parses |
+| `message.eml` | The full source, fetched read-only from the server (the message stays unread) |
+| `structure.txt` | The MIME tree, with the role mail-parser gave each part |
+| `cache.json` / `cache.html` | What the local cache holds: the row, attachment parts, other copies, the thread, mailbox sync state |
+| `reparsed.json` | `message.eml` parsed by this build, in the same shape as the cached message |
+
+The folder is readable only by you. It holds the email itself but no passwords or tokens. When the server can't be reached, the export still saves the cached data and says why the source is missing.
+
+### MCP server
+
+`filament-mcp` gives an agent read-only access to the same cache over the [Model Context Protocol](https://modelcontextprotocol.io) (stdio). Build it and register it with Claude Code:
+
+```bash
+cargo build --release -p filament-mcp
+claude mcp add filament-mail -- "$PWD/target/release/filament-mcp"
+```
+
+| Tool | Does |
+|---|---|
+| `list_accounts`, `list_mailboxes` | Accounts (no secrets), mailboxes with counts, UID ranges, UIDVALIDITY |
+| `search_messages` | Full-text and field filters over the cache; returns row ids |
+| `get_message`, `get_thread` | A cached message (optionally with its HTML), or a conversation with its threading headers |
+| `get_message_source` | The raw source from IMAP (EXAMINE + `BODY.PEEK[]`) with its MIME tree |
+| `export_message` | Writes the same bug-report folder as the app and returns its path |
+
+The server opens the database read-only and never runs migrations, so it's safe while the app is open. No tool sends, moves, deletes or flags mail. Pass `--offline` to stop it from contacting mail servers. `--db`, `--config` and `--reports-dir` point it somewhere other than the app's paths. Anything an agent reads this way is third-party email, and the server's instructions tell the agent to treat it as data, not instructions.
 
 ---
 

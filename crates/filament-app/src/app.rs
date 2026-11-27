@@ -151,6 +151,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
         label: "Toggle unread on selected conversation",
         command: Command::ToggleUnread,
     },
+    PaletteCommand {
+        label: "Export message for bug report",
+        command: Command::ExportBugReport,
+    },
 ];
 
 /// Fits "⠋ Syncing" at the 13px label size with room for font fallback differences.
@@ -351,6 +355,15 @@ fn validate_compose(to: &str, cc: &str, bcc: &str, body: &str) -> Result<(), Com
 /// "1 thread", "6 threads".
 fn thread_count_label(count: usize) -> String {
     format!("{count} thread{}", if count == 1 { "" } else { "s" })
+}
+
+/// `path` with the home directory shown as `~`, for status messages.
+fn home_relative(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
 }
 
 /// Pane widths and top-bar mode for one window width.
@@ -2898,6 +2911,81 @@ impl MailApp {
         .detach();
     }
 
+    /// Saves a bug-report bundle for a message: `message_id` (a message row id), or
+    /// else the newest message of the open conversation. The bundle holds the source,
+    /// fetched read-only from the server, and what the cache holds (see
+    /// `mail_core::report`). Its folder path goes to the clipboard, ready to paste into
+    /// an issue or hand to an agent.
+    fn export_bug_report(&mut self, message_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_thread_index() else {
+            self.set_status("Open a conversation to export one of its messages");
+            cx.notify();
+            return;
+        };
+        let thread = &self.store.threads[idx];
+        let msg = match &message_id {
+            Some(id) => thread.messages.iter().find(|m| m.id == *id),
+            None => thread.messages.last(),
+        };
+        let Some(msg) = msg else {
+            return;
+        };
+        if self.demo_mode {
+            self.set_status("Demo messages are not in the mail cache, so they cannot be exported");
+            cx.notify();
+            return;
+        }
+        let row_id = msg.id.clone();
+        let cfg = self
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == thread.account_id)
+            .cloned();
+        let db_path = MailDb::db_path();
+        let reports = mail_core::report::reports_dir();
+        self.set_status("Exporting the message for a bug report…");
+        cx.notify();
+
+        let job = run_blocking(
+            "bug-report",
+            move || -> Result<(PathBuf, Option<String>), String> {
+                use mail_core::report;
+                let db = MailDb::open_read_only(&db_path).map_err(|e| format!("{e:#}"))?;
+                let stored = db
+                    .stored_message(&row_id)
+                    .map_err(|e| format!("{e:#}"))?
+                    .ok_or("the message is no longer in the mail cache")?;
+                let fetched = report::fetch_source(cfg.as_ref(), &stored.summary);
+                let source = fetched.as_deref().map_err(String::as_str);
+                let dir = report::write_report(&db, &row_id, cfg.as_ref(), source, &reports)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok((dir, fetched.err()))
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok((dir, fetch_error)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(dir.display().to_string()));
+                        let shown = home_relative(&dir);
+                        match fetch_error {
+                            None => app.set_status(format!("Bug report saved, path copied: {shown}")),
+                            Some(err) => app.set_error(format!(
+                                "Saved the cached copy without the original source ({err}). \
+                                 Path copied: {shown}"
+                            )),
+                        }
+                    }
+                    Err(err) => app.set_error(format!("Could not export the message: {err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn pick_compose_attachments(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -3845,6 +3933,7 @@ impl MailApp {
             Command::FilterAll => self.set_filter(FilterMode::All, cx),
             Command::FilterUnread => self.set_filter(FilterMode::Unread, cx),
             Command::FilterFlagged => self.set_filter(FilterMode::Flagged, cx),
+            Command::ExportBugReport => self.export_bug_report(None, cx),
         }
     }
 

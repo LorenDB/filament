@@ -373,7 +373,7 @@ pub(crate) mod tests {
 
     pub(crate) struct TempDb {
         pub db: MailDb,
-        dir: PathBuf,
+        pub dir: PathBuf,
     }
 
     impl Drop for TempDb {

@@ -41,10 +41,11 @@ pub(super) enum Command {
     FilterAll,
     FilterUnread,
     FilterFlagged,
+    ExportBugReport,
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 22] = [
+    pub(super) const ALL: [Self; 23] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -67,6 +68,7 @@ impl Command {
         Self::FilterAll,
         Self::FilterUnread,
         Self::FilterFlagged,
+        Self::ExportBugReport,
     ];
 
     /// Key under `[shortcuts]` in config.toml.
@@ -94,6 +96,7 @@ impl Command {
             Self::FilterAll => "filter_all",
             Self::FilterUnread => "filter_unread",
             Self::FilterFlagged => "filter_flagged",
+            Self::ExportBugReport => "export_bug_report",
         }
     }
 
@@ -122,6 +125,7 @@ impl Command {
             Self::FilterAll => "Show all conversations",
             Self::FilterUnread => "Show unread only",
             Self::FilterFlagged => "Show flagged only",
+            Self::ExportBugReport => "Export message for bug report",
         }
     }
 
@@ -158,6 +162,8 @@ impl Command {
             Self::FilterAll => &["1"],
             Self::FilterUnread => &["2"],
             Self::FilterFlagged => &["3"],
+            // Rarely needed: the message menu and command palette run it.
+            Self::ExportBugReport => &[],
         }
     }
 
@@ -492,7 +498,10 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         let mut seen = Vec::new();
         for cmd in Command::ALL {
-            assert!(!map.bindings(cmd).is_empty(), "{cmd:?} has no default key");
+            assert!(
+                !map.bindings(cmd).is_empty() || cmd == Command::ExportBugReport,
+                "{cmd:?} has no default key"
+            );
             for b in map.bindings(cmd) {
                 assert!(!seen.contains(b), "{} bound twice", b.unparse());
                 seen.push(b.clone());

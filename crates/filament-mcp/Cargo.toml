@@ -1,0 +1,11 @@
+[package]
+name = "filament-mcp"
+description = "Read-only MCP server over Filament Mail's local cache, for agents debugging the app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mail-core.workspace = true
+serde_json.workspace = true

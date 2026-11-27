@@ -74,6 +74,7 @@ pub(super) enum ContextAction {
     SelectAll,
     OpenLink,
     CopyLink,
+    ExportBugReport,
 }
 
 pub(super) struct ContextMenuState {
@@ -556,6 +557,12 @@ impl MailApp {
             A::ToggleHtml,
             thread_has_html,
         );
+        m.separator();
+        m.item(
+            "Export for bug report",
+            self.hint(Cmd::ExportBugReport),
+            A::ExportBugReport,
+        );
     }
 
     /// Runs a thread action against `thread_id` without opening it (so archiving or
@@ -631,6 +638,11 @@ impl MailApp {
                     _ => None,
                 };
                 self.open_forward_as_attachment(message_id, cx);
+            }
+            A::ExportBugReport => {
+                if let T::Message { message_id, .. } | T::HtmlBody { message_id, .. } = target {
+                    self.export_bug_report(Some(message_id), cx);
+                }
             }
             A::Archive | A::ToggleFlag | A::ToggleRead | A::Delete => {
                 let run = |app: &mut Self, cx: &mut Context<Self>| match action {

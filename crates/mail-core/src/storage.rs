@@ -34,6 +34,39 @@ impl MailDb {
         Self::open(&Self::db_path())
     }
 
+    /// Opens an existing cache for reading only: no migrations, no schema
+    /// setup, and SQLite refuses every write. For tools that inspect the
+    /// cache while the app may be running (`filament-mcp`, bug reports).
+    /// Fails unless the cache is at exactly this build's schema version.
+    pub fn open_read_only(path: &Path) -> anyhow::Result<Self> {
+        if !path.is_file() {
+            anyhow::bail!("no mail cache at {}", path.display());
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening {} read-only", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "query_only", true)?;
+        let db = Self { conn };
+        let found = db.schema_version()?;
+        let expected = latest_schema_version();
+        if found < expected {
+            anyhow::bail!(
+                "the mail cache is at schema version {found} and this build reads {expected}; \
+                 open Filament Mail once so it can update the cache"
+            );
+        }
+        if found > expected {
+            anyhow::bail!(
+                "the mail cache is at schema version {found}, newer than this build ({expected}); \
+                 rebuild from the same source as the app"
+            );
+        }
+        Ok(db)
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -234,22 +267,9 @@ impl MailDb {
     }
 
     pub fn search_fts_thread_ids(&self, query: &str) -> anyhow::Result<HashSet<String>> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|tok| {
-                tok.chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '@')
-                    .collect::<String>()
-            })
-            .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{t}\"*"))
-            .collect();
-
-        if terms.is_empty() {
+        let Some(fts_expr) = fts_match_expr(query) else {
             return Ok(HashSet::new());
-        }
-
-        let fts_expr = terms.join(" AND ");
+        };
         let mut stmt = self
             .conn
             .prepare("SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ?1")?;
@@ -795,6 +815,27 @@ type Migration = fn(&Transaction<'_>) -> anyhow::Result<()>;
 
 /// Ordered schema migrations; `PRAGMA user_version` holds the last applied
 /// version. Steps must be additive and preserve existing data.
+/// FTS5 MATCH expression for a search box query: every word must match as a
+/// prefix. `None` when nothing searchable is left after dropping punctuation.
+pub(crate) fn fts_match_expr(query: &str) -> Option<String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|tok| {
+            tok.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '@')
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
+/// The `PRAGMA user_version` a cache has once every migration has run.
+pub fn latest_schema_version() -> i32 {
+    MIGRATIONS.last().map_or(0, |&(version, _, _)| version)
+}
+
 const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (1, "reply-to, full references and reference index", migrate_v1_headers),
     (2, "attachment parts keyed by part index, with content-id", migrate_v2_attachment_parts),

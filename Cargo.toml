@@ -4,6 +4,7 @@ members = [
     "crates/mail-core",
     "crates/filament-ui",
     "crates/filament-app",
+    "crates/filament-mcp",
 ]
 
 [workspace.package]

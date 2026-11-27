@@ -13,6 +13,22 @@ use std::path::{Path, PathBuf};
 pub const MIN_WINDOW_WIDTH: f32 = 640.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 400.0;
 
+/// `$XDG_STATE_HOME/filamentmail`, else `~/.local/state/filamentmail`;
+/// `None` when neither variable is set.
+pub fn state_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("filamentmail"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(PathBuf::from(home).join(".local/state/filamentmail"));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     /// Size of the window when not maximized, in logical pixels.
@@ -26,17 +42,10 @@ impl WindowState {
     /// `$XDG_STATE_HOME/filamentmail/window.toml`, else
     /// `~/.local/state/filamentmail/window.toml`.
     pub fn path() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return PathBuf::from(xdg).join("filamentmail/window.toml");
-        }
-        if let Ok(home) = std::env::var("HOME")
-            && !home.trim().is_empty()
-        {
-            return PathBuf::from(home).join(".local/state/filamentmail/window.toml");
-        }
-        PathBuf::from("filamentmail-window.toml")
+        state_dir().map_or_else(
+            || PathBuf::from("filamentmail-window.toml"),
+            |dir| dir.join("window.toml"),
+        )
     }
 
     /// The saved state, or `None` when there is none or it cannot be read.

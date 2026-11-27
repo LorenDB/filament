@@ -2118,6 +2118,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "filament-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mail-core",
+ "serde_json",
+]
+
+[[package]]
 name = "filament-ui"
 version = "0.1.0"
 dependencies = [
