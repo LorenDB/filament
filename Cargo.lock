@@ -3996,6 +3996,7 @@ dependencies = [
  "keyring",
  "lettre",
  "mail-parser",
+ "native-tls",
  "rusqlite",
  "serde",
  "serde_json",

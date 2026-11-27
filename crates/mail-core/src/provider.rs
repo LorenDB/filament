@@ -11,7 +11,11 @@ pub struct SendDraft {
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<PathBuf>,
+    /// Message-ID of the message being replied to (with or without `<>`).
     pub in_reply_to: Option<String>,
+    /// The thread's Message-ID chain, oldest first, for the References
+    /// header. The In-Reply-To parent is appended if missing.
+    pub references: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
