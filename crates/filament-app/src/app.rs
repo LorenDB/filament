@@ -3007,14 +3007,14 @@ impl MailApp {
                                             .text_color(if active { theme.ink } else { theme.mute })
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
+                                            .overflow_hidden().whitespace_nowrap()
                                             .child(acc.label.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_color(theme.mute)
                                             .text_size(px(11.0))
-                                            .truncate()
+                                            .overflow_hidden().whitespace_nowrap()
                                             .child(acc.email.clone()),
                                     ),
                             ),
@@ -3114,7 +3114,7 @@ impl MailApp {
                                     .pl(px(indent))
                                     .text_color(if active { theme.ink } else { theme.mute })
                                     .text_size(px(12.0))
-                                    .truncate()
+                                    .overflow_hidden().whitespace_nowrap()
                                     .child(mb.leaf_name().to_string()),
                             ),
                     )
@@ -3424,7 +3424,7 @@ impl MailApp {
                                                     .text_color(text_fg)
                                                     .text_size(px(13.0))
                                                     .font_weight(text_weight)
-                                                    .truncate()
+                                                    .overflow_hidden().whitespace_nowrap()
                                                     .child(sender_line),
                                             ),
                                     )
@@ -3468,7 +3468,7 @@ impl MailApp {
                                             .text_color(text_fg)
                                             .text_size(px(14.0))
                                             .font_weight(text_weight)
-                                            .truncate()
+                                            .overflow_hidden().whitespace_nowrap()
                                             .child(thread.subject.clone()),
                                     )
                                     .child(
@@ -3488,7 +3488,7 @@ impl MailApp {
                                     .min_w_0()
                                     .text_color(theme_copy.mute)
                                     .text_size(px(13.0))
-                                    .truncate()
+                                    .overflow_hidden().whitespace_nowrap()
                                     .child(thread.snippet.clone()),
                             );
                         }
@@ -3592,7 +3592,7 @@ impl MailApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .overflow_hidden().whitespace_nowrap()
                             .text_color(theme.mute)
                             .text_size(px(12.0))
                             .child(preview),
