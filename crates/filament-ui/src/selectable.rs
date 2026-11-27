@@ -88,6 +88,17 @@ impl SelectableText {
         Some(self.text[range.clone()].to_string())
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.selected_text().is_some_and(|s| !s.is_empty())
+    }
+
+    /// Selects the whole block (context-menu "Select all").
+    pub fn select_all(&mut self) {
+        self.selection = (!self.text.is_empty()).then(|| 0..self.text.len());
+        self.anchor = Some(0);
+        self.dragging = false;
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.anchor = None;

@@ -1,7 +1,15 @@
-use crate::tokens::{FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
+use crate::tokens::{FONT_BRAILLE, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
 use gpui::{
     AnyElement, Div, Hsla, SharedString, Stateful, div, prelude::*, px,
 };
+
+/// Line height of a button label. Leading elements (icons, the Braille spinner) use the
+/// same box height so they centre on the label instead of shifting it.
+pub const BUTTON_LINE_HEIGHT: f32 = 16.0;
+
+/// Width of the box a Braille spinner glyph sits in, so the glyph can change frame
+/// without the label beside it moving.
+pub const SPINNER_BOX_WIDTH: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -166,8 +174,40 @@ pub fn fl_status_square(kind: StatusKind, theme: &FilamentTheme) -> Div {
     }
 }
 
+/// A Braille spinner frame (Filament `Spinner`): one glyph in the Braille font, in `ink`
+/// (running work is not attention), centred in a fixed `SPINNER_BOX_WIDTH` x `line_height`
+/// box so it never nudges neighbouring text whichever fallback font draws it.
+pub fn fl_spinner(frame: usize, line_height: f32, theme: &FilamentTheme) -> Div {
+    let glyph = crate::braille::SPINNER_FRAMES[frame % crate::braille::SPINNER_FRAMES.len()];
+    div()
+        .flex_shrink_0()
+        .w(px(SPINNER_BOX_WIDTH))
+        .h(px(line_height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(FONT_BRAILLE)
+        .text_size(px(14.0))
+        .line_height(px(line_height))
+        .text_color(theme.ink)
+        .child(glyph)
+}
+
 pub fn fl_button(
     id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    kbd_hint: Option<&'static str>,
+    variant: ButtonVariant,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    fl_button_with_leading(id, None, label, kbd_hint, variant, theme)
+}
+
+/// `fl_button` with an optional leading element (an icon or `fl_spinner`) drawn in its own
+/// box before the label. Give the leading element `BUTTON_LINE_HEIGHT` as its height.
+pub fn fl_button_with_leading(
+    id: impl Into<gpui::ElementId>,
+    leading: Option<AnyElement>,
     label: impl Into<SharedString>,
     kbd_hint: Option<&'static str>,
     variant: ButtonVariant,
@@ -178,7 +218,7 @@ pub fn fl_button(
             gpui::transparent_black(),
             theme.ink,
             theme.line2,
-            theme.surf2,
+            theme.hover,
             theme.ink,
         ),
         ButtonVariant::Primary => (
@@ -199,7 +239,7 @@ pub fn fl_button(
             gpui::transparent_black(),
             theme.mute,
             gpui::transparent_black(),
-            theme.surf2,
+            theme.hover,
             theme.line,
         ),
     };
@@ -218,10 +258,12 @@ pub fn fl_button(
         .border_1()
         .border_color(border)
         .text_size(px(13.0))
+        .line_height(px(BUTTON_LINE_HEIGHT))
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .children(leading)
         .child(label.into());
 
     if let Some(hint) = kbd_hint {

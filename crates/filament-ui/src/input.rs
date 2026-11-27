@@ -69,6 +69,54 @@ impl TextBuffer {
         self.cursor = self.text.len();
     }
 
+    /// Whether Cut/Copy have anything to act on. Masked (password) buffers never expose
+    /// their text.
+    pub fn can_copy(&self, masked: bool) -> bool {
+        !masked && self.selection().is_some()
+    }
+
+    /// Copies the selection to the clipboard; returns whether anything was copied.
+    pub fn copy_selection(&self, masked: bool, cx: &mut App) -> bool {
+        if !self.can_copy(masked) {
+            return false;
+        }
+        match self.selected_text() {
+            Some(sel) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(sel.to_string()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Copies the selection to the clipboard and deletes it; returns whether anything changed.
+    pub fn cut_selection(&mut self, masked: bool, cx: &mut App) -> bool {
+        self.copy_selection(masked, cx) && self.delete_selection()
+    }
+
+    /// Inserts clipboard text at the cursor (replacing the selection); returns whether the
+    /// clipboard held text.
+    pub fn paste_from_clipboard(&mut self, multiline: bool, cx: &mut App) -> bool {
+        match cx.read_from_clipboard().and_then(|item| item.text()) {
+            Some(pasted) => {
+                self.paste_text(&pasted, multiline);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Inserts pasted text, normalising line endings (multiline) or flattening newlines to
+    /// spaces (single-line fields).
+    pub fn paste_text(&mut self, pasted: &str, multiline: bool) {
+        let cleaned = if multiline {
+            pasted.replace("\r\n", "\n")
+        } else {
+            pasted.replace(['\r', '\n'], " ")
+        };
+        self.insert_str(&cleaned);
+    }
+
     fn prev_char_boundary(&self, pos: usize) -> usize {
         if pos == 0 {
             return 0;
@@ -364,27 +412,15 @@ impl TextBuffer {
                     return InputKeyOutcome::Consumed;
                 }
                 "c" => {
-                    if !masked && let Some(sel) = self.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(sel.to_string()));
-                    }
+                    self.copy_selection(masked, cx);
                     return InputKeyOutcome::Consumed;
                 }
                 "x" => {
-                    if !masked && let Some(sel) = self.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(sel.to_string()));
-                        self.delete_selection();
-                    }
+                    self.cut_selection(masked, cx);
                     return InputKeyOutcome::Consumed;
                 }
                 "v" => {
-                    if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let cleaned = if multiline {
-                            pasted.replace("\r\n", "\n")
-                        } else {
-                            pasted.replace(['\r', '\n'], " ")
-                        };
-                        self.insert_str(&cleaned);
-                    }
+                    self.paste_from_clipboard(multiline, cx);
                     return InputKeyOutcome::Consumed;
                 }
                 "backspace" | "w" => {
@@ -632,5 +668,36 @@ impl TextBuffer {
         }
 
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_flattens_newlines_in_single_line_fields() {
+        let mut buf = TextBuffer::from_text("to: ");
+        buf.paste_text("a@example.com\r\nb@example.com\n", false);
+        assert_eq!(buf.as_str(), "to: a@example.com  b@example.com ");
+    }
+
+    #[test]
+    fn paste_normalises_crlf_in_multiline_fields_and_replaces_selection() {
+        let mut buf = TextBuffer::from_text("hello world");
+        buf.move_home(false, true);
+        buf.move_word_right(true);
+        buf.paste_text("one\r\ntwo ", true);
+        assert_eq!(buf.as_str(), "one\ntwo world");
+    }
+
+    #[test]
+    fn copy_needs_a_selection_and_an_unmasked_buffer() {
+        let mut buf = TextBuffer::from_text("secret");
+        assert!(!buf.can_copy(false));
+        buf.select_all();
+        assert!(buf.can_copy(false));
+        assert!(!buf.can_copy(true));
+        assert_eq!(buf.selected_text(), Some("secret"));
     }
 }

@@ -45,8 +45,12 @@ pub struct FilamentTheme {
     pub mode: ThemeMode,
     pub bg: Hsla,
     pub surf: Hsla,
+    /// Selected rows, pressed buttons, the active list item (design-system `surf2`).
     pub surf2: Hsla,
-    pub win_hover: Hsla,
+    /// Pointer-hover fill for rows, buttons and window controls. Distinct from `surf2`
+    /// (selected) so a hovered row never reads as selected. `mute` and `ink` text stay
+    /// at or above 4.5:1 on it in both themes.
+    pub hover: Hsla,
     pub selection_bg: Hsla,
     pub line: Hsla,
     pub line2: Hsla,
@@ -73,7 +77,7 @@ impl FilamentTheme {
             bg: rgb(0x0a0a0b).into(),
             surf: rgb(0x111214).into(),
             surf2: rgb(0x16171a).into(),
-            win_hover: rgb(0x282b31).into(),
+            hover: rgb(0x25282d).into(),
             selection_bg: rgba(0xff5b3744).into(),
             line: rgb(0x24262a).into(),
             line2: rgb(0x62666e).into(),
@@ -93,7 +97,7 @@ impl FilamentTheme {
             bg: rgb(0xf3f2ee).into(),
             surf: rgb(0xfbfaf7).into(),
             surf2: rgb(0xeceae4).into(),
-            win_hover: rgb(0xe2dfd7).into(),
+            hover: rgb(0xe2dfd7).into(),
             selection_bg: rgba(0xc2321133).into(),
             line: rgb(0xd6d4cc).into(),
             line2: rgb(0x85827a).into(),
@@ -103,6 +107,60 @@ impl FilamentTheme {
             on_sig: rgb(0xffffff).into(),
             dot: ink,
             scrim: rgba(0x11111152).into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Rgba;
+
+    fn luminance(c: Hsla) -> f32 {
+        let c: Rgba = c.into();
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn text_stays_aa_on_every_row_fill() {
+        for theme in [FilamentTheme::dark(), FilamentTheme::light()] {
+            for (name, fill) in [
+                ("bg", theme.bg),
+                ("surf", theme.surf),
+                ("surf2", theme.surf2),
+                ("hover", theme.hover),
+            ] {
+                for (text, color) in [("ink", theme.ink), ("mute", theme.mute)] {
+                    let ratio = contrast(color, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{text} on {name} is {ratio:.2}:1 in {:?}",
+                        theme.mode
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_is_distinct_from_selected_and_ground() {
+        for theme in [FilamentTheme::dark(), FilamentTheme::light()] {
+            // surf2 on surf is ~1.04:1 in dark; hover must read clearly against both.
+            assert!(contrast(theme.hover, theme.surf) > 1.15, "{:?}", theme.mode);
+            assert!(contrast(theme.hover, theme.surf2) > 1.1, "{:?}", theme.mode);
+            assert!(contrast(theme.hover, theme.bg) > 1.15, "{:?}", theme.mode);
         }
     }
 }
