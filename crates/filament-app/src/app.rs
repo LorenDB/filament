@@ -2,7 +2,9 @@ mod context_menu;
 mod links;
 
 use crate::background::run_blocking;
-use crate::html_view::{BlitzHtmlView, HtmlRenderOptions};
+use crate::html_view::{
+    BlitzHtmlView, HtmlPalette, HtmlRenderOptions, HtmlViewCache, HtmlViewEvent, HtmlViewKey,
+};
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
@@ -30,6 +32,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Recently displayed HTML message views kept alive (besides the displayed
+/// thread's), so going back and forth between threads is instant.
+const HTML_VIEW_CACHE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveInput {
@@ -225,7 +231,9 @@ pub struct MailApp {
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
     empty_field: Entity<BrailleField>,
-    html_views: HashMap<String, Entity<BlitzHtmlView>>,
+    html_views: HtmlViewCache,
+    /// Messages the user asked to see without dark adaptation.
+    html_original_colors: HashSet<String>,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
     context_menu: Option<ContextMenuState>,
     /// One persistent IMAP worker per account, created on first use.
@@ -436,7 +444,8 @@ impl MailApp {
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
             empty_field,
-            html_views: HashMap::new(),
+            html_views: HtmlViewCache::new(HTML_VIEW_CACHE),
+            html_original_colors: HashSet::new(),
             plain_views: HashMap::new(),
             context_menu: None,
             imap_workers: RefCell::new(HashMap::new()),
@@ -504,7 +513,7 @@ impl MailApp {
 
         self.selected_thread_id = Some(thread_id.clone());
         self.allow_remote_images_once = false;
-        self.html_views.clear();
+        self.refresh_html_views(cx);
         self.plain_views.clear();
         self.store.mark_read(&thread_id);
         self.sync_braille_state(cx);
@@ -518,7 +527,7 @@ impl MailApp {
     fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
         self.selected_thread_id = None;
         self.allow_remote_images_once = false;
-        self.html_views.clear();
+        self.park_html_views(cx);
         self.plain_views.clear();
         self.active_input = ActiveInput::None;
         self.sync_braille_state(cx);
@@ -544,91 +553,209 @@ impl MailApp {
         out.join("\n\n")
     }
 
+    fn remote_images_allowed(&self) -> bool {
+        !self.config.block_remote_images || self.allow_remote_images_once
+    }
+
+    fn html_view_key(&self, msg: &Message) -> HtmlViewKey {
+        let dark = self.theme_mode == ThemeMode::Dark;
+        HtmlViewKey {
+            message_id: msg.id.clone(),
+            dark,
+            adapted: dark && !self.html_original_colors.contains(&msg.id),
+            remote: self.remote_images_allowed(),
+        }
+    }
+
+    /// Build (or re-activate) the HTML views for the selected thread after a
+    /// state change: selection, theme, original colors, remote images.
+    fn refresh_html_views(&mut self, cx: &mut Context<Self>) {
+        match self.selected_thread_index() {
+            Some(idx) => {
+                let theme = FilamentTheme::from_mode(self.theme_mode);
+                self.ensure_html_views(idx, &theme, cx);
+            }
+            None => self.park_html_views(cx),
+        }
+    }
+
+    /// No thread displayed: park every view (they stay cached).
+    fn park_html_views(&mut self, cx: &mut Context<Self>) {
+        self.set_active_html_views(Vec::new(), cx);
+    }
+
+    fn set_active_html_views(&mut self, keys: Vec<HtmlViewKey>, cx: &mut Context<Self>) {
+        let (activated, deactivated) = self.html_views.set_active(keys);
+        for view in deactivated {
+            view.update(cx, |v, cx| {
+                v.set_active(false);
+                v.clear_selection(cx);
+            });
+        }
+        for view in activated {
+            view.update(cx, |v, _| v.set_active(true));
+        }
+    }
+
+    /// Make sure every HTML message of the thread has a view. Cheap when
+    /// nothing changed (no cloning; rendering happens on worker threads), so
+    /// it is also safe as a fallback from render for state changes made
+    /// elsewhere.
+    fn ensure_html_views(
+        &mut self,
+        thread_idx: usize,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.prefer_html {
+            self.park_html_views(cx);
+            return;
+        }
+        let Some(thread) = self.store.threads.get(thread_idx) else {
+            return;
+        };
+        let mut active = Vec::new();
+        let mut missing = Vec::new();
+        for (i, msg) in thread.messages.iter().enumerate() {
+            if msg.raw_html.is_none() {
+                continue;
+            }
+            let key = self.html_view_key(msg);
+            if !self.html_views.contains(&key) {
+                missing.push((i, key.clone()));
+            }
+            active.push(key);
+        }
+
+        let palette = HtmlPalette::from_theme(theme);
+        let load_cid_parts = !self.demo_mode && self.db.is_some();
+        for (i, key) in missing {
+            let msg = &self.store.threads[thread_idx].messages[i];
+            let Some(raw_html) = msg.raw_html.clone() else {
+                continue;
+            };
+            let placeholder = Self::plain_text_of_message(msg);
+            let message_id = msg.id.clone();
+            let opts = HtmlRenderOptions {
+                palette,
+                adapt_dark: key.adapted,
+                allow_remote_images: key.remote,
+                load_cid_parts,
+            };
+            let view = cx.new(|cx| {
+                BlitzHtmlView::new(&message_id, raw_html, placeholder, opts, cx)
+            });
+            let subscription = cx.subscribe(&view, |this, _view, ev: &HtmlViewEvent, cx| {
+                this.handle_html_view_event(ev, cx);
+            });
+            self.html_views.insert(key, view, subscription);
+        }
+
+        self.set_active_html_views(active, cx);
+    }
+
+    fn toggle_original_colors(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if !self.html_original_colors.remove(&message_id) {
+            self.html_original_colors.insert(message_id);
+        }
+        self.refresh_html_views(cx);
+        cx.notify();
+    }
+
+    fn handle_html_view_event(&mut self, ev: &HtmlViewEvent, _cx: &mut Context<Self>) {
+        match ev {
+            HtmlViewEvent::OpenLink(url) => {
+                let lower = url.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mailto:")
+                {
+                    let child = std::process::Command::new("xdg-open")
+                        .arg(url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    if let Ok(mut child) = child {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                }
+            }
+            HtmlViewEvent::ContextMenu { .. } => {}
+        }
+    }
+
     fn ensure_thread_views(
         &mut self,
         thread_idx: usize,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) {
-        let allow_remote = !self.config.block_remote_images || self.allow_remote_images_once;
-        let paper_bg = self.config.html_paper_bg;
+        self.ensure_html_views(thread_idx, theme, cx);
+
         let prefer_html = self.config.prefer_html;
         let theme_mode = self.theme_mode;
-
-        let messages = self.store.threads[thread_idx].messages.clone();
-        for msg in &messages {
-            if prefer_html && let Some(raw_html) = &msg.raw_html {
-                let key = format!("{}|{}|{}", msg.id, paper_bg, allow_remote);
-                if !self.html_views.contains_key(&key) {
-                    let mut inline_blobs = HashMap::new();
-                    if let Some(db) = &self.db
-                        && let Ok(rows) = db.load_all_attachments_for_message(&msg.id)
-                    {
-                        for (fname, _mime, bytes) in rows {
-                            inline_blobs.insert(fname, bytes);
-                        }
-                    }
-                    let opts = HtmlRenderOptions {
-                        paper_bg,
-                        allow_remote_images: allow_remote,
-                    };
-                    let view = cx.new(|cx| BlitzHtmlView::new(raw_html, inline_blobs, opts, cx));
-                    self.html_views.insert(key, view);
-                }
-            } else {
+        let missing_plain: Vec<(String, Vec<BodyBlock>)> = self.store.threads[thread_idx]
+            .messages
+            .iter()
+            .filter(|msg| !(prefer_html && msg.raw_html.is_some()))
+            .filter_map(|msg| {
                 let pkey = format!("{}|{:?}", msg.id, theme_mode);
-                if !self.plain_views.contains_key(&pkey) {
-                    let mut entities = Vec::new();
-                    for block in &msg.body_blocks {
-                        match block {
-                            BodyBlock::Heading(text) => {
-                                let t = text.clone();
-                                let col = theme.ink;
-                                let sel = theme.selection_bg;
-                                entities.push(cx.new(|_| {
-                                    SelectableText::new(t, col, sel, 18.0, 24.0, true, false)
-                                }));
-                            }
-                            BodyBlock::Paragraph(text) => {
-                                let t = text.clone();
-                                let col = theme.ink;
-                                let sel = theme.selection_bg;
-                                entities.push(cx.new(|_| {
-                                    SelectableText::new(t, col, sel, 15.0, 23.0, false, false)
-                                }));
-                            }
-                            BodyBlock::Quote(text) => {
-                                let t = text.clone();
-                                let col = theme.mute;
-                                let sel = theme.selection_bg;
-                                entities.push(cx.new(|_| {
-                                    SelectableText::new(t, col, sel, 14.0, 21.0, false, false)
-                                }));
-                            }
-                            BodyBlock::Code(text) => {
-                                let t = text.clone();
-                                let col = theme.ink;
-                                let sel = theme.selection_bg;
-                                entities.push(cx.new(|_| {
-                                    SelectableText::new(t, col, sel, 13.0, 19.0, false, true)
-                                }));
-                            }
-                            BodyBlock::BulletList(items) => {
-                                for item in items {
-                                    let t = item.clone();
-                                    let col = theme.ink;
-                                    let sel = theme.selection_bg;
-                                    entities.push(cx.new(|_| {
-                                        SelectableText::new(t, col, sel, 14.0, 21.0, false, false)
-                                    }));
-                                }
-                            }
-                            BodyBlock::Divider => {}
+                (!self.plain_views.contains_key(&pkey)).then(|| (pkey, msg.body_blocks.clone()))
+            })
+            .collect();
+        for (pkey, blocks) in missing_plain {
+            let mut entities = Vec::new();
+            for block in &blocks {
+                match block {
+                    BodyBlock::Heading(text) => {
+                        let t = text.clone();
+                        let col = theme.ink;
+                        let sel = theme.selection_bg;
+                        entities.push(cx.new(|_| {
+                            SelectableText::new(t, col, sel, 18.0, 24.0, true, false)
+                        }));
+                    }
+                    BodyBlock::Paragraph(text) => {
+                        let t = text.clone();
+                        let col = theme.ink;
+                        let sel = theme.selection_bg;
+                        entities.push(cx.new(|_| {
+                            SelectableText::new(t, col, sel, 15.0, 23.0, false, false)
+                        }));
+                    }
+                    BodyBlock::Quote(text) => {
+                        let t = text.clone();
+                        let col = theme.mute;
+                        let sel = theme.selection_bg;
+                        entities.push(cx.new(|_| {
+                            SelectableText::new(t, col, sel, 14.0, 21.0, false, false)
+                        }));
+                    }
+                    BodyBlock::Code(text) => {
+                        let t = text.clone();
+                        let col = theme.ink;
+                        let sel = theme.selection_bg;
+                        entities.push(cx.new(|_| {
+                            SelectableText::new(t, col, sel, 13.0, 19.0, false, true)
+                        }));
+                    }
+                    BodyBlock::BulletList(items) => {
+                        for item in items {
+                            let t = item.clone();
+                            let col = theme.ink;
+                            let sel = theme.selection_bg;
+                            entities.push(cx.new(|_| {
+                                SelectableText::new(t, col, sel, 14.0, 21.0, false, false)
+                            }));
                         }
                     }
-                    self.plain_views.insert(pkey, entities);
+                    BodyBlock::Divider => {}
                 }
             }
+            self.plain_views.insert(pkey, entities);
         }
     }
 
@@ -676,7 +803,7 @@ impl MailApp {
         let mode = self.theme_mode;
         self.config.theme = mode.label().to_lowercase();
         let _ = self.config.save();
-        self.html_views.clear();
+        self.refresh_html_views(cx);
         self.plain_views.clear();
         self.sync_braille_state(cx);
         self.status_toast = format!("Switched to {} theme", mode.label());
@@ -3404,11 +3531,38 @@ impl MailApp {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let allow_remote = !self.config.block_remote_images || self.allow_remote_images_once;
         let body_el: AnyElement = if self.config.prefer_html && msg.raw_html.is_some() {
-            let key = format!("{}|{}|{}", msg.id, self.config.html_paper_bg, allow_remote);
+            let key = self.html_view_key(msg);
             if let Some(view) = self.html_views.get(&key) {
-                div().w_full().min_w_0().child(view.clone()).into_any_element()
+                let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+                if key.dark {
+                    let msg_id = msg.id.clone();
+                    let original = !key.adapted;
+                    col = col.child(
+                        div().flex().flex_row().justify_end().child(
+                            fl_button(
+                                SharedString::from(format!("html-colors-{}", msg.id)),
+                                if original {
+                                    "Original colors: on"
+                                } else {
+                                    "Original colors"
+                                },
+                                None,
+                                if original {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                                theme,
+                            )
+                            .h(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_original_colors(msg_id.clone(), cx);
+                            })),
+                        ),
+                    );
+                }
+                col.child(view.clone()).into_any_element()
             } else {
                 div()
                     .text_color(theme.mute)
@@ -3761,25 +3915,7 @@ impl MailApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.prefer_html = !this.config.prefer_html;
                         let _ = this.config.save();
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    fl_button(
-                        "act-html-surface",
-                        if self.config.html_paper_bg {
-                            "Paper"
-                        } else {
-                            "Dark"
-                        },
-                        None,
-                        ButtonVariant::Ghost,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.html_paper_bg = !this.config.html_paper_bg;
-                        this.html_views.clear();
-                        let _ = this.config.save();
+                        this.refresh_html_views(cx);
                         cx.notify();
                     })),
                 )
@@ -3883,7 +4019,7 @@ impl MailApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.allow_remote_images_once = true;
-                        this.html_views.clear();
+                        this.refresh_html_views(cx);
                         this.status_toast = "Loading remote images for this thread…".to_string();
                         cx.notify();
                     })),
@@ -5472,28 +5608,6 @@ impl MailApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.prefer_html = !this.config.prefer_html;
-                        let _ = this.config.save();
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                ))
-                .child(setting_row(
-                    "HTML canvas surface",
-                    "Paper background matches traditional email contrast; Dark keeps Filament ink.",
-                    fl_button(
-                        "set-html-paper",
-                        if self.config.html_paper_bg {
-                            "Paper (#fbfaf7)"
-                        } else {
-                            "Dark"
-                        },
-                        None,
-                        ButtonVariant::Secondary,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.html_paper_bg = !this.config.html_paper_bg;
-                        this.html_views.clear();
                         let _ = this.config.save();
                         cx.notify();
                     }))

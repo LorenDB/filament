@@ -2106,6 +2106,7 @@ dependencies = [
  "blitz-paint",
  "blitz-traits",
  "filament-ui",
+ "flume",
  "fontique",
  "futures",
  "gpui",

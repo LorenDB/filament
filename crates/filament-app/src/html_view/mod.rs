@@ -1,0 +1,634 @@
+//! Native HTML email rendering (Blitz + vello_cpu), off the UI thread.
+//!
+//! * [`worker`]: Blitz documents are created and owned by a small pool of
+//!   render threads; the UI only exchanges messages with them.
+//! * [`tiles`]: documents are rasterized in 512-device-pixel strips covering
+//!   the visible part of the view (plus a screen of margin), at the window's
+//!   scale factor. There is no height or width cap.
+//! * [`net`]: shared fetch pool, byte-bounded LRU cache and image limits.
+//! * [`cache`]: the app-side LRU of message views.
+
+mod cache;
+mod net;
+mod tiles;
+mod worker;
+
+#[cfg(test)]
+mod bench;
+
+pub use cache::{HtmlViewCache, HtmlViewKey};
+
+use blitz_dom::UserAgentStylesheet;
+use blitz_traits::events::{MouseEventButton, MouseEventButtons};
+use filament_ui::{FilamentTheme, ThemeMode};
+use gpui::{
+    Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, EventEmitter, Hsla,
+    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, SharedString, Styled, Task,
+    Window, canvas, div, point, px, size,
+};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+use tiles::LayoutKey;
+use worker::{Cmd, CreateArgs, PointerInput, PointerKind, TileImage, ViewEvent, ViewId};
+
+/// Colors the email is rendered against, derived from the app theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlPalette {
+    pub dark: bool,
+    /// Reading-pane background (the `html` background).
+    pub bg: [u8; 3],
+    /// Default text color.
+    pub fg: [u8; 3],
+    /// Default link color.
+    pub link: [u8; 3],
+    /// Secondary text (placeholder while rendering).
+    pub mute: [u8; 3],
+}
+
+fn hsla_to_rgb8(c: Hsla) -> [u8; 3] {
+    let rgba = c.to_rgb();
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [q(rgba.r), q(rgba.g), q(rgba.b)]
+}
+
+impl HtmlPalette {
+    pub fn from_theme(theme: &FilamentTheme) -> Self {
+        Self {
+            dark: theme.mode == ThemeMode::Dark,
+            bg: hsla_to_rgb8(theme.bg),
+            fg: hsla_to_rgb8(theme.ink),
+            link: hsla_to_rgb8(theme.sig),
+            mute: hsla_to_rgb8(theme.mute),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlRenderOptions {
+    pub palette: HtmlPalette,
+    /// Run dark adaptation (only meaningful with a dark palette; skipped for
+    /// emails that declare their own dark-mode support).
+    pub adapt_dark: bool,
+    pub allow_remote_images: bool,
+    /// Load `cid:` parts from the local database.
+    pub load_cid_parts: bool,
+}
+
+fn css_hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+/// The email's UA stylesheet: no frame of its own (the reader provides the
+/// gutter), the reading-pane background, theme text and link colors.
+pub fn email_ua_css(p: &HtmlPalette) -> String {
+    format!(
+        r#"
+        html {{
+            margin: 0;
+            padding: 0;
+            background-color: {bg};
+            color: {fg};
+        }}
+        body {{
+            margin: 0;
+            padding: 0;
+            font-family: sans-serif;
+            font-size: 14px;
+            line-height: 1.5;
+            overflow-wrap: break-word;
+        }}
+        img {{ max-width: 100%; height: auto; }}
+        a {{ color: {link}; }}
+        table {{ border-collapse: collapse; }}
+        "#,
+        bg = css_hex(p.bg),
+        fg = css_hex(p.fg),
+        link = css_hex(p.link),
+    )
+}
+
+fn email_ua_stylesheet(p: &HtmlPalette) -> UserAgentStylesheet {
+    UserAgentStylesheet::parse(&email_ua_css(p))
+}
+
+fn timing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FILAMENT_HTML_TIMING").is_some_and(|v| v != "0"))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HtmlViewEvent {
+    /// A link was activated (clicked). The URL is absolute when resolvable.
+    OpenLink(String),
+    /// Right-click inside the email.
+    ContextMenu {
+        position: Point<Pixels>,
+        link: Option<String>,
+        selection: Option<String>,
+    },
+}
+
+/// UI-side tile store, shared with the canvas closures.
+struct TileStore {
+    id: ViewId,
+    tx: flume::Sender<Cmd>,
+    key: Option<LayoutKey>,
+    content_h: Option<f32>,
+    tiles: BTreeMap<u32, TileImage>,
+    /// Tiles of the previous layout, shown until replaced (e.g. while resizing).
+    stale: Vec<TileImage>,
+    bounds: Bounds<Pixels>,
+    sent_viewport: Option<(f32, f32, Option<(f32, f32)>)>,
+    created: Instant,
+    first_tile_logged: bool,
+}
+
+impl TileStore {
+    fn has_tiles(&self) -> bool {
+        !self.tiles.is_empty() || !self.stale.is_empty()
+    }
+
+    fn send_viewport(&mut self, width: f32, scale: f32, visible: Option<(f32, f32)>) {
+        let changed = match self.sent_viewport {
+            None => true,
+            Some((w, s, v)) => {
+                (w - width).abs() > 0.25
+                    || (s - scale).abs() > 0.001
+                    || match (v, visible) {
+                        (Some(a), Some(b)) => (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5,
+                        (None, None) => false,
+                        _ => true,
+                    }
+            }
+        };
+        if changed {
+            self.sent_viewport = Some((width, scale, visible));
+            let _ = self.tx.send(Cmd::Viewport {
+                id: self.id,
+                width,
+                scale,
+                visible,
+            });
+        }
+    }
+
+    fn all_images(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut out: Vec<_> = std::mem::take(&mut self.tiles)
+            .into_values()
+            .map(|t| t.image)
+            .collect();
+        out.extend(self.stale.drain(..).map(|t| t.image));
+        out
+    }
+}
+
+fn overlaps(a: &TileImage, y: f32, h: f32) -> bool {
+    a.y_css < y + h && y < a.y_css + a.h_css
+}
+
+pub struct BlitzHtmlView {
+    id: ViewId,
+    tx: flume::Sender<Cmd>,
+    worker_load: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    store: Rc<RefCell<TileStore>>,
+    placeholder: SharedString,
+    placeholder_color: Hsla,
+    cursor_style: CursorStyle,
+    dragging: bool,
+    selected_text: Option<String>,
+    _events: Task<()>,
+}
+
+impl EventEmitter<HtmlViewEvent> for BlitzHtmlView {}
+
+const PLACEHOLDER_CHARS: usize = 3000;
+
+impl BlitzHtmlView {
+    /// Cheap: hands the HTML to a render worker and returns immediately. The
+    /// plain-text `placeholder` is shown until the first tiles arrive.
+    pub fn new(
+        message_id: &str,
+        raw_html: String,
+        placeholder: String,
+        opts: HtmlRenderOptions,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, worker_load) = worker::assign();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (events_tx, events_rx) = flume::unbounded::<ViewEvent>();
+
+        #[cfg(debug_assertions)]
+        let raw_html = match std::env::var_os("FILAMENT_DEBUG_HTML_FIXTURE") {
+            Some(path) => std::fs::read_to_string(path).unwrap_or(raw_html),
+            None => raw_html,
+        };
+
+        let _ = tx.send(Cmd::Create(Box::new(CreateArgs {
+            id,
+            html: raw_html,
+            opts,
+            message_id: message_id.to_string(),
+            events: events_tx,
+            cancel: cancel.clone(),
+        })));
+
+        let store = Rc::new(RefCell::new(TileStore {
+            id,
+            tx: tx.clone(),
+            key: None,
+            content_h: None,
+            tiles: BTreeMap::new(),
+            stale: Vec::new(),
+            bounds: Bounds::default(),
+            sent_viewport: None,
+            created: Instant::now(),
+            first_tile_logged: false,
+        }));
+
+        let events = cx.spawn(async move |this, cx| {
+            while let Ok(first) = events_rx.recv_async().await {
+                let mut batch = vec![first];
+                batch.extend(events_rx.try_iter());
+                if this
+                    .update(cx, |view, cx| view.apply_events(batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // Free the GPU atlas entries of whatever tiles are left.
+        cx.on_release(|this, cx| {
+            for image in this.store.borrow_mut().all_images() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
+
+        let mut placeholder = placeholder.trim().to_string();
+        if placeholder.is_empty() {
+            placeholder = "Rendering HTML…".to_string();
+        } else if placeholder.chars().count() > PLACEHOLDER_CHARS {
+            placeholder = placeholder.chars().take(PLACEHOLDER_CHARS).collect::<String>() + "…";
+        }
+        let m = opts.palette.mute;
+        let placeholder_color: Hsla = gpui::rgb(u32::from_be_bytes([0, m[0], m[1], m[2]])).into();
+
+        Self {
+            id,
+            tx,
+            worker_load,
+            cancel,
+            store,
+            placeholder: placeholder.into(),
+            placeholder_color,
+            cursor_style: CursorStyle::Arrow,
+            dragging: false,
+            selected_text: None,
+            _events: events,
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.selected_text.clone()
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_text = None;
+        let _ = self.tx.send(Cmd::ClearSelection { id: self.id });
+        cx.notify();
+    }
+
+    /// Whether the view is currently displayed. Inactive views keep only
+    /// their last visible tiles so switching back is instant.
+    pub fn set_active(&mut self, active: bool) {
+        let _ = self.tx.send(Cmd::SetActive { id: self.id, active });
+    }
+
+    fn apply_events(&mut self, batch: Vec<ViewEvent>, cx: &mut Context<Self>) {
+        let mut drops: Vec<Arc<RenderImage>> = Vec::new();
+        let mut emits: Vec<HtmlViewEvent> = Vec::new();
+        let mut clipboard: Option<String> = None;
+        {
+            let mut store = self.store.borrow_mut();
+            for ev in batch {
+                match ev {
+                    ViewEvent::Layout { key, content_h } => {
+                        if store.key != Some(key) {
+                            drops.extend(store.stale.drain(..).map(|t| t.image));
+                            let current = std::mem::take(&mut store.tiles);
+                            store.stale = current.into_values().collect();
+                            store.key = Some(key);
+                        }
+                        store.content_h = Some(content_h);
+                        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut store.stale)
+                            .into_iter()
+                            .partition(|t| t.y_css < content_h);
+                        store.stale = keep;
+                        drops.extend(gone.into_iter().map(|t| t.image));
+                    }
+                    ViewEvent::Tile(tile) => {
+                        if store.key != Some(tile.key) {
+                            drops.push(tile.image);
+                            continue;
+                        }
+                        let (y, h) = (tile.y_css, tile.h_css);
+                        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut store.stale)
+                            .into_iter()
+                            .partition(|t| !overlaps(t, y, h));
+                        store.stale = keep;
+                        drops.extend(gone.into_iter().map(|t| t.image));
+                        if let Some(old) = store.tiles.insert(tile.index, tile) {
+                            drops.push(old.image);
+                        }
+                        if timing_enabled() && !store.first_tile_logged {
+                            store.first_tile_logged = true;
+                            eprintln!(
+                                "[html {}] first tile on UI {:.1} ms after view creation",
+                                self.id,
+                                store.created.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                    ViewEvent::Evict(indices) => {
+                        for index in indices {
+                            if let Some(old) = store.tiles.remove(&index) {
+                                drops.push(old.image);
+                            }
+                        }
+                    }
+                    ViewEvent::Cursor(cursor) => self.cursor_style = cursor,
+                    ViewEvent::Selection(text) => self.selected_text = text,
+                    ViewEvent::OpenLink(url) => emits.push(HtmlViewEvent::OpenLink(url)),
+                    ViewEvent::ContextMenu {
+                        position,
+                        link,
+                        selection,
+                    } => emits.push(HtmlViewEvent::ContextMenu {
+                        position,
+                        link,
+                        selection,
+                    }),
+                    ViewEvent::Clipboard(text) => clipboard = Some(text),
+                }
+            }
+        }
+        for image in drops {
+            cx.drop_image(image, None);
+        }
+        if let Some(text) = clipboard.filter(|t| !t.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        for ev in emits {
+            cx.emit(ev);
+        }
+        cx.notify();
+    }
+
+    fn local_pos(&self, pos: Point<Pixels>) -> (f32, f32) {
+        let origin = self.store.borrow().bounds.origin;
+        (f32::from(pos.x - origin.x), f32::from(pos.y - origin.y))
+    }
+
+    fn send_pointer(
+        &self,
+        kind: PointerKind,
+        pos: Point<Pixels>,
+        button: MouseEventButton,
+        buttons: MouseEventButtons,
+        mods: Modifiers,
+    ) {
+        let (x, y) = self.local_pos(pos);
+        let _ = self.tx.send(Cmd::Pointer {
+            id: self.id,
+            input: PointerInput {
+                kind,
+                x,
+                y,
+                screen: (f32::from(pos.x), f32::from(pos.y)),
+                button,
+                buttons,
+                mods: to_kb_mods(mods),
+            },
+        });
+    }
+}
+
+impl Drop for BlitzHtmlView {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.tx.send(Cmd::Drop { id: self.id });
+        self.worker_load.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn to_kb_mods(mods: Modifiers) -> keyboard_types::Modifiers {
+    let mut out = keyboard_types::Modifiers::empty();
+    if mods.shift {
+        out.insert(keyboard_types::Modifiers::SHIFT);
+    }
+    if mods.control {
+        out.insert(keyboard_types::Modifiers::CONTROL);
+    }
+    if mods.alt {
+        out.insert(keyboard_types::Modifiers::ALT);
+    }
+    if mods.platform {
+        out.insert(keyboard_types::Modifiers::META);
+    }
+    out
+}
+
+fn map_mouse_button(button: MouseButton) -> MouseEventButton {
+    match button {
+        MouseButton::Left => MouseEventButton::Main,
+        MouseButton::Middle => MouseEventButton::Auxiliary,
+        MouseButton::Right => MouseEventButton::Secondary,
+        MouseButton::Navigate(gpui::NavigationDirection::Back) => MouseEventButton::Fourth,
+        MouseButton::Navigate(gpui::NavigationDirection::Forward) => MouseEventButton::Fifth,
+    }
+}
+
+/// Snap a logical coordinate to the device pixel grid so 1:1 tiles stay sharp.
+fn snap(v: Pixels, scale: f32) -> Pixels {
+    px((f32::from(v) * scale).round() / scale)
+}
+
+impl Render for BlitzHtmlView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (has_tiles, content_h) = {
+            let store = self.store.borrow();
+            (store.has_tiles(), store.content_h)
+        };
+        let prepaint_store = self.store.clone();
+        let paint_store = self.store.clone();
+
+        let surface = canvas(
+            move |bounds, window, _cx| {
+                let mut store = prepaint_store.borrow_mut();
+                store.bounds = bounds;
+                let mask = window.content_mask().bounds;
+                let top = f32::from(mask.top() - bounds.top());
+                let mut bottom = f32::from(mask.bottom() - bounds.top());
+                if store.has_tiles()
+                    && let Some(h) = store.content_h
+                {
+                    bottom = bottom.min(h);
+                }
+                let visible = (bottom > top.max(0.0)).then_some((top.max(0.0), bottom));
+                store.send_viewport(f32::from(bounds.size.width), window.scale_factor(), visible);
+            },
+            move |bounds, _, window, _cx| {
+                let store = paint_store.borrow();
+                let scale = window.scale_factor();
+                let ox = snap(bounds.origin.x, scale);
+                let oy = snap(bounds.origin.y, scale);
+                let mask = window.content_mask().bounds;
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for tile in store.stale.iter().chain(store.tiles.values()) {
+                        let tile_bounds = Bounds {
+                            origin: point(ox, oy + px(tile.y_css)),
+                            size: size(px(tile.w_css), px(tile.h_css)),
+                        };
+                        if !tile_bounds.intersects(&mask) {
+                            continue;
+                        }
+                        let _ = window.paint_image(
+                            tile_bounds,
+                            Corners::default(),
+                            tile.image.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let mut root = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .cursor(self.cursor_style)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
+                    this.dragging = true;
+                    this.send_pointer(
+                        PointerKind::Down,
+                        ev.position,
+                        map_mouse_button(ev.button),
+                        MouseEventButtons::Primary,
+                        ev.modifiers,
+                    );
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
+                    let (x, y) = this.local_pos(ev.position);
+                    let _ = this.tx.send(Cmd::ContextMenu {
+                        id: this.id,
+                        x,
+                        y,
+                        position: ev.position,
+                    });
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, _cx| {
+                let buttons = if ev.pressed_button == Some(MouseButton::Left) {
+                    MouseEventButtons::Primary
+                } else {
+                    if this.dragging {
+                        // The button was released outside the view.
+                        this.dragging = false;
+                        this.send_pointer(
+                            PointerKind::Up,
+                            ev.position,
+                            MouseEventButton::Main,
+                            MouseEventButtons::None,
+                            ev.modifiers,
+                        );
+                    }
+                    MouseEventButtons::None
+                };
+                this.send_pointer(
+                    PointerKind::Move,
+                    ev.position,
+                    MouseEventButton::Main,
+                    buttons,
+                    ev.modifiers,
+                );
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _w, _cx| {
+                    this.dragging = false;
+                    this.send_pointer(
+                        PointerKind::Up,
+                        ev.position,
+                        map_mouse_button(ev.button),
+                        MouseEventButtons::None,
+                        ev.modifiers,
+                    );
+                }),
+            );
+
+        root = match (has_tiles, content_h) {
+            (true, Some(h)) => root.h(px(h)),
+            _ => root.child(
+                div()
+                    .text_color(self.placeholder_color)
+                    .text_size(px(14.0))
+                    .line_height(px(21.0))
+                    .child(self.placeholder.clone()),
+            ),
+        };
+        root.child(surface)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_matches_reading_pane() {
+        let dark = HtmlPalette::from_theme(&FilamentTheme::dark());
+        assert!(dark.dark);
+        assert_eq!(dark.bg, [0x0a, 0x0a, 0x0b]);
+        assert_eq!(dark.fg, [0xec, 0xeb, 0xe7]);
+        assert_eq!(dark.link, [0xff, 0x5b, 0x37]);
+        let light = HtmlPalette::from_theme(&FilamentTheme::light());
+        assert!(!light.dark);
+        assert_eq!(light.bg, [0xf3, 0xf2, 0xee]);
+        assert_eq!(light.fg, [0x11, 0x11, 0x11]);
+    }
+
+    #[test]
+    fn ua_css_has_no_frame_and_theme_colors() {
+        let css = email_ua_css(&HtmlPalette::from_theme(&FilamentTheme::dark()));
+        assert!(!css.contains("12px"));
+        assert!(css.contains("background-color: #0a0a0b"));
+        assert!(css.contains("color: #ecebe7"));
+        assert!(css.contains("a { color: #ff5b37; }"));
+        assert_eq!(css.matches("padding: 0;").count(), 2);
+    }
+}
