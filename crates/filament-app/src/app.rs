@@ -160,6 +160,42 @@ const FULL_SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Messages fetched per mailbox each time the thread list reaches its end.
 const OLDER_BATCH: usize = 50;
 
+/// Typing pauses this long before the query goes to the server.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(450);
+
+/// What a server search ran for. Results only count while the search box,
+/// account, and folder still match.
+#[derive(Debug, Clone, PartialEq)]
+struct SearchKey {
+    query: String,
+    account: Option<String>,
+    selection: FolderSelection,
+}
+
+/// One server mailbox a search went through.
+#[derive(Debug, Clone)]
+struct SearchedMailbox {
+    account_id: String,
+    mailbox: String,
+    role: FolderRole,
+    /// Every match on the server, newest first.
+    uids: Vec<u32>,
+    /// How many of `uids` are downloaded and listed.
+    shown: usize,
+}
+
+/// The server half of the current search.
+#[derive(Debug, Clone)]
+struct ServerSearch {
+    key: SearchKey,
+    mailboxes: Vec<SearchedMailbox>,
+    loading: bool,
+    error: Option<String>,
+    /// The error came from loading more matches, so retrying loads more
+    /// instead of searching again.
+    more_failed: bool,
+}
+
 /// What a sync covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SyncScope {
@@ -188,6 +224,15 @@ enum ListFooter {
     Failed,
     /// Everything on the server is cached.
     Start,
+    /// The query has not gone to the server yet; click to send it.
+    SearchIdle,
+    SearchLoading,
+    /// The server has more matches than are downloaded; click for the next page.
+    SearchMore,
+    /// The server search failed; click to retry.
+    SearchFailed,
+    /// Every server match is listed.
+    SearchDone,
 }
 
 /// Left-rail status line: two 15px lines plus padding, so wrapping toasts never resize
@@ -235,7 +280,18 @@ pub struct MailApp {
     demo_mode: bool,
     show_onboarding: bool,
     store: MailStore,
+    /// Threads matching the search: the local index plus the server's matches.
     fts_hits: Option<HashSet<String>>,
+    /// The server half of the search for the current query.
+    server_search: Option<ServerSearch>,
+    /// A server search job is running (one at a time).
+    search_running: bool,
+    /// Another search was asked for while one ran; start it when that ends.
+    search_pending: bool,
+    /// The query a debounce timer is waiting to send.
+    search_waiting: Option<SearchKey>,
+    /// Bumped by every query edit; a debounce timer only fires for its own.
+    search_generation: u64,
     theme_mode: ThemeMode,
     folder_selection: FolderSelection,
     active_account: Option<String>,
@@ -525,6 +581,11 @@ impl MailApp {
             show_onboarding,
             store,
             fts_hits: None,
+            server_search: None,
+            search_running: false,
+            search_pending: false,
+            search_waiting: None,
+            search_generation: 0,
             theme_mode,
             folder_selection: FolderSelection::Role(FolderRole::Inbox),
             active_account: None,
@@ -716,14 +777,330 @@ impl MailApp {
         )
     }
 
+    /// Recomputes the search hits: the local index, plus the server's matches
+    /// when they belong to the current query, account, and folder.
     fn refresh_search_fts(&mut self) {
         if self.demo_mode || self.search_query.as_str().trim().is_empty() {
             self.fts_hits = None;
             return;
         }
-        if let Some(db) = &self.db {
-            self.fts_hits = db.search_fts_thread_ids(self.search_query.as_str()).ok();
+        let key = self.search_key();
+        let Some(db) = &self.db else {
+            return;
+        };
+        let mut hits = db.search_fts_thread_ids(self.search_query.as_str()).ok();
+        if let Some(search) = self
+            .server_search
+            .as_ref()
+            .filter(|s| key.as_ref() == Some(&s.key))
+        {
+            let hits = hits.get_or_insert_with(HashSet::new);
+            for mb in &search.mailboxes {
+                if let Ok(ids) =
+                    db.thread_ids_for_uids(&mb.account_id, &mb.mailbox, &mb.uids[..mb.shown])
+                {
+                    hits.extend(ids);
+                }
+            }
         }
+        self.fts_hits = hits;
+    }
+
+    /// The query, account, and folder a server search would run for now.
+    fn search_key(&self) -> Option<SearchKey> {
+        let query = self.search_query.as_str().trim();
+        if self.demo_mode || query.is_empty() {
+            return None;
+        }
+        Some(SearchKey {
+            query: query.to_string(),
+            account: self.active_account.clone(),
+            selection: self.folder_selection.clone(),
+        })
+    }
+
+    /// Server mailboxes the open folder covers, grouped by account. Flagged is
+    /// virtual, so it searches the main mailboxes for flagged matches.
+    fn search_targets(&self) -> Vec<(AccountConfig, Vec<imap_smtp::SearchTarget>)> {
+        let flagged = self.folder_selection == FolderSelection::Role(FolderRole::Flagged);
+        let sources: Vec<(String, String, FolderRole)> = if flagged {
+            self.store
+                .mailboxes
+                .iter()
+                .filter(|mb| {
+                    matches!(
+                        mb.role,
+                        Some(FolderRole::Inbox | FolderRole::Archive | FolderRole::Sent)
+                    )
+                })
+                .filter(|mb| {
+                    self.active_account
+                        .as_deref()
+                        .is_none_or(|a| a == mb.account_id)
+                })
+                .filter_map(|mb| Some((mb.account_id.clone(), mb.name.clone(), mb.role?)))
+                .collect()
+        } else {
+            self.mailboxes_for_selection(&self.folder_selection)
+        };
+        let mut out: Vec<(AccountConfig, Vec<imap_smtp::SearchTarget>)> = Vec::new();
+        for (account_id, mailbox, role) in sources {
+            let target = imap_smtp::SearchTarget {
+                mailbox,
+                role,
+                flagged_only: flagged,
+            };
+            if let Some((_, targets)) = out.iter_mut().find(|(cfg, _)| cfg.id == account_id) {
+                targets.push(target);
+            } else if let Some(cfg) = self.config.accounts.iter().find(|a| a.id == account_id) {
+                out.push((cfg.clone(), vec![target]));
+            }
+        }
+        out
+    }
+
+    /// Sends the query to the server once typing pauses. Results the server
+    /// already gave for this exact query and folder are kept.
+    fn schedule_server_search(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.search_key() else {
+            self.server_search = None;
+            self.search_waiting = None;
+            return;
+        };
+        if self.server_search.as_ref().is_some_and(|s| s.key == key)
+            || self.search_waiting.as_ref() == Some(&key)
+        {
+            return;
+        }
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        self.search_waiting = Some(key);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.search_generation != generation {
+                    return;
+                }
+                app.search_waiting = None;
+                app.start_server_search(false, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The account or folder changed under a search: drop the old server
+    /// matches and search the new scope.
+    fn search_scope_changed(&mut self, cx: &mut Context<Self>) {
+        if self.search_query.as_str().trim().is_empty() {
+            return;
+        }
+        self.refresh_search_fts();
+        self.schedule_server_search(cx);
+    }
+
+    /// Empties the search box and forgets the server matches.
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_query.clear();
+        self.fts_hits = None;
+        self.server_search = None;
+        self.search_waiting = None;
+        self.search_generation += 1;
+        self.ensure_valid_selection(cx);
+        cx.notify();
+    }
+
+    /// Runs the current query on the server: every mailbox behind the open
+    /// folder is searched and its newest matches are downloaded. `force`
+    /// repeats a search that already has results.
+    fn start_server_search(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(key) = self.search_key() else {
+            return;
+        };
+        if self.search_running {
+            self.search_pending = true;
+            return;
+        }
+        if !force
+            && self
+                .server_search
+                .as_ref()
+                .is_some_and(|s| s.key == key && s.error.is_none())
+        {
+            return;
+        }
+        let targets = self.search_targets();
+        if targets.is_empty() {
+            return;
+        }
+        self.search_waiting = None;
+        self.server_search = Some(ServerSearch {
+            key: key.clone(),
+            mailboxes: Vec::new(),
+            loading: true,
+            error: None,
+            more_failed: false,
+        });
+        self.search_running = true;
+        self.ensure_spinner(cx);
+        cx.notify();
+        let query = key.query.clone();
+        let job = run_blocking("server-search", move || {
+            let mut db = MailDb::open_default().map_err(|e| format!("SQLite error: {e}"))?;
+            let mut found = Vec::new();
+            let mut fetched = 0usize;
+            let mut first_err: Option<String> = None;
+            for (cfg, targets) in targets {
+                let result = oauth::load_session_secret(&cfg)
+                    .map_err(|e| e.to_string())
+                    .and_then(|secret| {
+                        imap_smtp::search_mailboxes(
+                            &cfg,
+                            &secret,
+                            &query,
+                            &targets,
+                            &mut db,
+                            imap_smtp::SEARCH_PAGE,
+                        )
+                        .map_err(|e| format!("{e:#}"))
+                    });
+                match result {
+                    Ok(results) => {
+                        for (target, result) in targets.into_iter().zip(results) {
+                            fetched += result.fetched;
+                            let shown = result.uids.len().min(imap_smtp::SEARCH_PAGE);
+                            found.push(SearchedMailbox {
+                                account_id: cfg.id.clone(),
+                                mailbox: target.mailbox,
+                                role: target.role,
+                                uids: result.uids,
+                                shown,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        first_err.get_or_insert(format!("{}: {err}", cfg.label));
+                    }
+                }
+            }
+            Ok::<_, String>((found, fetched, first_err))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                app.search_running = false;
+                let (found, fetched, error) = match result {
+                    Ok((found, fetched, first_err)) => (found, fetched, first_err),
+                    Err(err) => (Vec::new(), 0, Some(err)),
+                };
+                if let Some(search) = app.server_search.as_mut().filter(|s| s.key == key) {
+                    search.mailboxes = found;
+                    search.loading = false;
+                    search.error = error.clone();
+                    if let Some(err) = error {
+                        app.status_toast = format!("Server search failed: {err}");
+                    }
+                }
+                app.finish_search_job(fetched, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads the next page of server matches for the current search.
+    fn load_more_search_results(&mut self, cx: &mut Context<Self>) {
+        if self.search_running {
+            return;
+        }
+        let Some(key) = self.search_key() else {
+            return;
+        };
+        let Some(search) = self.server_search.as_mut().filter(|s| s.key == key) else {
+            return;
+        };
+        let page = imap_smtp::SEARCH_PAGE;
+        let mut pages: Vec<(AccountConfig, Vec<(String, FolderRole, Vec<u32>)>)> = Vec::new();
+        for mb in &search.mailboxes {
+            let next = &mb.uids[mb.shown..mb.uids.len().min(mb.shown + page)];
+            if next.is_empty() {
+                continue;
+            }
+            let entry = (mb.mailbox.clone(), mb.role, next.to_vec());
+            if let Some((_, list)) = pages.iter_mut().find(|(cfg, _)| cfg.id == mb.account_id) {
+                list.push(entry);
+            } else if let Some(cfg) = self.config.accounts.iter().find(|a| a.id == mb.account_id) {
+                pages.push((cfg.clone(), vec![entry]));
+            }
+        }
+        if pages.is_empty() {
+            return;
+        }
+        search.loading = true;
+        search.error = None;
+        search.more_failed = false;
+        self.search_running = true;
+        self.ensure_spinner(cx);
+        cx.notify();
+        let job = run_blocking("search-more", move || {
+            let mut db = MailDb::open_default().map_err(|e| format!("SQLite error: {e}"))?;
+            let mut fetched = 0usize;
+            let mut first_err: Option<String> = None;
+            for (cfg, pages) in pages {
+                let result = oauth::load_session_secret(&cfg)
+                    .map_err(|e| e.to_string())
+                    .and_then(|secret| {
+                        imap_smtp::fetch_search_hits(&cfg, &secret, &pages, &mut db)
+                            .map_err(|e| format!("{e:#}"))
+                    });
+                match result {
+                    Ok(n) => fetched += n,
+                    Err(err) => {
+                        first_err.get_or_insert(format!("{}: {err}", cfg.label));
+                    }
+                }
+            }
+            Ok::<_, String>((fetched, first_err))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await.and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                app.search_running = false;
+                let (fetched, error) = match result {
+                    Ok((fetched, first_err)) => (fetched, first_err),
+                    Err(err) => (0, Some(err)),
+                };
+                if let Some(search) = app.server_search.as_mut().filter(|s| s.key == key) {
+                    search.loading = false;
+                    match error {
+                        Some(err) => {
+                            app.status_toast = format!("Could not load more matches: {err}");
+                            search.error = Some(err);
+                            search.more_failed = true;
+                        }
+                        None => {
+                            for mb in &mut search.mailboxes {
+                                mb.shown = mb.uids.len().min(mb.shown + page);
+                            }
+                        }
+                    }
+                }
+                app.finish_search_job(fetched, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// After a search job: show what it downloaded and start a search that
+    /// was asked for while it ran.
+    fn finish_search_job(&mut self, fetched: usize, cx: &mut Context<Self>) {
+        if fetched > 0 {
+            self.reload_store_from_db(cx);
+        }
+        self.refresh_search_fts();
+        self.ensure_valid_selection(cx);
+        if std::mem::take(&mut self.search_pending) {
+            self.start_server_search(false, cx);
+        }
+        cx.notify();
     }
 
     fn selected_thread_index(&self) -> Option<usize> {
@@ -1231,7 +1608,7 @@ impl MailApp {
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {
-                        if !app.is_syncing && !app.older_loading {
+                        if !app.is_syncing && !app.older_loading && !app.search_running {
                             app.spinner_running = false;
                             return false;
                         }
@@ -1491,10 +1868,10 @@ impl MailApp {
 
     /// The thread list's last row for the open folder, if it has one.
     fn list_footer(&self) -> Option<ListFooter> {
-        if self.demo_mode
-            || !self.search_query.as_str().trim().is_empty()
-            || self.mailboxes_for_selection(&self.folder_selection).is_empty()
-        {
+        if !self.demo_mode && !self.search_query.as_str().trim().is_empty() {
+            return self.search_footer();
+        }
+        if self.demo_mode || self.mailboxes_for_selection(&self.folder_selection).is_empty() {
             return None;
         }
         Some(if self.older_loading {
@@ -1510,6 +1887,52 @@ impl MailApp {
         } else {
             ListFooter::More
         })
+    }
+
+    /// The thread list's last row during a search: the server search's state.
+    fn search_footer(&self) -> Option<ListFooter> {
+        let key = self.search_key()?;
+        if self.search_targets().is_empty() {
+            return None;
+        }
+        Some(match self.server_search.as_ref().filter(|s| s.key == key) {
+            Some(s) if s.loading => ListFooter::SearchLoading,
+            Some(s) if s.error.is_some() => ListFooter::SearchFailed,
+            Some(s) if s.mailboxes.iter().any(|m| m.shown < m.uids.len()) => {
+                ListFooter::SearchMore
+            }
+            Some(_) => ListFooter::SearchDone,
+            None if self.search_running || self.search_waiting.as_ref() == Some(&key) => {
+                ListFooter::SearchLoading
+            }
+            None => ListFooter::SearchIdle,
+        })
+    }
+
+    /// A click on the thread list's last row (or the empty list's button).
+    fn activate_list_footer(&mut self, footer: ListFooter, cx: &mut Context<Self>) {
+        match footer {
+            ListFooter::More | ListFooter::Failed => {
+                self.older_error = None;
+                self.load_older(cx);
+            }
+            ListFooter::SearchMore => self.load_more_search_results(cx),
+            ListFooter::SearchFailed
+                if self
+                    .server_search
+                    .as_ref()
+                    .is_some_and(|s| s.more_failed) =>
+            {
+                self.load_more_search_results(cx);
+            }
+            ListFooter::SearchIdle | ListFooter::SearchFailed => {
+                self.start_server_search(true, cx);
+            }
+            ListFooter::Loading
+            | ListFooter::Start
+            | ListFooter::SearchLoading
+            | ListFooter::SearchDone => {}
+        }
     }
 
     /// Scrollback: fetches the next batch of older messages for the open folder.
@@ -1602,6 +2025,7 @@ impl MailApp {
             account_id: account_id.clone(),
             mailbox_name: mailbox_name.clone(),
         };
+        self.search_scope_changed(cx);
         self.ensure_valid_selection(cx);
 
         // If no cached messages for this custom folder yet and not in demo mode, sync it on demand
@@ -3015,6 +3439,7 @@ impl MailApp {
     fn after_input_edit(&mut self, input: ActiveInput, cx: &mut Context<Self>) {
         match input {
             ActiveInput::Search => {
+                self.schedule_server_search(cx);
                 self.refresh_search_fts();
                 self.ensure_valid_selection(cx);
             }
@@ -3181,6 +3606,9 @@ impl MailApp {
                 InputKeyOutcome::Submit => match active {
                     ActiveInput::Search => {
                         self.active_input = ActiveInput::None;
+                        self.search_generation += 1;
+                        self.search_waiting = None;
+                        self.start_server_search(false, cx);
                         self.refresh_search_fts();
                         self.ensure_valid_selection(cx);
                         cx.notify();
@@ -4016,6 +4444,7 @@ impl MailApp {
             } => self.select_custom_folder(account_id, mailbox_name, cx),
             FolderSelection::Role(role) => {
                 self.folder_selection = FolderSelection::Role(role);
+                self.search_scope_changed(cx);
                 self.ensure_valid_selection(cx);
                 self.sync_role_if_empty(role, cx);
                 cx.notify();
@@ -4034,6 +4463,7 @@ impl MailApp {
             _ => {}
         }
         self.active_account = account_id;
+        self.search_scope_changed(cx);
         self.ensure_valid_selection(cx);
         cx.notify();
     }
@@ -4517,15 +4947,15 @@ impl MailApp {
             } else {
                 fl_button("btn-clear-search", "Clear", None, ButtonVariant::Ghost, theme)
                     .h(px(24.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_query.clear();
-                        this.fts_hits = None;
-                        this.ensure_valid_selection(cx);
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_search(cx)))
                     .into_any_element()
             });
 
+        let empty_footer = if visible.is_empty() {
+            self.list_footer()
+        } else {
+            None
+        };
         let list_body: AnyElement = if visible.is_empty() {
             div()
                 .flex_1()
@@ -4552,31 +4982,24 @@ impl MailApp {
                             div()
                                 .text_color(theme.mute)
                                 .text_size(px(13.0))
-                                .child("No conversations match the current mailbox or filter."),
+                                .child(empty_list_message(empty_footer)),
                         )
-                        .when(
-                            matches!(
-                                self.list_footer(),
-                                Some(ListFooter::More | ListFooter::Loading | ListFooter::Failed)
-                            ),
-                            |panel| {
-                                let loading = self.older_loading;
+                        .when_some(
+                            empty_footer.and_then(|footer| {
+                                empty_list_action(footer).map(|label| (footer, label))
+                            }),
+                            |panel, (footer, label)| {
                                 panel.child(
                                     div().pt(px(4.0)).child(
                                         fl_button(
                                             "btn-load-older-empty",
-                                            if loading {
-                                                "Checking the server…"
-                                            } else {
-                                                "Load messages from the server"
-                                            },
+                                            label,
                                             None,
                                             ButtonVariant::Secondary,
                                             theme,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.older_error = None;
-                                            this.load_older(cx);
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.activate_list_footer(footer, cx);
                                         })),
                                     ),
                                 )
@@ -7400,10 +7823,7 @@ fn render_list_footer(
     let retry = |row: gpui::Stateful<gpui::Div>, cx: &mut Context<MailApp>| {
         row.cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.older_error = None;
-                this.load_older(cx);
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.activate_list_footer(footer, cx)))
     };
     match footer {
         ListFooter::Loading => row
@@ -7417,6 +7837,42 @@ fn render_list_footer(
             .child(div().text_color(theme.ink).child("Retry")),
         ListFooter::Start => row
             .child(format!("Start of {folder_name}")),
+        ListFooter::SearchLoading => row
+            .child(fl_spinner(spinner_frame, BUTTON_LINE_HEIGHT, theme))
+            .child("Searching the server…"),
+        ListFooter::SearchIdle => retry(row, cx)
+            .child(fl_icon(Icon::Sync, ICON_SIZE, theme.mute))
+            .child(format!("Search {folder_name} on the server")),
+        ListFooter::SearchMore => retry(row, cx)
+            .child(fl_icon(Icon::Sync, ICON_SIZE, theme.mute))
+            .child("Load more matches from the server"),
+        ListFooter::SearchFailed => retry(row, cx)
+            .child("Server search failed ·")
+            .child(div().text_color(theme.ink).child("Retry")),
+        ListFooter::SearchDone => row.child("No more matches on the server"),
+    }
+}
+
+/// The empty thread list's explanation, given its footer state.
+fn empty_list_message(footer: Option<ListFooter>) -> &'static str {
+    match footer {
+        Some(ListFooter::SearchLoading) => "Nothing cached matches. Searching the server…",
+        Some(ListFooter::SearchDone) => "No conversations match, here or on the server.",
+        Some(ListFooter::SearchFailed) => "Nothing cached matches, and the server search failed.",
+        Some(ListFooter::SearchIdle | ListFooter::SearchMore) => "Nothing cached matches yet.",
+        _ => "No conversations match the current mailbox or filter.",
+    }
+}
+
+/// The empty thread list's button for a footer state, if it has one.
+fn empty_list_action(footer: ListFooter) -> Option<&'static str> {
+    match footer {
+        ListFooter::More | ListFooter::Failed => Some("Load messages from the server"),
+        ListFooter::Loading => Some("Checking the server…"),
+        ListFooter::SearchIdle => Some("Search the server"),
+        ListFooter::SearchMore => Some("Load more matches from the server"),
+        ListFooter::SearchFailed => Some("Retry the server search"),
+        ListFooter::SearchLoading | ListFooter::SearchDone | ListFooter::Start => None,
     }
 }
 

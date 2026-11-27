@@ -230,6 +230,11 @@ pub struct ServerCaps {
     pub uidplus: bool,
     pub move_ext: bool,
     pub condstore: bool,
+    /// Gmail's extensions (`X-GM-RAW` search).
+    pub gmail: bool,
+    /// Non-synchronizing literals (`LITERAL+` or `LITERAL-`), so UTF-8 search
+    /// text can go out without waiting for a continuation.
+    pub literal_plus: bool,
 }
 
 impl ServerCaps {
@@ -239,6 +244,8 @@ impl ServerCaps {
             uidplus: caps.has_str("UIDPLUS"),
             move_ext: caps.has_str("MOVE"),
             condstore: caps.has_str("CONDSTORE") || caps.has_str("QRESYNC"),
+            gmail: caps.has_str("X-GM-EXT-1"),
+            literal_plus: caps.has_str("LITERAL+") || caps.has_str("LITERAL-"),
         })
     }
 }
@@ -633,7 +640,7 @@ fn sync_mailbox_with_session(
         let on_server: HashSet<u32> = if selected.exists == 0 {
             HashSet::new()
         } else {
-            let found = session.uid_search(format!("UID {min_local}:*"))?;
+            let found = session.uid_search(cached_and_newer_query(&local))?;
             found.into_iter().filter(|&u| u >= min_local).collect()
         };
 
@@ -685,6 +692,28 @@ fn sync_mailbox_with_session(
     Ok(report)
 }
 
+/// Longest cached-UID set sent in one sync SEARCH. Past this the sync lists
+/// every UID from the oldest cached one instead.
+const MAX_CACHED_SET_LEN: usize = 4000;
+
+/// The sync's UID SEARCH: which cached UIDs (`local`, ascending, non-empty)
+/// are still on the server, plus every UID above the newest. Asking for the
+/// cached set rather than `oldest:*` keeps an old message a search pulled in
+/// from making every sync list the whole mailbox after it.
+fn cached_and_newer_query(local: &[u32]) -> String {
+    let (Some(&min), Some(&max)) = (local.first(), local.last()) else {
+        return "ALL".to_string();
+    };
+    let set = compress_uid_set(local);
+    if set.len() > MAX_CACHED_SET_LEN {
+        return format!("UID {min}:*");
+    }
+    match max.checked_add(1) {
+        Some(next) => format!("OR UID {set} UID {next}:*"),
+        None => format!("UID {set}"),
+    }
+}
+
 /// Downloads `uids` from the selected mailbox into the cache, without marking
 /// them read. Returns how many were stored.
 fn download_uids(
@@ -730,18 +759,17 @@ pub struct OlderBatch {
     pub exhausted: bool,
 }
 
-/// The `count` UIDs to fetch next for scrollback: the newest of those older than
-/// everything cached (`oldest_cached`), or the newest overall when nothing is.
-/// Also says whether that empties the mailbox.
-pub fn older_uids_to_fetch(
-    on_server: &[u32],
-    oldest_cached: Option<u32>,
-    count: usize,
-) -> (Vec<u32>, bool) {
+/// The `count` UIDs to fetch next for scrollback: the newest server UIDs below
+/// the newest cached one that are not cached yet, or the newest overall when
+/// nothing is. Gaps left by search results are filled on the way down. Also
+/// says whether that empties the mailbox.
+pub fn older_uids_to_fetch(on_server: &[u32], cached: &[u32], count: usize) -> (Vec<u32>, bool) {
+    let newest_cached = cached.iter().max().copied();
+    let cached: HashSet<u32> = cached.iter().copied().collect();
     let mut older: Vec<u32> = on_server
         .iter()
         .copied()
-        .filter(|&u| oldest_cached.is_none_or(|oldest| u < oldest))
+        .filter(|&u| newest_cached.is_none_or(|newest| u < newest) && !cached.contains(&u))
         .collect();
     older.sort_unstable_by(|a, b| b.cmp(a));
     older.dedup();
@@ -750,8 +778,8 @@ pub fn older_uids_to_fetch(
     (older, exhausted)
 }
 
-/// Scrollback: downloads up to `count` messages older than the oldest cached
-/// one in `mailbox_name` (or the newest `count` if nothing is cached).
+/// Scrollback: downloads up to `count` uncached messages older than the newest
+/// cached one in `mailbox_name` (or the newest `count` if nothing is cached).
 pub fn fetch_older_messages(
     cfg: &AccountConfig,
     secret: &str,
@@ -776,22 +804,191 @@ pub fn fetch_older_messages(
         // A changed UIDVALIDITY purges the stale cache; scrollback then starts over.
         db.check_uid_validity(&cfg.id, mailbox_name, validity)?;
     }
-    let oldest = db.local_uids(&cfg.id, mailbox_name)?.first().copied();
-    let on_server: Vec<u32> = match oldest {
+    let cached = db.local_uids(&cfg.id, mailbox_name)?;
+    let on_server: Vec<u32> = match cached.last() {
         _ if selected.exists == 0 => Vec::new(),
         Some(0 | 1) => Vec::new(),
-        Some(oldest) => session
-            .uid_search(format!("UID 1:{}", oldest - 1))?
+        Some(newest) => session
+            .uid_search(format!("UID 1:{newest}"))?
             .into_iter()
             .collect(),
         None => session.uid_search("ALL")?.into_iter().collect(),
     };
-    let (uids, mut exhausted) = older_uids_to_fetch(&on_server, oldest, count);
+    let (uids, mut exhausted) = older_uids_to_fetch(&on_server, &cached, count);
     let fetched = download_uids(&mut session, &cfg.id, mailbox_name, role, db, &uids)?;
     // Nothing usable came back: stop rather than ask again forever.
     exhausted |= fetched == 0;
     let _ = session.logout();
     Ok(OlderBatch { fetched, exhausted })
+}
+
+/// Newest server matches downloaded per mailbox for each page of search
+/// results.
+pub const SEARCH_PAGE: usize = 50;
+
+/// Longest search text sent to the server, in bytes.
+const MAX_SEARCH_LEN: usize = 1000;
+
+/// Search text as an IMAP string: quoted when ASCII, otherwise a
+/// non-synchronizing literal. `None` when the text needs a literal and the
+/// server only takes literals after a continuation round trip.
+fn search_string(text: &str, literal_plus: bool) -> Option<String> {
+    if text.is_ascii() {
+        Some(format!("\"{}\"", escape_quoted(text)))
+    } else if literal_plus {
+        Some(format!("{{{}+}}\r\n{text}", text.len()))
+    } else {
+        None
+    }
+}
+
+/// UID SEARCH criteria for what was typed in the search box. Gmail gets the
+/// text as a Gmail search (`X-GM-RAW`, so `from:` and the other operators
+/// work). Other servers get one `TEXT` key per word, and every word must
+/// match. `flagged_only` adds `FLAGGED`. `None` when there is nothing to
+/// search for, or the text is not ASCII and the server lacks `LITERAL+`.
+pub fn search_criteria(query: &str, caps: ServerCaps, flagged_only: bool) -> Option<String> {
+    let query: String = query.chars().filter(|c| !c.is_control()).collect();
+    let query = query.trim();
+    if query.is_empty() || query.len() > MAX_SEARCH_LEN {
+        return None;
+    }
+    let mut keys = Vec::new();
+    if caps.gmail {
+        keys.push(format!("X-GM-RAW {}", search_string(query, caps.literal_plus)?));
+    } else {
+        for word in query.split_whitespace() {
+            let word: String = word.chars().filter(|c| *c != '"').collect();
+            if !word.is_empty() {
+                keys.push(format!("TEXT {}", search_string(&word, caps.literal_plus)?));
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+    }
+    if flagged_only {
+        keys.push("FLAGGED".to_string());
+    }
+    let charset = if query.is_ascii() { "" } else { "CHARSET UTF-8 " };
+    Some(format!("{charset}{}", keys.join(" ")))
+}
+
+/// A server mailbox to search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchTarget {
+    pub mailbox: String,
+    pub role: FolderRole,
+    /// Only `\Flagged` messages (the virtual Flagged folder).
+    pub flagged_only: bool,
+}
+
+/// What a server search found in one mailbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailboxSearch {
+    /// Every match on the server, newest (highest UID) first.
+    pub uids: Vec<u32>,
+    /// Matches downloaded because they were not cached yet.
+    pub fetched: usize,
+}
+
+/// Opens `mailbox` read-only and checks its UIDVALIDITY (a change purges the
+/// cached copy). `false` when the server refuses to open it.
+fn examine_checked(
+    session: &mut Session<Connection>,
+    db: &mut MailDb,
+    account_id: &str,
+    mailbox: &str,
+) -> anyhow::Result<bool> {
+    let opened = match session.examine(mailbox) {
+        Ok(mb) => mb,
+        Err(imap::Error::No(_) | imap::Error::Bad(_)) => return Ok(false),
+        Err(err) => return Err(err).with_context(|| format!("opening {mailbox}")),
+    };
+    if let Some(validity) = opened.uid_validity {
+        db.check_uid_validity(account_id, mailbox, validity)?;
+    }
+    Ok(true)
+}
+
+/// Downloads whichever of `uids` in the open mailbox are not cached yet.
+fn download_missing(
+    session: &mut Session<Connection>,
+    account_id: &str,
+    mailbox: &str,
+    role: FolderRole,
+    db: &mut MailDb,
+    uids: &[u32],
+) -> anyhow::Result<usize> {
+    let cached: HashSet<u32> = db.local_uids(account_id, mailbox)?.into_iter().collect();
+    let missing: Vec<u32> = uids.iter().copied().filter(|u| !cached.contains(u)).collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    download_uids(session, account_id, mailbox, role, db, &missing)
+}
+
+/// Runs `query` on the server in each of `targets` over one connection and
+/// downloads the newest `page` matches of each that are not cached yet. The
+/// results line up with `targets`; a mailbox the server will not open has no
+/// matches.
+pub fn search_mailboxes(
+    cfg: &AccountConfig,
+    secret: &str,
+    query: &str,
+    targets: &[SearchTarget],
+    db: &mut MailDb,
+    page: usize,
+) -> anyhow::Result<Vec<MailboxSearch>> {
+    let mut session = connect_imap(cfg, secret)?;
+    let caps = ServerCaps::query(&mut session).unwrap_or_default();
+    let result = (|| {
+        let mut out = Vec::with_capacity(targets.len());
+        for target in targets {
+            let criteria = search_criteria(query, caps, target.flagged_only)
+                .context("the server cannot search for this text")?;
+            if !examine_checked(&mut session, db, &cfg.id, &target.mailbox)? {
+                out.push(MailboxSearch::default());
+                continue;
+            }
+            let mut uids: Vec<u32> = session
+                .uid_search(&criteria)
+                .with_context(|| format!("searching {}", target.mailbox))?
+                .into_iter()
+                .collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            let newest = &uids[..uids.len().min(page)];
+            let fetched =
+                download_missing(&mut session, &cfg.id, &target.mailbox, target.role, db, newest)?;
+            out.push(MailboxSearch { uids, fetched });
+        }
+        Ok(out)
+    })();
+    let _ = session.logout();
+    result
+}
+
+/// The next page of a search: downloads whichever of each mailbox's `uids`
+/// are not cached yet, over one connection. Returns how many were stored.
+pub fn fetch_search_hits(
+    cfg: &AccountConfig,
+    secret: &str,
+    pages: &[(String, FolderRole, Vec<u32>)],
+    db: &mut MailDb,
+) -> anyhow::Result<usize> {
+    let mut session = connect_imap(cfg, secret)?;
+    let result = (|| {
+        let mut fetched = 0;
+        for (mailbox, role, uids) in pages {
+            if uids.is_empty() || !examine_checked(&mut session, db, &cfg.id, mailbox)? {
+                continue;
+            }
+            fetched += download_missing(&mut session, &cfg.id, mailbox, *role, db, uids)?;
+        }
+        Ok(fetched)
+    })();
+    let _ = session.logout();
+    result
 }
 
 pub fn sync_account(
@@ -1428,22 +1625,95 @@ mod tests {
 
     #[test]
     fn scrollback_takes_the_newest_uids_below_the_cache() {
-        // Cached 50..; server also has 1..49 (with a gap). Take the newest 10 below 50.
-        let server: Vec<u32> = (1..=49).filter(|u| *u != 45).collect();
-        let (uids, exhausted) = older_uids_to_fetch(&server, Some(50), 10);
+        // Cached 50..60; server also has 1..49 (with a gap). Take the newest 10 below 50.
+        let cached: Vec<u32> = (50..=60).collect();
+        let server: Vec<u32> = (1..=60).filter(|u| *u != 45).collect();
+        let (uids, exhausted) = older_uids_to_fetch(&server, &cached, 10);
         assert_eq!(uids, vec![49, 48, 47, 46, 44, 43, 42, 41, 40, 39]);
         assert!(!exhausted);
         // The last few: everything left, and the mailbox is done.
-        let (uids, exhausted) = older_uids_to_fetch(&[3, 1, 2], Some(4), 10);
+        let (uids, exhausted) = older_uids_to_fetch(&[3, 1, 2, 4], &[4], 10);
         assert_eq!(uids, vec![3, 2, 1]);
         assert!(exhausted);
-        // A UID at or above the oldest cached one is never refetched.
-        let (uids, _) = older_uids_to_fetch(&[50, 60, 7], Some(50), 10);
+        // Nothing at or above the newest cached UID is fetched here (that is sync's job).
+        let (uids, _) = older_uids_to_fetch(&[50, 60, 7], &[50], 10);
         assert_eq!(uids, vec![7]);
         // Nothing cached yet: the newest overall.
-        let (uids, exhausted) = older_uids_to_fetch(&[5, 9, 7], None, 2);
+        let (uids, exhausted) = older_uids_to_fetch(&[5, 9, 7], &[], 2);
         assert_eq!(uids, vec![9, 7]);
         assert!(!exhausted);
+    }
+
+    #[test]
+    fn scrollback_fills_the_gap_above_an_old_search_hit() {
+        // A search cached UID 5; the regular cache is 90..100. Scrollback
+        // continues below 90 instead of jumping under 5.
+        let mut cached: Vec<u32> = (90..=100).collect();
+        cached.insert(0, 5);
+        let server: Vec<u32> = (1..=100).collect();
+        let (uids, exhausted) = older_uids_to_fetch(&server, &cached, 3);
+        assert_eq!(uids, vec![89, 88, 87]);
+        assert!(!exhausted);
+        let (uids, _) = older_uids_to_fetch(&server, &cached, 100);
+        assert!(!uids.contains(&5));
+        assert_eq!(uids.len(), 88);
+    }
+
+    #[test]
+    fn search_criteria_per_server() {
+        let plain = ServerCaps::default();
+        assert_eq!(
+            search_criteria("  invoice  march ", plain, false).as_deref(),
+            Some(r#"TEXT "invoice" TEXT "march""#)
+        );
+        // Quotes are dropped per word; backslashes are escaped.
+        assert_eq!(
+            search_criteria(r#""a\b" c"#, plain, true).as_deref(),
+            Some(r#"TEXT "a\\b" TEXT "c" FLAGGED"#)
+        );
+        assert_eq!(search_criteria("   ", plain, false), None);
+        assert_eq!(search_criteria(r#""""#, plain, false), None);
+        // Control characters never reach the wire.
+        assert_eq!(
+            search_criteria("a\r\nb", plain, false).as_deref(),
+            Some(r#"TEXT "ab""#)
+        );
+
+        // UTF-8 needs a non-synchronizing literal.
+        assert_eq!(search_criteria("café", plain, false), None);
+        let literal = ServerCaps {
+            literal_plus: true,
+            ..ServerCaps::default()
+        };
+        assert_eq!(
+            search_criteria("café bar", literal, false).as_deref(),
+            Some("CHARSET UTF-8 TEXT {5+}\r\ncafé TEXT \"bar\"")
+        );
+
+        // Gmail takes the whole text as a Gmail search.
+        let gmail = ServerCaps {
+            gmail: true,
+            literal_plus: true,
+            ..ServerCaps::default()
+        };
+        assert_eq!(
+            search_criteria(r#"from:bob "q3 report""#, gmail, false).as_deref(),
+            Some(r#"X-GM-RAW "from:bob \"q3 report\"""#)
+        );
+        assert_eq!(
+            search_criteria("über", gmail, true).as_deref(),
+            Some("CHARSET UTF-8 X-GM-RAW {5+}\r\nüber FLAGGED")
+        );
+    }
+
+    #[test]
+    fn sync_asks_for_the_cached_set_and_anything_newer() {
+        assert_eq!(cached_and_newer_query(&[5, 90, 91, 92]), "OR UID 5,90:92 UID 93:*");
+        assert_eq!(cached_and_newer_query(&[7]), "OR UID 7 UID 8:*");
+        assert_eq!(cached_and_newer_query(&[u32::MAX]), format!("UID {}", u32::MAX));
+        // Too fragmented to send: everything from the oldest cached UID.
+        let sparse: Vec<u32> = (1..5000).map(|u| u * 2).collect();
+        assert_eq!(cached_and_newer_query(&sparse), "UID 2:*");
     }
 
     #[test]

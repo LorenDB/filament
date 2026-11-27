@@ -262,6 +262,36 @@ impl MailDb {
         Ok(hits)
     }
 
+    /// Threads holding the cached copies of `uids` in `mailbox`. Server search
+    /// hits become list rows this way.
+    pub fn thread_ids_for_uids(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> anyhow::Result<HashSet<String>> {
+        let mut hits = HashSet::new();
+        for chunk in uids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT DISTINCT thread_key FROM messages
+                 WHERE account_id = ? AND imap_mailbox = ? AND imap_uid IN ({placeholders})"
+            ))?;
+            let mut values: Vec<rusqlite::types::Value> = vec![
+                account_id.to_string().into(),
+                mailbox.to_string().into(),
+            ];
+            values.extend(chunk.iter().map(|&u| rusqlite::types::Value::from(i64::from(u))));
+            let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for key in rows {
+                hits.insert(format!("{account_id}::{}", key?));
+            }
+        }
+        Ok(hits)
+    }
+
     /// Sets unread/flagged on every message of the thread and returns the
     /// IMAP refs of all its copies.
     pub fn update_thread_flags(
@@ -1705,6 +1735,45 @@ mod tests {
         assert_eq!(threads[0].messages.len(), 3);
         assert_eq!(threads[0].messages[2].references, Vec::<String>::new());
         assert_eq!(threads[0].messages[1].references, vec!["a@x".to_string()]);
+    }
+
+    #[test]
+    fn thread_ids_for_uids_maps_server_hits_to_threads() {
+        let tmp = TempDir::new("uidhits");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>"), ("Subject", "Plan")], 1))
+            .unwrap();
+        db.upsert_parsed_email(&inbox(
+            2,
+            &[("Message-ID", "<b@x>"), ("In-Reply-To", "<a@x>"), ("Subject", "Re: Plan")],
+            2,
+        ))
+        .unwrap();
+        db.upsert_parsed_email(&inbox(3, &[("Message-ID", "<c@x>"), ("Subject", "Other")], 3))
+            .unwrap();
+        db.upsert_parsed_email(&mail(
+            "Archive",
+            FolderRole::Archive,
+            1,
+            &[("Message-ID", "<d@x>"), ("Subject", "Old")],
+            4,
+        ))
+        .unwrap();
+
+        let plan = format!("{ACC}::{}", key_of(&db, &row(1)));
+        let other = format!("{ACC}::{}", key_of(&db, &row(3)));
+        let hits = db.thread_ids_for_uids(ACC, "INBOX", &[1, 2, 99]).unwrap();
+        assert_eq!(hits, HashSet::from([plan.clone()]));
+        let hits = db.thread_ids_for_uids(ACC, "INBOX", &[2, 3]).unwrap();
+        assert_eq!(hits, HashSet::from([plan, other]));
+        // Same UID, other mailbox or account: not a hit here.
+        assert!(db.thread_ids_for_uids("nobody", "INBOX", &[1]).unwrap().is_empty());
+        assert!(db.thread_ids_for_uids(ACC, "INBOX", &[]).unwrap().is_empty());
+        // The ids match what load_threads builds.
+        let loaded: HashSet<String> = db.load_threads().unwrap().into_iter().map(|t| t.id).collect();
+        let archived = db.thread_ids_for_uids(ACC, "Archive", &[1]).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert!(archived.is_subset(&loaded));
     }
 
     #[test]
