@@ -1,7 +1,7 @@
 use crate::tokens::ThemeMode;
 use gpui::{
     Bounds, Context, Corners, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render,
-    RenderImage, Window, canvas, div, point, prelude::*, px,
+    RenderImage, Window, canvas, div, point, prelude::*,
 };
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;

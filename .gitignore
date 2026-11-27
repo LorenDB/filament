@@ -3,4 +3,3 @@
 *.db-wal
 *.db-shm
 .env
-Cargo.lock

@@ -33,6 +33,7 @@ blitz-dom = "0.3.0-beta.5"
 blitz-html = "0.3.0-beta.5"
 blitz-paint = "0.3.0-beta.5"
 blitz-traits = "0.3.0-beta.5"
+fontique = { version = "0.13.0", features = ["fontconfig-dlopen"] }
 keyboard-types = "0.8"
 ureq = "3.5.2"
 mail-core = { path = "crates/mail-core" }
@@ -40,3 +41,4 @@ filament-ui = { path = "crates/filament-ui" }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
+stylo_derive = { path = "patches/stylo_derive" }

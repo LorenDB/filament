@@ -14,9 +14,9 @@ use blitz_traits::{
     shell::{ClipboardError, ColorScheme, ShellProvider, Viewport},
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, Corners, CursorStyle, Entity, InteractiveElement, IntoElement,
+    Bounds, ClipboardItem, Context, Corners, CursorStyle, InteractiveElement, IntoElement,
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Render, RenderImage, Styled, Window, canvas, div, point, prelude::*, px,
+    Render, RenderImage, Styled, Window, canvas, div, point, px,
 };
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
@@ -126,7 +126,8 @@ impl NetProvider for EmailNetProvider {
                             }
                         }
                     } else {
-                        handler.bytes(url_str, Bytes::from(payload.as_bytes().to_vec()));
+                        let raw_bytes = payload.as_bytes().to_vec();
+                        handler.bytes(url_str, Bytes::from(raw_bytes));
                         self.dirty.store(true, Ordering::Release);
                         return;
                     }
@@ -285,13 +286,14 @@ impl BlitzInner {
     fn rerasterize(&mut self, logical_w: f32, window_scale: f32) -> f32 {
         self.doc.handle_messages();
 
+        let color_scheme = self.color_scheme();
         let lw = logical_w.clamp(240.0, 2000.0);
         let probe_scale = 1.0f32;
         self.doc.set_viewport(Viewport::new(
             lw.round().max(1.0) as u32,
             480,
             probe_scale,
-            self.color_scheme(),
+            color_scheme,
         ));
         self.doc.resolve(0.0);
 
@@ -320,7 +322,7 @@ impl BlitzInner {
             phys_w,
             phys_h,
             render_scale,
-            self.color_scheme(),
+            color_scheme,
         ));
         self.doc.resolve(0.0);
 
@@ -338,7 +340,7 @@ impl BlitzInner {
                 phys_w,
                 phys_h,
                 render_scale,
-                self.color_scheme(),
+                color_scheme,
             ));
             self.doc.resolve(0.0);
         }
