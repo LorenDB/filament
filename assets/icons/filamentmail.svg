@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Filament Mail">
+  <defs>
+    <!-- Obsidian graphite tile gradient -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#16171a"/>
+      <stop offset="45%" stop-color="#111214"/>
+      <stop offset="100%" stop-color="#0a0a0b"/>
+    </linearGradient>
+
+    <!-- Subtle top-edge bevel rim -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#62666e" stop-opacity="0.65"/>
+      <stop offset="35%" stop-color="#24262a" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#16171a" stop-opacity="1"/>
+    </linearGradient>
+
+    <!-- Incandescent vermilion filament glow -->
+    <radialGradient id="filamentAura" cx="50%" cy="55%" r="36%">
+      <stop offset="0%" stop-color="#ff5b37" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#ff5b37" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#ff5b37" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Filament line linear gradient -->
+    <linearGradient id="filamentStroke" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff5b37" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#ff8566" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#ff5b37" stop-opacity="0.9"/>
+    </linearGradient>
+
+    <!-- Soft bloom filter for the glowing filament -->
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Symmetrical Braille micro-dot pattern -->
+    <pattern id="brailleDots" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="7" cy="7" r="2.2" fill="#ecebe7" fill-opacity="0.34"/>
+    </pattern>
+
+    <!-- Fade mask for the Braille dot field inside the lower triangle -->
+    <linearGradient id="dotMaskGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.2"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="1"/>
+    </linearGradient>
+    <mask id="dotMask">
+      <polygon points="101,359 212,242.5 256,278 300,242.5 411,359" fill="url(#dotMaskGrad)"/>
+    </mask>
+
+    <!-- Envelope interior clip (exact inner bounds of the 10px bone-white frame) -->
+    <clipPath id="envelopeInnerClip">
+      <rect x="101" y="153" width="310" height="206"/>
+    </clipPath>
+
+    <!-- Squircle tile clip -->
+    <clipPath id="tileClip">
+      <rect x="20" y="20" width="472" height="472" rx="96" ry="96"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main icon tile -->
+  <g clip-path="url(#tileClip)">
+    <rect x="20" y="20" width="472" height="472" fill="url(#bgGrad)"/>
+
+    <!-- Architectural 1px hairline grid -->
+    <g stroke="#24262a" stroke-width="1.25" opacity="0.8">
+      <line x1="256" y1="20" x2="256" y2="492"/>
+      <line x1="20" y1="256" x2="492" y2="256"/>
+      <line x1="96" y1="20" x2="96" y2="492" opacity="0.55"/>
+      <line x1="416" y1="20" x2="416" y2="492" opacity="0.55"/>
+      <line x1="176" y1="20" x2="176" y2="492" opacity="0.35"/>
+      <line x1="336" y1="20" x2="336" y2="492" opacity="0.35"/>
+      <line x1="20" y1="148" x2="492" y2="148" opacity="0.55"/>
+      <line x1="20" y1="364" x2="492" y2="364" opacity="0.55"/>
+    </g>
+
+    <!-- Radiant vermilion filament aura -->
+    <rect x="20" y="20" width="472" height="472" fill="url(#filamentAura)"/>
+
+    <!-- Crop-mark corner brackets (signature Filament motif, 90-degree corners) -->
+    <g fill="none" stroke="#62666e" stroke-width="5" stroke-linecap="square">
+      <path d="M 70 132 L 70 96 L 106 96"/>
+      <path d="M 406 96 L 442 96 L 442 132"/>
+      <path d="M 70 380 L 70 416 L 106 416"/>
+      <path d="M 406 416 L 442 416 L 442 380"/>
+    </g>
+
+    <!-- Envelope interior (clipped cleanly to the inner frame bounds) -->
+    <g clip-path="url(#envelopeInnerClip)">
+      <!-- Envelope interior surface (#0a0a0b) + Braille dot matrix in lower triangle -->
+      <rect x="101" y="153" width="310" height="206" fill="#0a0a0b" fill-opacity="0.86"/>
+      <rect x="101" y="153" width="310" height="206" fill="url(#brailleDots)" mask="url(#dotMask)"/>
+
+      <!-- Lower diagonal fold lines meeting the exact bottom inner corners -->
+      <g stroke="#ecebe7" stroke-width="8" stroke-linecap="butt">
+        <line x1="91" y1="369.5" x2="215" y2="239.4"/>
+        <line x1="421" y1="369.5" x2="297" y2="239.4"/>
+      </g>
+
+      <!-- Glowing vermilion tungsten filament V-fold (#ff5b37) meeting the exact top inner corners -->
+      <g filter="url(#glow)">
+        <polyline
+          points="85.5,140.5 256,278 426.5,140.5"
+          fill="none"
+          stroke="url(#filamentStroke)"
+          stroke-width="11"
+          stroke-linecap="butt"
+          stroke-linejoin="miter"
+        />
+      </g>
+      <!-- Crisp inner hot filament core -->
+      <polyline
+        points="85.5,140.5 256,278 426.5,140.5"
+        fill="none"
+        stroke="#ff5b37"
+        stroke-width="6"
+        stroke-linecap="butt"
+        stroke-linejoin="miter"
+      />
+
+      <!-- Single vermilion attention signal square at vertex (Filament status square) -->
+      <g filter="url(#glow)">
+        <rect x="242" y="264" width="28" height="28" fill="#ff5b37"/>
+      </g>
+      <rect x="242" y="264" width="28" height="28" fill="#ff5b37"/>
+    </g>
+
+    <!-- Crisp 90-degree bone-white architectural envelope frame (#ecebe7) on top -->
+    <rect x="96" y="148" width="320" height="216" fill="none" stroke="#ecebe7" stroke-width="10" stroke-linejoin="miter"/>
+  </g>
+
+  <!-- Outer precision hairline border on squircle -->
+  <rect x="21.5" y="21.5" width="469" height="469" rx="94.5" ry="94.5" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
+</svg>

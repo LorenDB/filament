@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Filament Mail
+GenericName=Email Client
+Comment=Lightweight, keyboard-first desktop mail client
+Exec=filament-app
+Icon=filamentmail
+Terminal=false
+Categories=Network;Email;
+Keywords=email;mail;imap;smtp;filament;
+StartupNotify=true
+StartupWMClass=filament-app
