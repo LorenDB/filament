@@ -234,6 +234,8 @@ pub struct MailApp {
     html_views: HtmlViewCache,
     /// Messages the user asked to see without dark adaptation.
     html_original_colors: HashSet<String>,
+    /// Read messages currently collapsed in long threads (3+ messages).
+    collapsed_messages: HashSet<String>,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
     context_menu: Option<ContextMenuState>,
     /// One persistent IMAP worker per account, created on first use.
@@ -446,6 +448,7 @@ impl MailApp {
             empty_field,
             html_views: HtmlViewCache::new(HTML_VIEW_CACHE),
             html_original_colors: HashSet::new(),
+            collapsed_messages: HashSet::new(),
             plain_views: HashMap::new(),
             context_menu: None,
             imap_workers: RefCell::new(HashMap::new()),
@@ -511,6 +514,18 @@ impl MailApp {
             .map(|t| (t.unread, t.flagged))
             .unwrap_or((false, false));
 
+        self.collapsed_messages.clear();
+        if let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id)
+            && thread.messages.len() >= 3
+        {
+            let last_idx = thread.messages.len() - 1;
+            for (i, msg) in thread.messages.iter().enumerate() {
+                if i < last_idx && !msg.unread {
+                    self.collapsed_messages.insert(msg.id.clone());
+                }
+            }
+        }
+
         self.selected_thread_id = Some(thread_id.clone());
         self.allow_remote_images_once = false;
         self.refresh_html_views(cx);
@@ -527,6 +542,7 @@ impl MailApp {
     fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
         self.selected_thread_id = None;
         self.allow_remote_images_once = false;
+        self.collapsed_messages.clear();
         self.park_html_views(cx);
         self.plain_views.clear();
         self.active_input = ActiveInput::None;
@@ -617,7 +633,7 @@ impl MailApp {
         let mut active = Vec::new();
         let mut missing = Vec::new();
         for (i, msg) in thread.messages.iter().enumerate() {
-            if msg.raw_html.is_none() {
+            if msg.raw_html.is_none() || self.collapsed_messages.contains(&msg.id) {
                 continue;
             }
             let key = self.html_view_key(msg);
@@ -645,8 +661,9 @@ impl MailApp {
             let view = cx.new(|cx| {
                 BlitzHtmlView::new(&message_id, raw_html, placeholder, opts, cx)
             });
-            let subscription = cx.subscribe(&view, |this, _view, ev: &HtmlViewEvent, cx| {
-                this.handle_html_view_event(ev, cx);
+            let event_msg_id = message_id.clone();
+            let subscription = cx.subscribe(&view, move |this, _view, ev: &HtmlViewEvent, cx| {
+                this.handle_html_view_event(&event_msg_id, ev, cx);
             });
             self.html_views.insert(key, view, subscription);
         }
@@ -662,28 +679,33 @@ impl MailApp {
         cx.notify();
     }
 
-    fn handle_html_view_event(&mut self, ev: &HtmlViewEvent, _cx: &mut Context<Self>) {
+    fn toggle_message_collapsed(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if !self.collapsed_messages.remove(&message_id) {
+            self.collapsed_messages.insert(message_id);
+        }
+        self.refresh_html_views(cx);
+        cx.notify();
+    }
+
+    fn handle_html_view_event(
+        &mut self,
+        message_id: &str,
+        ev: &HtmlViewEvent,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
-            HtmlViewEvent::OpenLink(url) => {
-                let lower = url.to_ascii_lowercase();
-                if lower.starts_with("http://")
-                    || lower.starts_with("https://")
-                    || lower.starts_with("mailto:")
-                {
-                    let child = std::process::Command::new("xdg-open")
-                        .arg(url)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                    if let Ok(mut child) = child {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
-                    }
-                }
-            }
-            HtmlViewEvent::ContextMenu { .. } => {}
+            HtmlViewEvent::OpenLink(url) => self.open_link(url, cx),
+            HtmlViewEvent::ContextMenu {
+                position,
+                link,
+                selection,
+            } => self.open_html_context_menu(
+                *position,
+                message_id.to_string(),
+                link.clone(),
+                selection.clone(),
+                cx,
+            ),
         }
     }
 
@@ -700,7 +722,10 @@ impl MailApp {
         let missing_plain: Vec<(String, Vec<BodyBlock>)> = self.store.threads[thread_idx]
             .messages
             .iter()
-            .filter(|msg| !(prefer_html && msg.raw_html.is_some()))
+            .filter(|msg| {
+                !self.collapsed_messages.contains(&msg.id)
+                    && !(prefer_html && msg.raw_html.is_some())
+            })
             .filter_map(|msg| {
                 let pkey = format!("{}|{:?}", msg.id, theme_mode);
                 (!self.plain_views.contains_key(&pkey)).then(|| (pkey, msg.body_blocks.clone()))
@@ -3518,9 +3543,74 @@ impl MailApp {
             .child(list_body)
     }
 
+    fn render_collapsed_message_card(
+        &self,
+        msg: &Message,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let preview = Self::plain_text_of_message(msg)
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let msg_id = msg.id.clone();
+        div()
+            .id(SharedString::from(format!("msg-collapsed-{}", msg.id)))
+            .py(px(10.0))
+            .px(px(6.0))
+            .border_b_1()
+            .border_color(theme.line)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_message_collapsed(msg_id.clone(), cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .child(msg.from.display_full()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.mute)
+                            .text_size(px(12.0))
+                            .child(preview),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(theme.mute)
+                    .text_size(px(12.0))
+                    .whitespace_nowrap()
+                    .child(msg.timestamp.clone()),
+            )
+    }
+
     fn render_message_card(
         &self,
         msg: &Message,
+        collapsible: bool,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -3719,12 +3809,29 @@ impl MailApp {
                                     .child(format!("to {to_line}")),
                             ),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let mut actions = div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(8.0));
+                        if collapsible {
+                            let msg_id = msg.id.clone();
+                            actions = actions.child(
+                                fl_button(
+                                    SharedString::from(format!("collapse-msg-{}", msg.id)),
+                                    "Collapse",
+                                    None,
+                                    ButtonVariant::Ghost,
+                                    theme,
+                                )
+                                .h(px(22.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_message_collapsed(msg_id.clone(), cx);
+                                })),
+                            );
+                        }
+                        actions
                             .child(
                                 fl_button(copy_id, "Copy", None, ButtonVariant::Ghost, theme)
                                     .h(px(22.0))
@@ -3742,8 +3849,8 @@ impl MailApp {
                                     .text_size(px(12.0))
                                     .whitespace_nowrap()
                                     .child(msg.timestamp.clone()),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .child(body_el);
 
@@ -4045,8 +4152,15 @@ impl MailApp {
             ));
         }
 
+        let collapsible = thread.messages.len() >= 3;
         for msg in &thread.messages {
-            thread_scroll = thread_scroll.child(self.render_message_card(msg, theme, cx));
+            if collapsible && self.collapsed_messages.contains(&msg.id) {
+                thread_scroll =
+                    thread_scroll.child(self.render_collapsed_message_card(msg, theme, cx));
+            } else {
+                thread_scroll =
+                    thread_scroll.child(self.render_message_card(msg, collapsible, theme, cx));
+            }
         }
 
         let reply_focused = self.active_input == ActiveInput::QuickReply;

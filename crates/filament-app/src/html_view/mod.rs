@@ -542,7 +542,8 @@ impl Render for BlitzHtmlView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
+                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
                     let (x, y) = this.local_pos(ev.position);
                     let _ = this.tx.send(Cmd::ContextMenu {
                         id: this.id,

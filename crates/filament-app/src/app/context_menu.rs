@@ -168,7 +168,6 @@ impl<E: InteractiveElement + Sized> ContextMenuExt for E {}
 
 impl MailApp {
     /// Entry point for the HTML body's `HtmlViewEvent::ContextMenu`.
-    #[allow(dead_code)] // Wired to BlitzHtmlView's ContextMenu event at merge.
     pub fn open_html_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -673,6 +672,7 @@ impl MailApp {
             A::ToggleHtml => {
                 self.config.prefer_html = !self.config.prefer_html;
                 let _ = self.config.save();
+                self.refresh_html_views(cx);
             }
             A::OpenAttachment | A::SaveAttachment => {
                 if let T::Attachment {
