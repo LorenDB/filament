@@ -1,14 +1,16 @@
 use crate::tokens::{FilamentTheme, ThemeMode};
 use gpui::{
-    Bounds, Context, Corners, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render,
-    RenderImage, Rgba, Task, Window, canvas, div, fill, point, prelude::*, px, size,
+    App, Bounds, ContentMask, Context, Corners, DispatchPhase, Hitbox, HitboxBehavior, Hsla,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, Point, Render,
+    RenderImage, Rgba, Task, WeakEntity, Window, canvas, div, point, prelude::*, px, size,
 };
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -16,18 +18,61 @@ const BAYER_4X4: [f32; 16] = [
     0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0,
 ];
 
+const BAYER_THRESH: [f32; 16] = [
+    (BAYER_4X4[0] + 0.5) / 16.0,
+    (BAYER_4X4[1] + 0.5) / 16.0,
+    (BAYER_4X4[2] + 0.5) / 16.0,
+    (BAYER_4X4[3] + 0.5) / 16.0,
+    (BAYER_4X4[4] + 0.5) / 16.0,
+    (BAYER_4X4[5] + 0.5) / 16.0,
+    (BAYER_4X4[6] + 0.5) / 16.0,
+    (BAYER_4X4[7] + 0.5) / 16.0,
+    (BAYER_4X4[8] + 0.5) / 16.0,
+    (BAYER_4X4[9] + 0.5) / 16.0,
+    (BAYER_4X4[10] + 0.5) / 16.0,
+    (BAYER_4X4[11] + 0.5) / 16.0,
+    (BAYER_4X4[12] + 0.5) / 16.0,
+    (BAYER_4X4[13] + 0.5) / 16.0,
+    (BAYER_4X4[14] + 0.5) / 16.0,
+    (BAYER_4X4[15] + 0.5) / 16.0,
+];
+
 // Filament field tokens, in logical pixels.
 const FIELD_PITCH: f32 = 4.0;
 const FIELD_CELL_GAP: f32 = 3.0;
 const FIELD_DOT: f32 = 2.0;
 const FIELD_LENS: f32 = 100.0;
+const FIELD_LENS_SQ: f32 = FIELD_LENS * FIELD_LENS;
 const ALPHA_UNLIT: f32 = 0.09;
 const ALPHA_LIT: [f32; 3] = [0.32, 0.58, 0.92];
 const ALPHA_SIG: [f32; 3] = [0.30, 0.62, 1.0];
 
-/// Animation frame interval (~24 fps, under the `field-fps` cap of 30).
-const FRAME_INTERVAL: Duration = Duration::from_millis(42);
-const FRAME_SECS: f32 = 0.042;
+/// Interactive animation cadence (~24 fps, under the `field-fps` cap of 30) used while
+/// hovering, fading the lens/trail, or animating ripples.
+const FRAME_INTERVAL_ACTIVE: Duration = Duration::from_millis(42);
+/// Resting ambient drift cadence (~12 fps); slow drift + Bayer dithering looks smooth
+/// while cutting idle CPU/GPU work in half.
+const FRAME_INTERVAL_IDLE: Duration = Duration::from_millis(84);
+const FRAME_SECS_IDLE: f32 = 0.084;
+/// Cap elapsed `dt` so resuming after the window was hidden/unfocused never leaps.
+const MAX_TICK_DT: f32 = 0.1;
+
+/// Target device-pixel extent of one repeating unlit-grid tile (~256 KB instead of an
+/// 8-33 MB full-viewport texture) and its 1px transparent gutter to prevent atlas bleed.
+const TILE_TARGET_PX: u32 = 256;
+const TILE_PAD: u32 = 1;
+
+/// Lit dots are stamped as sprites of 4 dot columns by 4 dot rows (two Braille cells
+/// side by side). A drifting field only ever shows about a thousand distinct blocks, so
+/// each is rasterized once, and a frame paints ~7x fewer primitives than one quad per
+/// lit dot. That matters beyond the tick itself: GPUI copies, sorts and uploads every
+/// primitive per frame, and re-presents the whole scene at the display's refresh rate
+/// for a second after any input.
+const BLOCK_DOT_COLS: u32 = 4;
+const BLOCK_DOT_ROWS: u32 = 4;
+/// Distinct block sprites kept before the cache is emptied and refilled; the atlas only
+/// reclaims space when every sprite in a texture is dropped.
+const MAX_BLOCK_SPRITES: usize = 4096;
 
 /// Encodes a `[0.0, 1.0]` progress ratio as Unicode Braille cells (2 steps per cell),
 /// matching Filament's `braille.progress()` helper.
@@ -131,6 +176,47 @@ impl DeviceGeometry {
         4 * self.pitch + self.gap
     }
 
+    /// Repeating tile dimensions snapped to whole Braille cells near `TILE_TARGET_PX`.
+    fn tile_size(self) -> (u32, u32) {
+        let cw = self.cell_w();
+        let ch = self.cell_h();
+        let cols = (TILE_TARGET_PX / cw).max(1);
+        let rows = (TILE_TARGET_PX / ch).max(1);
+        (cols * cw, rows * ch)
+    }
+
+    /// Top-left device-pixel X coordinates of every dot column and Y coordinates of every
+    /// dot row inside a `buf_w` x `buf_h` buffer. Their Cartesian product is the exact
+    /// set of dots visited by `for_each_dot`.
+    fn dot_axes(self, buf_w: u32, buf_h: u32) -> (Vec<u32>, Vec<u32>) {
+        let (cw, ch) = (self.cell_w(), self.cell_h());
+        let mut xs = Vec::with_capacity((buf_w / cw + 1) as usize * 2);
+        let mut cx = 0u32;
+        while cx < buf_w {
+            for a in 0..2u32 {
+                let x = cx + a * self.pitch;
+                if x >= buf_w {
+                    break;
+                }
+                xs.push(x);
+            }
+            cx += cw;
+        }
+        let mut ys = Vec::with_capacity((buf_h / ch + 1) as usize * 4);
+        let mut cy = 0u32;
+        while cy < buf_h {
+            for b in 0..4u32 {
+                let y = cy + b * self.pitch;
+                if y >= buf_h {
+                    break;
+                }
+                ys.push(y);
+            }
+            cy += ch;
+        }
+        (xs, ys)
+    }
+
     /// Calls `f(gx, gy, x, y)` for every dot whose top-left corner lies inside a
     /// `buf_w` x `buf_h` device-pixel buffer. `gx`/`gy` are the dot's column/row in the
     /// whole field (for dithering); `x`/`y` its top-left corner in device pixels.
@@ -174,6 +260,7 @@ fn sanitize_scale(scale: f32) -> f32 {
 
 /// Rasterizes the resting texture (every dot at `alpha`) into a BGRA buffer, the channel
 /// order GPUI's `RenderImage` expects.
+#[cfg(test)]
 fn rasterize_unlit_grid(
     buf_w: u32,
     buf_h: u32,
@@ -198,13 +285,274 @@ fn rasterize_unlit_grid(
     raw
 }
 
-/// One lit dot: top-left corner in device pixels relative to the field origin, and its
-/// colour level (0..=2 ink, 3..=5 sig, by strength).
+/// Rasterizes one repeating resting-grid tile of `tile_w` x `tile_h` dots surrounded by a
+/// `TILE_PAD`-pixel transparent border, so GPUI's linear atlas sampler can never bleed
+/// from neighboring atlas entries along the tile's edges.
+fn rasterize_unlit_tile(
+    tile_w: u32,
+    tile_h: u32,
+    geom: DeviceGeometry,
+    rgb: [u8; 3],
+    alpha: u8,
+) -> (u32, u32, Vec<u8>) {
+    let img_w = tile_w + 2 * TILE_PAD;
+    let img_h = tile_h + 2 * TILE_PAD;
+    let stride = img_w as usize * 4;
+    let mut raw = vec![0u8; stride * img_h as usize];
+    let px_bgra = [rgb[2], rgb[1], rgb[0], alpha];
+    geom.for_each_dot(tile_w, tile_h, |_, _, x0, y0| {
+        let x1 = (x0 + geom.dot).min(tile_w);
+        let y1 = (y0 + geom.dot).min(tile_h);
+        for y in y0..y1 {
+            let row = (y + TILE_PAD) as usize * stride;
+            for x in x0..x1 {
+                let idx = row + (x + TILE_PAD) as usize * 4;
+                raw[idx..idx + 4].copy_from_slice(&px_bgra);
+            }
+        }
+    });
+    (img_w, img_h, raw)
+}
+
+/// One lit dot: top-left corner in device pixels relative to the field origin, its
+/// column/row in the dot grid, and its colour level (0..=2 ink, 3..=5 sig, by strength).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LitDot {
     x: u32,
     y: u32,
+    gx: u32,
+    gy: u32,
     level: u8,
+}
+
+/// A block of `BLOCK_DOT_COLS` x `BLOCK_DOT_ROWS` dots with at least one lit, at its
+/// top-left corner in device pixels. `key` holds 3 bits per dot, at bit
+/// `3 * (row * BLOCK_DOT_COLS + col)`: 0 for unlit, else the dot's level + 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LitBlock {
+    x: u32,
+    y: u32,
+    key: u64,
+}
+
+/// Groups lit dots into blocks. `dots` must be in row-major order (as the lit pass
+/// emits them), so each band of `BLOCK_DOT_ROWS` dot rows is contiguous.
+fn group_into_blocks(dots: &[LitDot], geom: DeviceGeometry, out: &mut Vec<LitBlock>) {
+    out.clear();
+    let block_w = geom.cell_w() * (BLOCK_DOT_COLS / 2);
+    let cell_h = geom.cell_h();
+    let mut keys: Vec<u64> = Vec::new();
+    let mut band: Option<u32> = None;
+    let flush = |band: u32, keys: &mut [u64], out: &mut Vec<LitBlock>| {
+        for (col, key) in keys.iter_mut().enumerate() {
+            if *key != 0 {
+                out.push(LitBlock {
+                    x: col as u32 * block_w,
+                    y: band * cell_h,
+                    key: *key,
+                });
+                *key = 0;
+            }
+        }
+    };
+    for d in dots {
+        let b = d.gy / BLOCK_DOT_ROWS;
+        if band != Some(b) {
+            debug_assert!(
+                band.is_none_or(|prev| prev < b),
+                "lit dots out of row order"
+            );
+            if let Some(prev) = band {
+                flush(prev, &mut keys, out);
+            }
+            band = Some(b);
+        }
+        let col = (d.gx / BLOCK_DOT_COLS) as usize;
+        if col >= keys.len() {
+            keys.resize(col + 1, 0);
+        }
+        let bit = (d.gy % BLOCK_DOT_ROWS) * BLOCK_DOT_COLS + d.gx % BLOCK_DOT_COLS;
+        keys[col] |= u64::from(d.level + 1) << (3 * bit);
+    }
+    if let Some(prev) = band {
+        flush(prev, &mut keys, out);
+    }
+}
+
+/// Device-pixel size of one block sprite, without its transparent padding.
+fn block_size(geom: DeviceGeometry) -> (u32, u32) {
+    // Dot columns sit at 0, pitch, cell_w, cell_w + pitch; dot rows every pitch.
+    (
+        geom.cell_w() + geom.pitch + geom.dot,
+        3 * geom.pitch + geom.dot,
+    )
+}
+
+/// Rasterizes one block sprite (BGRA, straight alpha, `TILE_PAD` transparent border).
+/// `colors` are the six lit levels.
+fn rasterize_block(key: u64, geom: DeviceGeometry, colors: &[[u8; 4]; 6]) -> (u32, u32, Vec<u8>) {
+    let (bw, bh) = block_size(geom);
+    let img_w = bw + 2 * TILE_PAD;
+    let img_h = bh + 2 * TILE_PAD;
+    let stride = img_w as usize * 4;
+    let mut raw = vec![0u8; stride * img_h as usize];
+    for bit in 0..BLOCK_DOT_COLS * BLOCK_DOT_ROWS {
+        let state = (key >> (3 * bit)) & 0b111;
+        if state == 0 {
+            continue;
+        }
+        let px_bgra = colors[(state as usize - 1).min(5)];
+        let (col, row) = (bit % BLOCK_DOT_COLS, bit / BLOCK_DOT_COLS);
+        let x0 = (col / 2) * geom.cell_w() + (col % 2) * geom.pitch + TILE_PAD;
+        let y0 = row * geom.pitch + TILE_PAD;
+        for y in y0..y0 + geom.dot {
+            let line = y as usize * stride;
+            for x in x0..x0 + geom.dot {
+                let idx = line + x as usize * 4;
+                raw[idx..idx + 4].copy_from_slice(&px_bgra);
+            }
+        }
+    }
+    (img_w, img_h, raw)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GeoKey {
+    buf_w: u32,
+    buf_h: u32,
+    scale: f32,
+    w: f32,
+    h: f32,
+    mask: BrailleMask,
+}
+
+/// Resize-cached dot axes and time-invariant wave/mask tables. Rebuilt only when bounds,
+/// scale factor, or mask changes, so per-frame animation does zero `hypot`/`sqrt` and
+/// almost zero `sin`/`cos` calls.
+struct GeoCache {
+    key: GeoKey,
+    col_x: Vec<u32>,
+    col_lx: Vec<f32>,
+    row_y: Vec<u32>,
+    row_ly: Vec<f32>,
+    /// Precomputed `sin(r)` and `cos(r)` for Drift's radial wave term, row-major.
+    radial_sin: Vec<f32>,
+    radial_cos: Vec<f32>,
+    /// Precomputed mask weight in `[0.0, 1.0]`, row-major.
+    mask_val: Vec<f32>,
+    /// Reusable per-column trig scratch buffers (allocated once per resize).
+    col_sin1: Vec<f32>,
+    col_sin3: Vec<f32>,
+    col_cos3: Vec<f32>,
+}
+
+impl GeoCache {
+    fn build(key: GeoKey, geom: DeviceGeometry) -> Self {
+        let inv = 1.0 / sanitize_scale(key.scale);
+        let half = geom.dot as f32 * 0.5;
+        let (col_x, row_y) = geom.dot_axes(key.buf_w, key.buf_h);
+        let col_lx: Vec<f32> = col_x.iter().map(|&x| (x as f32 + half) * inv).collect();
+        let row_ly: Vec<f32> = row_y.iter().map(|&y| (y as f32 + half) * inv).collect();
+
+        let n_cols = col_x.len();
+        let n_rows = row_y.len();
+        let total = n_cols * n_rows;
+        let mut radial_sin = Vec::with_capacity(total);
+        let mut radial_cos = Vec::with_capacity(total);
+        let mut mask_val = Vec::with_capacity(total);
+
+        let rx0 = key.w * 0.3;
+        let ry0 = key.h * 0.65;
+        let inv_hw = 1.0 / (key.w * 0.5).max(1.0);
+        let inv_hh = 1.0 / (key.h * 0.5).max(1.0);
+        let hw = key.w * 0.5;
+        let hh = key.h * 0.5;
+
+        for &ly in &row_ly {
+            let rdy = ly - ry0;
+            let rdy2 = rdy * rdy;
+            let cdy = (ly - hh) * inv_hh;
+            let cdy2 = cdy * cdy;
+            let ey = ly.min(key.h - ly) / 80.0;
+
+            for &lx in &col_lx {
+                let rdx = lx - rx0;
+                let r = (rdx * rdx + rdy2).sqrt() * 0.013;
+                let (sr, cr) = r.sin_cos();
+                radial_sin.push(sr);
+                radial_cos.push(cr);
+
+                let m = match key.mask {
+                    BrailleMask::Center => {
+                        let cdx = (lx - hw) * inv_hw;
+                        (((cdx * cdx + cdy2).sqrt() - 0.32) / 0.45).clamp(0.0, 1.0)
+                    }
+                    BrailleMask::Edges => {
+                        let ex = lx.min(key.w - lx) / 120.0;
+                        (1.0 - ex.min(ey)).clamp(0.0, 1.0)
+                    }
+                    BrailleMask::None => 1.0,
+                };
+                mask_val.push(m);
+            }
+        }
+
+        Self {
+            key,
+            col_x,
+            col_lx,
+            row_y,
+            row_ly,
+            radial_sin,
+            radial_cos,
+            mask_val,
+            col_sin1: vec![0.0; n_cols],
+            col_sin3: vec![0.0; n_cols],
+            col_cos3: vec![0.0; n_cols],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveRipple {
+    x: f32,
+    y: f32,
+    radius: f32,
+    amp: f32,
+    max_r: f32,
+    min_r_sq: f32,
+    max_r_sq: f32,
+}
+
+#[inline]
+fn classify_level(v: f32, sig: f32) -> u8 {
+    if sig > 0.12 {
+        3 + if sig > 0.6 {
+            2
+        } else if sig > 0.3 {
+            1
+        } else {
+            0
+        }
+    } else if v > 0.9 {
+        2
+    } else if v > 0.6 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn glow_at(x: f32, y: f32, px_t: f32, py_t: f32, strength: f32) -> f32 {
+    let ddx = x - px_t;
+    let ddy = y - py_t;
+    let d2 = ddx * ddx + ddy * ddy;
+    if d2 >= FIELD_LENS_SQ {
+        return 0.0;
+    }
+    let q = 1.0 - d2.sqrt() * (1.0 / FIELD_LENS);
+    q * q * (3.0 - 2.0 * q) * strength
 }
 
 /// Everything the lit-dot pass reads, snapshotted at render time.
@@ -221,14 +569,55 @@ struct FieldFrame {
 }
 
 impl FieldFrame {
+    #[inline]
+    fn pointer_glow(&self, x: f32, y: f32) -> f32 {
+        let mut l = 0.0_f32;
+        for &(px_t, py_t, strength) in &self.trail {
+            l = l.max(glow_at(x, y, px_t, py_t, strength));
+        }
+        if self.lens_intensity > 0.01 {
+            l = l.max(glow_at(x, y, self.pointer.0, self.pointer.1, self.lens_intensity));
+        }
+        l
+    }
+
+    /// Bounding box covering the pointer lens and all active trail points, or `None` when
+    /// no glow is active. Dots outside this box skip all glow work.
+    fn glow_bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any = false;
+
+        if self.lens_intensity > 0.01 {
+            min_x = min_x.min(self.pointer.0 - FIELD_LENS);
+            max_x = max_x.max(self.pointer.0 + FIELD_LENS);
+            min_y = min_y.min(self.pointer.1 - FIELD_LENS);
+            max_y = max_y.max(self.pointer.1 + FIELD_LENS);
+            any = true;
+        }
+        for &(px_t, py_t, _) in &self.trail {
+            min_x = min_x.min(px_t - FIELD_LENS);
+            max_x = max_x.max(px_t + FIELD_LENS);
+            min_y = min_y.min(py_t - FIELD_LENS);
+            max_y = max_y.max(py_t + FIELD_LENS);
+            any = true;
+        }
+        any.then_some((min_x, max_x, min_y, max_y))
+    }
+
+    #[cfg(test)]
     fn field_value(&self, w: f32, h: f32, x: f32, y: f32) -> f32 {
         let t = self.t;
         match self.pattern {
             BraillePattern::Drift | BraillePattern::Still => {
+                let dx = x - w * 0.3;
+                let dy = y - h * 0.65;
                 let a = (x * 0.011 + t * 0.35).sin()
                     + (y * 0.019 - t * 0.27).sin()
                     + ((x * 0.6 - y) * 0.008 + t * 0.18).sin()
-                    + ((x - w * 0.3).hypot(y - h * 0.65) * 0.013 - t * 0.5).sin();
+                    + ((dx * dx + dy * dy).sqrt() * 0.013 - t * 0.5).sin();
                 let v = (a + 4.0) / 8.0;
                 v * v * 1.7
             }
@@ -239,7 +628,9 @@ impl FieldFrame {
                     if age < 0.0 {
                         continue;
                     }
-                    let kk = ((x - r.x).hypot(y - r.y) - age * 170.0) / 22.0;
+                    let dx = x - r.x;
+                    let dy = y - r.y;
+                    let kk = ((dx * dx + dy * dy).sqrt() - age * 170.0) / 22.0;
                     sum += (-kk * kk).exp() * (-age * 0.5).exp();
                 }
                 sum * 1.2
@@ -247,8 +638,8 @@ impl FieldFrame {
         }
     }
 
-    /// Samples the dot centred at logical `(x, y)`; returns its lit level, or `None` when
-    /// the dot stays at the resting alpha.
+    /// Reference single-dot sampler, kept for tests verifying parity with the fast pass.
+    #[cfg(test)]
     fn sample(&self, w: f32, h: f32, x: f32, y: f32, gx: usize, gy: usize) -> Option<u8> {
         let mut v = self.field_value(w, h, x, y);
         match self.mask {
@@ -267,54 +658,266 @@ impl FieldFrame {
         }
         v *= 0.35 + self.density * 1.3;
 
-        let glow = |px_t: f32, py_t: f32, strength: f32| -> f32 {
-            let ddx = x - px_t;
-            let ddy = y - py_t;
-            if ddx.abs() > FIELD_LENS || ddy.abs() > FIELD_LENS {
-                return 0.0;
-            }
-            let dist = (ddx * ddx + ddy * ddy).sqrt();
-            if dist >= FIELD_LENS {
-                return 0.0;
-            }
-            let q = 1.0 - dist / FIELD_LENS;
-            q * q * (3.0 - 2.0 * q) * strength
-        };
-        let mut l = 0.0_f32;
-        for &(px_t, py_t, strength) in &self.trail {
-            l = l.max(glow(px_t, py_t, strength));
-        }
-        if self.lens_intensity > 0.01 {
-            l = l.max(glow(self.pointer.0, self.pointer.1, self.lens_intensity));
-        }
+        let l = self.pointer_glow(x, y);
         let mut sig = 0.0_f32;
         if l > v {
             v = l;
             sig = l;
         }
 
-        let threshold = (BAYER_4X4[(gy & 3) * 4 + (gx & 3)] + 0.5) / 16.0;
+        let threshold = BAYER_THRESH[(gy & 3) * 4 + (gx & 3)];
         if v <= threshold {
             return None;
         }
-        Some(if sig > 0.12 {
-            3 + if sig > 0.6 {
-                2
-            } else if sig > 0.3 {
-                1
-            } else {
-                0
+        Some(classify_level(v, sig))
+    }
+
+    /// Fills `out` with every lit dot of a `w` x `h` logical field drawn at `scale`,
+    /// reusing `geo_slot` across frames of the same size/mask.
+    #[allow(clippy::too_many_arguments)]
+    fn lit_dots_with_geo(
+        &self,
+        w: f32,
+        h: f32,
+        scale: f32,
+        geom: DeviceGeometry,
+        buf_w: u32,
+        buf_h: u32,
+        geo_slot: &mut Option<GeoCache>,
+        out: &mut Vec<LitDot>,
+    ) {
+        out.clear();
+        let geo_key = GeoKey {
+            buf_w,
+            buf_h,
+            scale,
+            w,
+            h,
+            mask: self.mask,
+        };
+        let geo = match geo_slot {
+            Some(existing) if existing.key == geo_key => existing,
+            slot => slot.insert(GeoCache::build(geo_key, geom)),
+        };
+
+        let n_cols = geo.col_x.len();
+        let n_rows = geo.row_y.len();
+        if n_cols == 0 || n_rows == 0 {
+            return;
+        }
+
+        let density_scale = 0.35 + self.density * 1.3;
+        let glow_box = self.glow_bounds();
+
+        match self.pattern {
+            BraillePattern::Drift | BraillePattern::Still => {
+                let t = self.t;
+                let t1 = t * 0.35;
+                let t2 = t * 0.27;
+                let t3 = t * 0.18;
+                let (sin_t4, cos_t4) = (t * 0.5).sin_cos();
+                let v_scale = (1.7 / 64.0) * density_scale;
+
+                for gx in 0..n_cols {
+                    let lx = geo.col_lx[gx];
+                    geo.col_sin1[gx] = (lx * 0.011 + t1).sin();
+                    let (s3, c3) = (lx * 0.0048 + t3).sin_cos();
+                    geo.col_sin3[gx] = s3;
+                    geo.col_cos3[gx] = c3;
+                }
+
+                for gy in 0..n_rows {
+                    let y = geo.row_y[gy];
+                    let ly = geo.row_ly[gy];
+                    let sin_y = (ly * 0.019 - t2).sin();
+                    let (sin_by, cos_by) = (ly * 0.008).sin_cos();
+                    let row_off = gy * n_cols;
+                    let mask_row = &geo.mask_val[row_off..row_off + n_cols];
+                    let rad_sin_row = &geo.radial_sin[row_off..row_off + n_cols];
+                    let rad_cos_row = &geo.radial_cos[row_off..row_off + n_cols];
+                    let bayer_base = (gy & 3) * 4;
+                    let bayer_row = [
+                        BAYER_THRESH[bayer_base],
+                        BAYER_THRESH[bayer_base + 1],
+                        BAYER_THRESH[bayer_base + 2],
+                        BAYER_THRESH[bayer_base + 3],
+                    ];
+
+                    let row_glow_x = glow_box.and_then(|(min_x, max_x, min_y, max_y)| {
+                        (ly >= min_y && ly <= max_y).then_some((min_x, max_x))
+                    });
+
+                    if let Some((min_x, max_x)) = row_glow_x {
+                        for gx in 0..n_cols {
+                            let lx = geo.col_lx[gx];
+                            let m = mask_row[gx];
+                            let mut v = if m > 0.0 {
+                                let a = geo.col_sin1[gx]
+                                    + sin_y
+                                    + (geo.col_sin3[gx] * cos_by - geo.col_cos3[gx] * sin_by)
+                                    + (rad_sin_row[gx] * cos_t4 - rad_cos_row[gx] * sin_t4);
+                                let u = a + 4.0;
+                                u * u * (m * v_scale)
+                            } else {
+                                0.0
+                            };
+
+                            let mut sig = 0.0_f32;
+                            if lx >= min_x && lx <= max_x {
+                                let l = self.pointer_glow(lx, ly);
+                                if l > v {
+                                    v = l;
+                                    sig = l;
+                                }
+                            }
+                            if v > bayer_row[gx & 3] {
+                                out.push(LitDot {
+                                    x: geo.col_x[gx],
+                                    y,
+                                    gx: gx as u32,
+                                    gy: gy as u32,
+                                    level: classify_level(v, sig),
+                                });
+                            }
+                        }
+                    } else {
+                        for gx in 0..n_cols {
+                            let m = mask_row[gx];
+                            if m <= 0.0 {
+                                continue;
+                            }
+                            let a = geo.col_sin1[gx]
+                                + sin_y
+                                + (geo.col_sin3[gx] * cos_by - geo.col_cos3[gx] * sin_by)
+                                + (rad_sin_row[gx] * cos_t4 - rad_cos_row[gx] * sin_t4);
+                            let u = a + 4.0;
+                            let v = u * u * (m * v_scale);
+                            if v > bayer_row[gx & 3] {
+                                let level = if v > 0.9 {
+                                    2
+                                } else if v > 0.6 {
+                                    1
+                                } else {
+                                    0
+                                };
+                                out.push(LitDot {
+                                    x: geo.col_x[gx],
+                                    y,
+                                    gx: gx as u32,
+                                    gy: gy as u32,
+                                    level,
+                                });
+                            }
+                        }
+                    }
+                }
             }
-        } else if v > 0.9 {
-            2
-        } else if v > 0.6 {
-            1
-        } else {
-            0
-        })
+            BraillePattern::Ripple => {
+                // Beyond +-75 px from the ring crest, exp(-(75/22)^2) < 1e-5.
+                const RING_HALF_WIDTH: f32 = 75.0;
+                let t = self.t;
+                let active_ripples: Vec<ActiveRipple> = self
+                    .ripples
+                    .iter()
+                    .filter_map(|r| {
+                        let age = t - r.start_t;
+                        if age < 0.0 {
+                            return None;
+                        }
+                        let amp = (-age * 0.5).exp() * 1.2 * density_scale;
+                        if amp < 1e-4 {
+                            return None;
+                        }
+                        let radius = age * 170.0;
+                        let min_r = (radius - RING_HALF_WIDTH).max(0.0);
+                        let max_r = radius + RING_HALF_WIDTH;
+                        Some(ActiveRipple {
+                            x: r.x,
+                            y: r.y,
+                            radius,
+                            amp,
+                            max_r,
+                            min_r_sq: min_r * min_r,
+                            max_r_sq: max_r * max_r,
+                        })
+                    })
+                    .collect();
+
+                if active_ripples.is_empty() && glow_box.is_none() {
+                    return;
+                }
+
+                for gy in 0..n_rows {
+                    let y = geo.row_y[gy];
+                    let ly = geo.row_ly[gy];
+                    let row_off = gy * n_cols;
+                    let mask_row = &geo.mask_val[row_off..row_off + n_cols];
+                    let bayer_base = (gy & 3) * 4;
+                    let bayer_row = [
+                        BAYER_THRESH[bayer_base],
+                        BAYER_THRESH[bayer_base + 1],
+                        BAYER_THRESH[bayer_base + 2],
+                        BAYER_THRESH[bayer_base + 3],
+                    ];
+                    let row_glow_x = glow_box.and_then(|(min_x, max_x, min_y, max_y)| {
+                        (ly >= min_y && ly <= max_y).then_some((min_x, max_x))
+                    });
+                    let row_has_ripple = active_ripples.iter().any(|r| (ly - r.y).abs() <= r.max_r);
+                    if !row_has_ripple && row_glow_x.is_none() {
+                        continue;
+                    }
+
+                    for gx in 0..n_cols {
+                        let lx = geo.col_lx[gx];
+                        let m = mask_row[gx];
+                        let mut v = 0.0_f32;
+                        if row_has_ripple && m > 0.0 {
+                            let mut sum = 0.0_f32;
+                            for r in &active_ripples {
+                                let dx = lx - r.x;
+                                let dy = ly - r.y;
+                                if dx.abs() > r.max_r || dy.abs() > r.max_r {
+                                    continue;
+                                }
+                                let d2 = dx * dx + dy * dy;
+                                if d2 < r.min_r_sq || d2 > r.max_r_sq {
+                                    continue;
+                                }
+                                let kk = (d2.sqrt() - r.radius) * (1.0 / 22.0);
+                                sum += (-kk * kk).exp() * r.amp;
+                            }
+                            v = sum * m;
+                        }
+
+                        let mut sig = 0.0_f32;
+                        if let Some((min_x, max_x)) = row_glow_x
+                            && lx >= min_x
+                            && lx <= max_x
+                        {
+                            let l = self.pointer_glow(lx, ly);
+                            if l > v {
+                                v = l;
+                                sig = l;
+                            }
+                        }
+
+                        if v > bayer_row[gx & 3] {
+                            out.push(LitDot {
+                                x: geo.col_x[gx],
+                                y,
+                                gx: gx as u32,
+                                gy: gy as u32,
+                                level: classify_level(v, sig),
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Fills `out` with every lit dot of a `w` x `h` logical field drawn at `scale`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn lit_dots(
         &self,
@@ -326,31 +929,29 @@ impl FieldFrame {
         buf_h: u32,
         out: &mut Vec<LitDot>,
     ) {
-        out.clear();
-        let inv = 1.0 / sanitize_scale(scale);
-        let half = geom.dot as f32 * 0.5;
-        geom.for_each_dot(buf_w, buf_h, |gx, gy, x, y| {
-            let lx = (x as f32 + half) * inv;
-            let ly = (y as f32 + half) * inv;
-            if let Some(level) = self.sample(w, h, lx, ly, gx, gy) {
-                out.push(LitDot { x, y, level });
-            }
-        });
+        self.lit_dots_with_geo(w, h, scale, geom, buf_w, buf_h, &mut None, out);
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GridKey {
-    buf_w: u32,
-    buf_h: u32,
     scale: f32,
     theme: ThemeMode,
+}
+
+struct CachedTile {
+    key: GridKey,
+    tile_w: u32,
+    tile_h: u32,
+    image: Arc<RenderImage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LitKey {
     generation: u64,
     grid: GridKey,
+    buf_w: u32,
+    buf_h: u32,
     w: f32,
     h: f32,
     density: f32,
@@ -358,20 +959,38 @@ struct LitKey {
     mask: BrailleMask,
 }
 
+/// Rasterized lit-dot blocks, by block key, for one scale factor and theme.
+struct BlockSprites {
+    key: GridKey,
+    images: HashMap<u64, Arc<RenderImage>>,
+}
+
 /// Paint-side cache, shared between the entity and its canvas closure.
 #[derive(Default)]
 struct FieldCache {
-    /// The unlit dot grid, uploaded once per size / scale factor / theme.
-    grid: Option<(GridKey, Arc<RenderImage>)>,
-    /// Lit dots for the current field state; reused for repaints that change nothing in
-    /// the field (hover elsewhere, other views notifying).
-    lit: Option<(LitKey, Vec<LitDot>)>,
+    /// One small repeating unlit-dot tile, uploaded once per scale factor / theme.
+    grid: Option<CachedTile>,
+    /// Precomputed dot axes, radial wave trig, and mask weights (rebuilt on resize).
+    geo: Option<GeoCache>,
+    /// Scratch list of lit dots, reused across frames.
+    dots: Vec<LitDot>,
+    /// Lit blocks for the current field state; reused for repaints that change nothing
+    /// in the field (hover elsewhere, other views notifying).
+    lit: Option<(LitKey, Vec<LitBlock>)>,
+    sprites: Option<BlockSprites>,
 }
 
 fn rgb8(color: Hsla) -> [u8; 3] {
     let c: Rgba = color.into();
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     [q(c.r), q(c.g), q(c.b)]
+}
+
+/// BGRA with straight alpha, the layout GPUI's sprite shader samples.
+fn bgra8(color: Hsla) -> [u8; 4] {
+    let [r, g, b] = rgb8(color);
+    let c: Rgba = color.into();
+    [b, g, r, (c.a.clamp(0.0, 1.0) * 255.0).round() as u8]
 }
 
 /// Lit dots are drawn over the resting grid, so their alpha is reduced to land on the
@@ -407,95 +1026,179 @@ fn paint_field(
     let scale = sanitize_scale(window.scale_factor());
     let geom = DeviceGeometry::for_scale(scale);
 
-    // Work in whole device pixels and paint at exactly the buffer's size, so the texture
-    // maps 1:1 onto the screen and is never resampled.
+    // Work in whole device pixels and paint at exactly the tile's size, so textures
+    // map 1:1 onto the screen and are never resampled.
     let ox = (f32::from(bounds.origin.x) * scale).round();
     let oy = (f32::from(bounds.origin.y) * scale).round();
     let buf_w = (w * scale).ceil() as u32;
     let buf_h = (h * scale).ceil() as u32;
     let grid_key = GridKey {
-        buf_w,
-        buf_h,
         scale,
         theme: theme_mode,
     };
     let theme = FilamentTheme::from_mode(theme_mode);
     let mut cache = cache.borrow_mut();
 
-    if cache.grid.as_ref().map(|(k, _)| *k) != Some(grid_key) {
+    if cache.grid.as_ref().map(|t| t.key) != Some(grid_key) {
+        let (tile_w, tile_h) = geom.tile_size();
         let alpha = (ALPHA_UNLIT * 255.0).round() as u8;
-        let raw = rasterize_unlit_grid(buf_w, buf_h, geom, rgb8(theme.dot), alpha);
-        if let Some(img) = RgbaImage::from_raw(buf_w, buf_h, raw) {
+        let (img_w, img_h, raw) = rasterize_unlit_tile(tile_w, tile_h, geom, rgb8(theme.dot), alpha);
+        if let Some(img) = RgbaImage::from_raw(img_w, img_h, raw) {
             let image = Arc::new(RenderImage::new(smallvec![Frame::new(img)]));
-            if let Some((_, old)) = cache.grid.replace((grid_key, image)) {
-                let _ = window.drop_image(old);
+            if let Some(old) = cache.grid.replace(CachedTile {
+                key: grid_key,
+                tile_w,
+                tile_h,
+                image,
+            }) {
+                let _ = window.drop_image(old.image);
             }
         }
     }
-    if let Some((_, image)) = &cache.grid {
-        // paint_image floors the origin and ceils the size in device pixels; nudge both by
-        // a hair so float error cannot push them a whole pixel.
-        let _ = window.paint_image(
-            Bounds {
-                origin: point(px((ox + 0.01) / scale), px((oy + 0.01) / scale)),
-                size: size(
-                    px((buf_w as f32 - 0.01) / scale),
-                    px((buf_h as f32 - 0.01) / scale),
-                ),
-            },
-            Corners::default(),
-            image.clone(),
-            0,
-            false,
-        );
+    if let Some(tile) = &cache.grid {
+        // Stamp the small repeating tile inside one layer (same draw order & texture id,
+        // so GPUI batches all tiles into one GPU draw call). The outer div clips edges.
+        let img_w = tile.tile_w + 2 * TILE_PAD;
+        let img_h = tile.tile_h + 2 * TILE_PAD;
+        let draw_w = px((img_w as f32 - 0.01) / scale);
+        let draw_h = px((img_h as f32 - 0.01) / scale);
+        let pad = TILE_PAD as f32;
+        window.paint_layer(bounds, |window| {
+            let mut ty = 0u32;
+            while ty < buf_h {
+                let mut tx = 0u32;
+                while tx < buf_w {
+                    let _ = window.paint_image(
+                        Bounds {
+                            origin: point(
+                                px((ox + tx as f32 - pad + 0.01) / scale),
+                                px((oy + ty as f32 - pad + 0.01) / scale),
+                            ),
+                            size: size(draw_w, draw_h),
+                        },
+                        Corners::default(),
+                        tile.image.clone(),
+                        0,
+                        false,
+                    );
+                    tx += tile.tile_w;
+                }
+                ty += tile.tile_h;
+            }
+        });
     }
 
     let lit_key = LitKey {
         generation,
         grid: grid_key,
+        buf_w,
+        buf_h,
         w,
         h,
         density: frame.density,
         pattern: frame.pattern,
         mask: frame.mask,
     };
-    if cache.lit.as_ref().map(|(k, _)| *k) != Some(lit_key) {
-        let mut dots = cache.lit.take().map(|(_, d)| d).unwrap_or_default();
-        frame.lit_dots(w, h, scale, geom, buf_w, buf_h, &mut dots);
-        cache.lit = Some((lit_key, dots));
+    let FieldCache {
+        geo,
+        dots,
+        lit,
+        sprites,
+        ..
+    } = &mut *cache;
+    if lit.as_ref().map(|(k, _)| *k) != Some(lit_key) {
+        let mut blocks = lit.take().map(|(_, b)| b).unwrap_or_default();
+        frame.lit_dots_with_geo(w, h, scale, geom, buf_w, buf_h, geo, dots);
+        group_into_blocks(dots, geom, &mut blocks);
+        *lit = Some((lit_key, blocks));
+    }
+    let Some((_, blocks)) = lit.as_ref() else {
+        return;
+    };
+
+    // Sprites are drawn at exactly their device size, like the grid tile above.
+    let stale = sprites
+        .as_ref()
+        .is_some_and(|s| s.key != grid_key || s.images.len() > MAX_BLOCK_SPRITES);
+    if stale && let Some(old) = sprites.take() {
+        for image in old.images.into_values() {
+            let _ = window.drop_image(image);
+        }
+    }
+    let sprites = sprites.get_or_insert_with(|| BlockSprites {
+        key: grid_key,
+        images: HashMap::new(),
+    });
+    if blocks.is_empty() {
+        return;
+    }
+    let colors = lit_colors(&theme).map(bgra8);
+    let (bw, bh) = block_size(geom);
+    let draw_w = px(((bw + 2 * TILE_PAD) as f32 - 0.01) / scale);
+    let draw_h = px(((bh + 2 * TILE_PAD) as f32 - 0.01) / scale);
+    let pad = TILE_PAD as f32;
+    // Blocks do not overlap. One layer gives them a shared draw order, so GPUI's bounds
+    // tree is touched once instead of once per sprite.
+    window.paint_layer(bounds, |window| {
+        for b in blocks {
+            let image = sprites.images.entry(b.key).or_insert_with(|| {
+                let (img_w, img_h, raw) = rasterize_block(b.key, geom, &colors);
+                let img = RgbaImage::from_raw(img_w, img_h, raw)
+                    .expect("block raster matches its dimensions");
+                Arc::new(RenderImage::new(smallvec![Frame::new(img)]))
+            });
+            let _ = window.paint_image(
+                Bounds {
+                    origin: point(
+                        px((ox + b.x as f32 - pad + 0.01) / scale),
+                        px((oy + b.y as f32 - pad + 0.01) / scale),
+                    ),
+                    size: size(draw_w, draw_h),
+                },
+                Corners::default(),
+                image.clone(),
+                0,
+                false,
+            );
+        }
+    });
+}
+
+/// Where a [`BrailleField`] shows. The content view renders [`FieldSlot::placeholder`]
+/// where the field belongs; the field itself is rendered by an ancestor, underneath the
+/// content, and paints at the placeholder's bounds. Animation ticks then re-render only
+/// the field and that ancestor, and the content can be a cached view.
+#[derive(Clone, Default)]
+pub struct FieldSlot(Rc<Cell<Option<Bounds<Pixels>>>>);
+
+impl FieldSlot {
+    pub fn get(&self) -> Option<Bounds<Pixels>> {
+        self.0.get()
     }
 
-    let colors = lit_colors(&theme);
-    let dot = px(geom.dot as f32 / scale);
-    if let Some((_, dots)) = &cache.lit {
-        if dots.is_empty() {
-            return;
-        }
-        // Lit dots do not overlap. Painted individually, each quad is inserted into
-        // GPUI's bounds tree to pick a draw order, and that walk is superlinear in the
-        // dot count, so a maximized field stalls the UI thread every frame. One layer
-        // gives them a shared order and the tree is touched once.
-        window.paint_layer(bounds, |window| {
-            for d in dots {
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: point(
-                            px((ox + d.x as f32) / scale),
-                            px((oy + d.y as f32) / scale),
-                        ),
-                        size: size(dot, dot),
-                    },
-                    colors[d.level as usize],
-                ));
-            }
-        });
+    /// Forgets the placeholder's bounds. Call it at the start of the content's render,
+    /// so the field disappears when the content stops rendering the placeholder.
+    pub fn clear(&self) {
+        self.0.set(None);
+    }
+
+    /// An empty element filling its parent that records where the field goes. Anything
+    /// the content paints above it covers the field, so leave the area transparent.
+    pub fn placeholder(&self) -> impl IntoElement {
+        let cell = self.0.clone();
+        canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {}).size_full()
     }
 }
 
-/// Interactive Bayer-dithered Braille dot field. The resting grid is one cached texture;
-/// lit dots are device-pixel-aligned quads painted in a single layer (see `paint_field`).
-/// The animation timer only runs while the field is active, animated and has something
-/// moving; Static and Off modes never wake it.
+/// Interactive Bayer-dithered Braille dot field. The resting grid is one cached repeating
+/// tile; lit dots are cached block sprites painted in a single layer (see `paint_field`).
+/// It paints at its [`FieldSlot`]; render the entity in a full-window layer beneath the
+/// content that renders the slot's placeholder.
+///
+/// Animation ticks are draw-gated one-shot timers: a tick only arms the next one when the
+/// window actually draws it, so a hidden or minimized window (which the compositor stops
+/// drawing) costs no wakeups. A window that is visible but unfocused keeps animating.
+/// Static, Off, or inactive (covered by a dialog, or a conversation open) run no timers.
 pub struct BrailleField {
     pub theme_mode: ThemeMode,
     pub pattern: BraillePattern,
@@ -512,10 +1215,15 @@ pub struct BrailleField {
     trail: Vec<(f32, f32, f32)>,
     ripples: Vec<Ripple>,
     last_auto_ripple: f32,
-    /// Bumped whenever the lit pattern may have changed; keys the lit-dot cache.
+    /// Bumped whenever the lit pattern may have changed; keys the lit-block cache.
     generation: u64,
+    last_frame_at: Option<Instant>,
+    tick_pending: bool,
+    /// Pointer input changed the field; the next timer draws it (see `request_frame`).
+    repaint_requested: bool,
     tick_task: Option<Task<()>>,
-    last_bounds: Rc<Cell<Bounds<Pixels>>>,
+    tick_task_is_idle: bool,
+    slot: FieldSlot,
     cache: Rc<RefCell<FieldCache>>,
 }
 
@@ -543,21 +1251,35 @@ impl BrailleField {
             ripples: Vec::new(),
             last_auto_ripple: 0.0,
             generation: 0,
+            last_frame_at: None,
+            tick_pending: false,
+            repaint_requested: false,
             tick_task: None,
-            last_bounds: Rc::new(Cell::new(Bounds::default())),
+            tick_task_is_idle: false,
+            slot: FieldSlot::default(),
             cache: Rc::new(RefCell::new(FieldCache::default())),
         }
     }
 
-    pub fn set_theme(&mut self, mode: ThemeMode) {
+    /// Where this field paints; the content renders its placeholder.
+    pub fn slot(&self) -> FieldSlot {
+        self.slot.clone()
+    }
+
+    /// Returns `true` when the theme changed.
+    pub fn set_theme(&mut self, mode: ThemeMode) -> bool {
+        if self.theme_mode == mode {
+            return false;
+        }
         self.theme_mode = mode;
+        true
     }
 
     /// Static and Off stop the animation timer immediately; switching back to Animated
-    /// restarts it on the next render.
-    pub fn set_mode(&mut self, mode: BrailleMode) {
+    /// restarts it on the next render. Returns `true` when the mode changed.
+    pub fn set_mode(&mut self, mode: BrailleMode) -> bool {
         if self.mode == mode {
-            return;
+            return false;
         }
         self.mode = mode;
         self.hovering = false;
@@ -565,13 +1287,14 @@ impl BrailleField {
         self.trail.clear();
         self.invalidate();
         self.stop_ticking_if_idle();
+        true
     }
 
     /// Deactivating stops the animation timer immediately; reactivating restarts it on
-    /// the next render (callers notify the field after changing it).
-    pub fn set_active(&mut self, active: bool) {
+    /// the next render. Returns `true` when `active` changed.
+    pub fn set_active(&mut self, active: bool) -> bool {
         if self.active == active {
-            return;
+            return false;
         }
         self.active = active;
         if !active {
@@ -581,12 +1304,15 @@ impl BrailleField {
         }
         self.invalidate();
         self.stop_ticking_if_idle();
+        true
     }
 
     pub fn set_pattern(&mut self, pattern: BraillePattern) {
         self.pattern = pattern;
-        if pattern == BraillePattern::Ripple && self.ripples.is_empty() {
-            let b = self.last_bounds.get();
+        if pattern == BraillePattern::Ripple
+            && self.ripples.is_empty()
+            && let Some(b) = self.slot.get()
+        {
             let w = f32::from(b.size.width);
             let h = f32::from(b.size.height);
             if w > 0.0 && h > 0.0 {
@@ -615,35 +1341,71 @@ impl BrailleField {
                 || (!self.hovering && self.lens_intensity > 0.0))
     }
 
-    fn stop_ticking_if_idle(&mut self) {
-        if !self.needs_tick() {
-            // Dropping the task cancels its pending timer, so it never wakes again.
-            self.tick_task = None;
+    /// Whether a frame is wanted: the animation runs, or input changed the field.
+    fn needs_frame(&self) -> bool {
+        self.needs_tick() || self.repaint_requested
+    }
+
+    /// Whether pointer interaction or ripples warrant the full 24 fps cadence.
+    fn is_interactive(&self) -> bool {
+        self.hovering
+            || self.lens_intensity > 0.0
+            || !self.trail.is_empty()
+            || !self.ripples.is_empty()
+    }
+
+    fn frame_interval(&self) -> Duration {
+        if self.repaint_requested || self.is_interactive() {
+            FRAME_INTERVAL_ACTIVE
+        } else {
+            FRAME_INTERVAL_IDLE
         }
     }
 
-    fn ensure_ticking(&mut self, cx: &mut Context<Self>) {
-        if self.tick_task.is_some() || !self.needs_tick() {
+    fn stop_ticking(&mut self) {
+        // Dropping the task cancels its pending timer, so it never wakes again.
+        self.tick_task = None;
+        self.tick_task_is_idle = false;
+        self.tick_pending = false;
+        self.repaint_requested = false;
+        self.last_frame_at = None;
+    }
+
+    fn stop_ticking_if_idle(&mut self) {
+        if !self.needs_tick() {
+            self.stop_ticking();
+        }
+    }
+
+    /// If an idle-rate timer is in flight when interaction begins, drop it so the next
+    /// render arms a full-rate interactive timer right away.
+    fn promote_tick_rate(&mut self) {
+        if self.tick_task_is_idle && (self.repaint_requested || self.is_interactive()) {
+            self.tick_task = None;
+            self.tick_task_is_idle = false;
+        }
+    }
+
+    /// Arms a single one-shot timer for the next animation frame. Because it does not
+    /// re-arm itself until `render()` runs again, GPUI's compositor frame throttling
+    /// (Wayland `wl_surface.frame`, X11 visibility, macOS occlusion, Windows minimize)
+    /// pauses the animation with zero wakeups whenever the window is hidden.
+    fn schedule_next_tick(&mut self, cx: &mut Context<Self>) {
+        if self.tick_task.is_some() || !self.needs_frame() {
             return;
         }
+        let delay = self.frame_interval();
+        self.tick_task_is_idle = delay == FRAME_INTERVAL_IDLE;
         self.tick_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(FRAME_INTERVAL).await;
-                let keep_going = this
-                    .update(cx, |field, cx| {
-                        if !field.needs_tick() {
-                            field.tick_task = None;
-                            return false;
-                        }
-                        field.tick(FRAME_SECS);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |field, cx| {
+                field.tick_task = None;
+                field.tick_task_is_idle = false;
+                if field.needs_frame() {
+                    field.tick_pending = true;
+                    cx.notify();
                 }
-            }
+            });
         }));
     }
 
@@ -656,7 +1418,7 @@ impl BrailleField {
             && self.time - self.last_auto_ripple > 2.6
         {
             self.last_auto_ripple = self.time;
-            let b = self.last_bounds.get();
+            let b = self.slot.get().unwrap_or_default();
             let w = f32::from(b.size.width).max(320.0);
             let h = f32::from(b.size.height).max(240.0);
             let rx = w * (0.2 + 0.6 * ((self.time * 1.37).sin() * 0.5 + 0.5));
@@ -682,18 +1444,31 @@ impl BrailleField {
         self.invalidate();
     }
 
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Draws an input's effect with the next animation frame (at most `FRAME_INTERVAL_ACTIVE`
+    /// away) instead of right away. Pointer events arrive at up to the display's refresh
+    /// rate, and redrawing on each would run the field well past its frame-rate cap.
+    fn request_frame(&mut self, cx: &mut Context<Self>) {
+        self.invalidate();
+        self.repaint_requested = true;
+        self.promote_tick_rate();
+        self.schedule_next_tick(cx);
+    }
+
+    /// The pointer moved; `over` is whether it is over the field (inside the slot and
+    /// not under an occluding element).
+    fn pointer_moved(&mut self, position: Point<Pixels>, over: bool, cx: &mut Context<Self>) {
+        if !over {
+            self.pointer_left(cx);
+            return;
+        }
         if !self.active || self.mode == BrailleMode::Off {
             return;
         }
-        let bounds = self.last_bounds.get();
-        let lx = f32::from(event.position.x - bounds.origin.x);
-        let ly = f32::from(event.position.y - bounds.origin.y);
+        let Some(bounds) = self.slot.get() else {
+            return;
+        };
+        let lx = f32::from(position.x - bounds.origin.x);
+        let ly = f32::from(position.y - bounds.origin.y);
         self.pointer = (lx, ly);
         self.hovering = true;
 
@@ -703,31 +1478,38 @@ impl BrailleField {
         } else {
             let dx = lx - self.last_trail_pos.0;
             let dy = ly - self.last_trail_pos.1;
-            if (dx * dx + dy * dy).sqrt() > 12.0 {
+            if dx * dx + dy * dy > 144.0 {
                 self.trail.push((lx, ly, self.lens_intensity * 0.8));
                 self.last_trail_pos = (lx, ly);
                 if self.trail.len() > 20 {
                     self.trail.remove(0);
                 }
             }
-            self.ensure_ticking(cx);
         }
-        self.invalidate();
-        cx.notify();
+        self.request_frame(cx);
     }
 
-    fn on_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The pointer left the field (or the window).
+    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+        if !self.hovering {
+            return;
+        }
+        self.hovering = false;
+        if self.mode == BrailleMode::Static {
+            self.lens_intensity = 0.0;
+        }
+        self.request_frame(cx);
+    }
+
+    fn pointer_pressed(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.active || self.mode == BrailleMode::Off {
             return;
         }
-        let bounds = self.last_bounds.get();
-        let lx = f32::from(event.position.x - bounds.origin.x);
-        let ly = f32::from(event.position.y - bounds.origin.y);
+        let Some(bounds) = self.slot.get() else {
+            return;
+        };
+        let lx = f32::from(position.x - bounds.origin.x);
+        let ly = f32::from(position.y - bounds.origin.y);
         self.pointer = (lx, ly);
         self.hovering = true;
         self.ripples.push(Ripple {
@@ -735,28 +1517,90 @@ impl BrailleField {
             y: ly,
             start_t: self.time,
         });
-        self.invalidate();
-        self.ensure_ticking(cx);
-        cx.notify();
+        self.request_frame(cx);
     }
+}
 
-    fn on_hover(&mut self, hovered: &bool, _window: &mut Window, cx: &mut Context<Self>) {
-        self.hovering = *hovered;
-        if self.mode == BrailleMode::Static {
-            self.lens_intensity = if *hovered { 1.0 } else { 0.0 };
+/// Whether `position` is over the field: inside the slot, with nothing that blocks the
+/// mouse (a menu, a dialog) above the field's full-window hitbox, and no drag running.
+fn pointer_over(
+    hitbox: &Hitbox,
+    slot: &FieldSlot,
+    position: Point<Pixels>,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    !cx.has_active_drag()
+        && hitbox.is_hovered(window)
+        && slot.get().is_some_and(|b| b.contains(&position))
+}
+
+/// The field sits beneath the content, whose own listeners may stop mouse events in the
+/// bubble phase, so it follows the pointer in the capture phase instead.
+fn listen_for_pointer(
+    window: &mut Window,
+    hitbox: &Hitbox,
+    slot: &FieldSlot,
+    field: &WeakEntity<BrailleField>,
+) {
+    window.on_mouse_event({
+        let (hitbox, slot, field) = (hitbox.clone(), slot.clone(), field.clone());
+        move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let over = pointer_over(&hitbox, &slot, event.position, window, cx);
+            let _ = field.update(cx, |field, cx| {
+                field.pointer_moved(event.position, over, cx)
+            });
         }
-        self.invalidate();
-        self.ensure_ticking(cx);
-        cx.notify();
-    }
+    });
+    window.on_mouse_event({
+        let (hitbox, slot, field) = (hitbox.clone(), slot.clone(), field.clone());
+        move |event: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && event.button == MouseButton::Left
+                && pointer_over(&hitbox, &slot, event.position, window, cx)
+            {
+                let _ = field.update(cx, |field, cx| field.pointer_pressed(event.position, cx));
+            }
+        }
+    });
+    window.on_mouse_event({
+        let field = field.clone();
+        move |_: &MouseExitEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                let _ = field.update(cx, |field, cx| field.pointer_left(cx));
+            }
+        }
+    });
 }
 
 impl Render for BrailleField {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.mode == BrailleMode::Off {
-            return div().id("braille-field-off").size_full();
+            self.stop_ticking();
+            return div().id("braille-field-off").into_any_element();
         }
-        self.ensure_ticking(cx);
+
+        if self.tick_pending {
+            self.tick_pending = false;
+            if self.needs_tick() {
+                let now = Instant::now();
+                let dt = self
+                    .last_frame_at
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                    .unwrap_or(FRAME_SECS_IDLE)
+                    .clamp(0.001, MAX_TICK_DT);
+                self.last_frame_at = Some(now);
+                self.tick(dt);
+            }
+        } else if self.last_frame_at.is_none() && self.needs_tick() {
+            self.last_frame_at = Some(Instant::now());
+        }
+        // This frame draws whatever input asked for.
+        self.repaint_requested = false;
+        self.schedule_next_tick(cx);
 
         let frame = FieldFrame {
             pattern: self.pattern,
@@ -770,27 +1614,29 @@ impl Render for BrailleField {
         };
         let generation = self.generation;
         let theme_mode = self.theme_mode;
-        let bounds_cell = self.last_bounds.clone();
+        let slot = self.slot.clone();
         let cache = self.cache.clone();
+        let field = cx.entity().downgrade();
 
-        div()
-            .id("braille-field")
-            .size_full()
-            .overflow_hidden()
-            .on_hover(cx.listener(Self::on_hover))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .child(
-                canvas(
-                    move |bounds, _window, _cx| {
-                        bounds_cell.set(bounds);
-                    },
-                    move |bounds, _, window, _cx| {
-                        paint_field(bounds, window, &cache, &frame, generation, theme_mode);
-                    },
-                )
-                .size_full(),
-            )
+        // Full-window layer; the slot is read at paint time, after the content (painted
+        // later, above) has laid out its placeholder for this frame.
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                let Some(bounds) = slot.get() else {
+                    return;
+                };
+                listen_for_pointer(window, &hitbox, &slot, &field);
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    paint_field(bounds, window, &cache, &frame, generation, theme_mode);
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
     }
 }
 
@@ -887,8 +1733,8 @@ mod tests {
         }
     }
 
-    /// CPU cost of one animated frame's lit-dot pass (quad submission is a single layer;
-    /// see `paint_field`). Run with
+    /// CPU cost of one animated frame's lit pass: dots, then grouping them into the
+    /// block sprites `paint_field` stamps. Run with
     /// `cargo test -p filament-ui --release -- --ignored --nocapture measure_lit_dot_pass`.
     #[test]
     #[ignore]
@@ -905,18 +1751,267 @@ mod tests {
             frame.pattern = BraillePattern::Drift;
             frame.mask = BrailleMask::Center;
             frame.t = 12.0;
+
+            let mut geo = None;
             let mut dots = Vec::new();
-            let n = 30;
+            let mut blocks = Vec::new();
+            // Warm the resize-cached geometry table once (matches steady-state animation).
+            frame.lit_dots_with_geo(w, h, scale, g, bw, bh, &mut geo, &mut dots);
+
+            let n = 60;
             let t0 = std::time::Instant::now();
-            for _ in 0..n {
-                frame.lit_dots(w, h, scale, g, bw, bh, &mut dots);
+            for i in 0..n {
+                frame.t = 12.0 + i as f32 * 0.084;
+                frame.lit_dots_with_geo(w, h, scale, g, bw, bh, &mut geo, &mut dots);
+                group_into_blocks(&dots, g, &mut blocks);
             }
-            let per = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let per_hover = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+
+            frame.lens_intensity = 0.0;
+            let t1 = std::time::Instant::now();
+            for i in 0..n {
+                frame.t = 12.0 + i as f32 * 0.084;
+                frame.lit_dots_with_geo(w, h, scale, g, bw, bh, &mut geo, &mut dots);
+                group_into_blocks(&dots, g, &mut blocks);
+            }
+            let per_idle = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+
+            let (tw, th) = g.tile_size();
             println!(
-                "{w}x{h} @{scale}x: {per:.3} ms/frame, {} lit dots",
-                dots.len()
+                "{w}x{h} @{scale}x: idle {per_idle:.3} ms/frame, hover {per_hover:.3} ms/frame, {} lit dots in {} sprites (tile {}x{}, {} KB)",
+                dots.len(),
+                blocks.len(),
+                tw,
+                th,
+                ((tw + 2 * TILE_PAD) * (th + 2 * TILE_PAD) * 4) / 1024,
             );
         }
+    }
+
+    #[test]
+    fn fast_lit_dots_match_reference_sampler() {
+        let g = DeviceGeometry::for_scale(1.0);
+        let (w, h) = (320.0_f32, 220.0_f32);
+        let (bw, bh) = (320u32, 220u32);
+        let inv = 1.0_f32;
+        let half = g.dot as f32 * 0.5;
+
+        let cases = [
+            (BraillePattern::Drift, BrailleMask::Center, 0.0, false),
+            (BraillePattern::Drift, BrailleMask::Center, 1.0, true),
+            (BraillePattern::Drift, BrailleMask::Edges, 0.7, true),
+            (BraillePattern::Drift, BrailleMask::None, 0.0, false),
+            (BraillePattern::Still, BrailleMask::Center, 0.5, false),
+            (BraillePattern::Ripple, BrailleMask::None, 0.8, true),
+            (BraillePattern::Ripple, BrailleMask::Center, 0.0, false),
+        ];
+
+        for (pattern, mask, lens, has_trail) in cases {
+            let mut frame = FieldFrame {
+                pattern,
+                mask,
+                density: 0.5,
+                t: 14.3,
+                pointer: (160.0, 110.0),
+                lens_intensity: lens,
+                trail: if has_trail {
+                    vec![(120.0, 95.0, 0.6), (140.0, 102.0, 0.4)]
+                } else {
+                    Vec::new()
+                },
+                ripples: vec![
+                    Ripple {
+                        x: 110.0,
+                        y: 90.0,
+                        start_t: 13.7,
+                    },
+                    Ripple {
+                        x: 240.0,
+                        y: 150.0,
+                        start_t: 14.1,
+                    },
+                ],
+            };
+            let mut geo = None;
+            let mut fast = Vec::new();
+            frame.lit_dots_with_geo(w, h, 1.0, g, bw, bh, &mut geo, &mut fast);
+            fast.sort_by_key(|d| (d.y, d.x));
+
+            let mut reference = Vec::new();
+            g.for_each_dot(bw, bh, |gx, gy, x, y| {
+                let lx = (x as f32 + half) * inv;
+                let ly = (y as f32 + half) * inv;
+                if let Some(level) = frame.sample(w, h, lx, ly, gx, gy) {
+                    reference.push(LitDot {
+                        x,
+                        y,
+                        gx: gx as u32,
+                        gy: gy as u32,
+                        level,
+                    });
+                }
+            });
+            reference.sort_by_key(|d| (d.y, d.x));
+
+            // Trig angle-addition can differ by ~1e-6 on a dot sitting directly on a
+            // Bayer threshold; allow at most a tiny handful of boundary flips.
+            let diffs = fast
+                .iter()
+                .filter(|d| !reference.contains(d))
+                .count()
+                + reference
+                    .iter()
+                    .filter(|d| !fast.contains(d))
+                    .count();
+            assert!(
+                diffs <= 2,
+                "fast vs reference diverged by {diffs} dots for ({pattern:?}, {mask:?}, lens={lens})"
+            );
+            // Also verify GeoCache reuse on a second tick.
+            frame.t += 0.084;
+            frame.lit_dots_with_geo(w, h, 1.0, g, bw, bh, &mut geo, &mut fast);
+            assert!(geo.is_some());
+        }
+    }
+
+    #[test]
+    fn unlit_tile_matches_full_grid_and_has_transparent_border() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let g = DeviceGeometry::for_scale(scale);
+            let (tw, th) = g.tile_size();
+            assert_eq!(tw % g.cell_w(), 0);
+            assert_eq!(th % g.cell_h(), 0);
+
+            let (img_w, img_h, tile) = rasterize_unlit_tile(tw, th, g, [0x10, 0x20, 0x30], 23);
+            assert_eq!((img_w, img_h), (tw + 2 * TILE_PAD, th + 2 * TILE_PAD));
+
+            // 1px transparent gutter on all four edges prevents atlas linear-filter bleed.
+            let tile_alpha = |x: u32, y: u32| tile[((y * img_w + x) * 4 + 3) as usize];
+            for x in 0..img_w {
+                assert_eq!(tile_alpha(x, 0), 0);
+                assert_eq!(tile_alpha(x, img_h - 1), 0);
+            }
+            for y in 0..img_h {
+                assert_eq!(tile_alpha(0, y), 0);
+                assert_eq!(tile_alpha(img_w - 1, y), 0);
+            }
+
+            // Interior pixels match rasterize_unlit_grid tiled over a larger buffer.
+            let (fw, fh) = (tw + 37, th + 29);
+            let full = rasterize_unlit_grid(fw, fh, g, [0x10, 0x20, 0x30], 23);
+            for y in 0..fh {
+                for x in 0..fw {
+                    let fi = ((y * fw + x) * 4) as usize;
+                    let tx = (x % tw) + TILE_PAD;
+                    let ty = (y % th) + TILE_PAD;
+                    let ti = ((ty * img_w + tx) * 4) as usize;
+                    assert_eq!(
+                        &full[fi..fi + 4],
+                        &tile[ti..ti + 4],
+                        "mismatch at ({x},{y}) scale {scale}x"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Decodes blocks back into the dots their sprites draw: (x, y, level) per lit dot.
+    fn dots_drawn_by(blocks: &[LitBlock], g: DeviceGeometry) -> Vec<(u32, u32, u8)> {
+        let mut out = Vec::new();
+        for b in blocks {
+            assert_ne!(b.key, 0, "empty blocks are not painted");
+            for bit in 0..BLOCK_DOT_COLS * BLOCK_DOT_ROWS {
+                let state = (b.key >> (3 * bit)) & 0b111;
+                if state == 0 {
+                    continue;
+                }
+                let (col, row) = (bit % BLOCK_DOT_COLS, bit / BLOCK_DOT_COLS);
+                let x = b.x + (col / 2) * g.cell_w() + (col % 2) * g.pitch;
+                let y = b.y + row * g.pitch;
+                out.push((x, y, state as u8 - 1));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn blocks_draw_exactly_the_lit_dots() {
+        for scale in [1.0_f32, 1.25, 2.0] {
+            let g = DeviceGeometry::for_scale(scale);
+            let (w, h) = (517.0_f32, 333.0_f32);
+            let (bw, bh) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+            for (pattern, lens) in [
+                (BraillePattern::Drift, 0.0),
+                (BraillePattern::Drift, 1.0),
+                (BraillePattern::Ripple, 0.7),
+            ] {
+                let mut frame = frame_with_lens(250.0, 160.0);
+                frame.pattern = pattern;
+                frame.mask = BrailleMask::Center;
+                frame.lens_intensity = lens;
+                frame.t = 13.1;
+                frame.ripples = vec![Ripple {
+                    x: 200.0,
+                    y: 150.0,
+                    start_t: 12.6,
+                }];
+                frame.trail = vec![(230.0, 150.0, 0.5)];
+                let mut dots = Vec::new();
+                frame.lit_dots(w, h, scale, g, bw, bh, &mut dots);
+                assert!(!dots.is_empty());
+                let mut blocks = Vec::new();
+                group_into_blocks(&dots, g, &mut blocks);
+
+                let mut expected: Vec<_> = dots.iter().map(|d| (d.x, d.y, d.level)).collect();
+                expected.sort_unstable();
+                assert_eq!(
+                    dots_drawn_by(&blocks, g),
+                    expected,
+                    "{pattern:?} at {scale}x"
+                );
+                let mut origins: Vec<_> = blocks.iter().map(|b| (b.x, b.y)).collect();
+                origins.sort_unstable();
+                origins.dedup();
+                assert_eq!(origins.len(), blocks.len(), "one sprite per block");
+            }
+        }
+    }
+
+    #[test]
+    fn block_sprite_draws_each_dot_in_its_level_color() {
+        let g = DeviceGeometry::for_scale(2.0);
+        let colors: [[u8; 4]; 6] = std::array::from_fn(|i| [i as u8, 10, 20, 100 + i as u8]);
+        // Every dot lit, cycling through all six levels.
+        let key = (0..16u64).fold(0, |k, bit| k | ((bit % 6 + 1) << (3 * bit)));
+        let (img_w, img_h, raw) = rasterize_block(key, g, &colors);
+        let (bw, bh) = block_size(g);
+        assert_eq!((img_w, img_h), (bw + 2 * TILE_PAD, bh + 2 * TILE_PAD));
+
+        let mut painted = 0;
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let i = ((y * img_w + x) * 4) as usize;
+                if raw[i + 3] == 0 {
+                    continue;
+                }
+                painted += 1;
+                let (lx, ly) = (x - TILE_PAD, y - TILE_PAD);
+                let col = if lx >= g.cell_w() {
+                    2 + (lx - g.cell_w()) / g.pitch
+                } else {
+                    lx / g.pitch
+                };
+                let row = ly / g.pitch;
+                let bit = row * BLOCK_DOT_COLS + col;
+                assert_eq!(
+                    &raw[i..i + 4],
+                    &colors[(bit % 6) as usize],
+                    "pixel ({x},{y})"
+                );
+            }
+        }
+        assert_eq!(painted, 16 * g.dot * g.dot, "16 dots of dot x dot pixels");
     }
 
     #[test]

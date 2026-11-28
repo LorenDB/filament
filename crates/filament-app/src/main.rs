@@ -2,8 +2,10 @@ mod app;
 mod background;
 mod html_dark;
 mod html_view;
+mod shell;
 
 use app::MailApp;
+use shell::AppShell;
 use gpui::{
     App, Application, TitlebarOptions, WindowBackgroundAppearance, WindowDecorations,
     WindowOptions, prelude::*,
@@ -34,13 +36,14 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                cx.new(|cx| {
+                let app = cx.new(|cx| {
                     cx.observe_window_appearance(window, |_, window, _| {
                         window.refresh();
                     })
                     .detach();
                     MailApp::new(window, cx, demo_mode)
-                })
+                });
+                cx.new(|cx| AppShell::new(app, cx))
             },
         )
         .expect("failed to open Filament Mail window");

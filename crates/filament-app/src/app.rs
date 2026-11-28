@@ -10,8 +10,8 @@ use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
-    FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE, SPINNER_FRAMES,
-    SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
+    FieldSlot, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE,
+    SPINNER_FRAMES, SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
     fl_button_with_leading, fl_chip, fl_divider_h, fl_icon, fl_icon_button, fl_icon_button_untipped,
     fl_kbd, fl_notice, fl_square_button,
     clamped_scroll_offset, fl_panel, fl_scrollbar, fl_spinner, fl_status_square, fl_tooltip,
@@ -504,7 +504,9 @@ pub struct MailApp {
     settings_scroll: ScrollHandle,
     add_account_scroll: ScrollHandle,
     onboard_scroll: ScrollHandle,
+    /// Painted by `AppShell` beneath this view, wherever `field_slot` places it.
     empty_field: Entity<BrailleField>,
+    field_slot: FieldSlot,
     html_views: HtmlViewCache,
     /// Messages the user asked to see without dark adaptation.
     html_original_colors: HashSet<String>,
@@ -541,6 +543,11 @@ pub struct MailApp {
     window_state: Option<WindowState>,
     window_state_saved: Option<WindowState>,
     window_state_save_pending: bool,
+    /// Bumped whenever `MailApp` itself notifies, so repaints it did not ask for (a
+    /// hover style or focus change refreshing the window) reuse the filtered thread
+    /// index list without rescanning.
+    render_rev: u64,
+    cached_visible: Option<(u64, Arc<Vec<usize>>)>,
 }
 
 /// Everything needed to put a composed message back if sending fails.
@@ -737,6 +744,7 @@ impl MailApp {
             bf.set_active(initial_field_active);
             bf
         });
+        let field_slot = empty_field.read(cx).slot();
 
         let mut app = Self {
             focus_handle,
@@ -801,7 +809,10 @@ impl MailApp {
             status_level,
             status_set_at: Instant::now(),
             status_gen: 0,
-            status_expiry_scheduled: 0,
+            // Nothing scheduled yet, so the first render schedules the launch message's
+            // expiry. (Equal to `status_gen`, it never expired until something else
+            // repainted the window.)
+            status_expiry_scheduled: u64::MAX,
             status_over_dialog: false,
             is_syncing: false,
             spinner_frame: 0,
@@ -816,6 +827,7 @@ impl MailApp {
             add_account_scroll: ScrollHandle::new(),
             onboard_scroll: ScrollHandle::new(),
             empty_field,
+            field_slot,
             html_views: HtmlViewCache::new(HTML_VIEW_CACHE),
             html_original_colors: HashSet::new(),
             collapsed_messages: HashSet::new(),
@@ -837,7 +849,18 @@ impl MailApp {
             window_state: None,
             window_state_saved: WindowState::load(),
             window_state_save_pending: false,
+            render_rev: 0,
+            cached_visible: None,
         };
+        cx.observe_self(|this, cx| {
+            this.render_rev = this.render_rev.wrapping_add(1);
+            // Every state change that shows or hides the empty state notifies, so the
+            // field follows here, outside the draw. (`AppShell` renders the field before
+            // this view in each frame, so setting it from `render` would lag a frame
+            // and could leave its animation stopped.)
+            this.sync_braille_state(cx);
+        })
+        .detach();
         app.track_window_state(window, cx);
 
         if !app.demo_mode && !app.config.accounts.is_empty() {
@@ -925,15 +948,27 @@ impl MailApp {
         self.save_window_state();
     }
 
+    pub(crate) fn theme_mode(&self) -> ThemeMode {
+        self.theme_mode
+    }
+
+    /// The empty-state field, for `AppShell` to render beneath this view.
+    pub(crate) fn braille_field(&self) -> Entity<BrailleField> {
+        self.empty_field.clone()
+    }
+
     fn sync_braille_state(&mut self, cx: &mut Context<Self>) {
-        let active = self.show_onboarding || self.selected_thread_id.is_none();
+        let active =
+            (self.show_onboarding || self.selected_thread_id.is_none()) && !self.dialog_open();
         let mode = BrailleMode::from_config_str(&self.config.braille_mode);
         let theme = self.theme_mode;
         self.empty_field.update(cx, |field, cx| {
-            field.set_theme(theme);
-            field.set_mode(mode);
-            field.set_active(active);
-            cx.notify();
+            let theme_changed = field.set_theme(theme);
+            let mode_changed = field.set_mode(mode);
+            let active_changed = field.set_active(active);
+            if theme_changed || mode_changed || active_changed {
+                cx.notify();
+            }
         });
     }
 
@@ -949,6 +984,17 @@ impl MailApp {
                 self.fts_hits.as_ref()
             },
         )
+    }
+
+    fn cached_visible_thread_indices(&mut self) -> Arc<Vec<usize>> {
+        if let Some((rev, cached)) = &self.cached_visible
+            && *rev == self.render_rev
+        {
+            return cached.clone();
+        }
+        let fresh = Arc::new(self.visible_thread_indices());
+        self.cached_visible = Some((self.render_rev, fresh.clone()));
+        fresh
     }
 
     /// Recomputes the search hits: the local index, plus the server's matches
@@ -5624,7 +5670,7 @@ impl MailApp {
     fn render_thread_list(
         &self,
         theme: &FilamentTheme,
-        visible: Vec<usize>,
+        visible: Arc<Vec<usize>>,
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -6394,13 +6440,13 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(idx) = self.selected_thread_index() else {
+            // Transparent: the shell paints the background and the field beneath.
             return div()
                 .flex_1()
                 .h_full()
                 .min_w_0()
                 .relative()
-                .bg(theme.bg)
-                .child(self.empty_field.clone())
+                .child(self.field_slot.placeholder())
                 .child(
                     div()
                         .absolute()
@@ -7291,13 +7337,13 @@ impl MailApp {
                     ),
             );
 
+        // Transparent: the shell paints the background and the field beneath.
         div()
             .flex_1()
             .w_full()
             .min_h_0()
             .relative()
-            .bg(theme.bg)
-            .child(self.empty_field.clone())
+            .child(self.field_slot.placeholder())
             .child(
                 div()
                     .absolute()
@@ -8733,6 +8779,32 @@ fn empty_list_action(footer: ListFooter) -> Option<&'static str> {
     }
 }
 
+/// Width of the resize border client-side decorations keep around untiled edges.
+const RESIZE_INSET: Pixels = px(6.0);
+
+/// Where the app frame (inside the resize border, when there is one) sits in a window
+/// of `size` with these decorations. `MailApp::render` lays the frame out with the
+/// same insets.
+pub(crate) fn app_frame_bounds(size: Size<Pixels>, decorations: Decorations) -> Bounds<Pixels> {
+    let zero = px(0.0);
+    let (left, top, right, bottom) = match decorations {
+        Decorations::Server => (zero, zero, zero, zero),
+        Decorations::Client { tiling } => {
+            let edge = |tiled: bool| if tiled { zero } else { RESIZE_INSET };
+            (
+                edge(tiling.left),
+                edge(tiling.top),
+                edge(tiling.right),
+                edge(tiling.bottom),
+            )
+        }
+    };
+    Bounds::from_corners(
+        point(left, top),
+        point(size.width - right, size.height - bottom),
+    )
+}
+
 fn resize_edge(pos: Point<Pixels>, inset: Pixels, size: Size<Pixels>) -> Option<ResizeEdge> {
     if pos.y < inset && pos.x < inset {
         Some(ResizeEdge::TopLeft)
@@ -8757,12 +8829,15 @@ fn resize_edge(pos: Point<Pixels>, inset: Pixels, size: Size<Pixels>) -> Option<
 
 impl Render for MailApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The empty state's placeholder sets it again if it is still shown.
+        self.field_slot.clear();
+
         let theme = FilamentTheme::from_mode(self.theme_mode);
-        let visible = self.visible_thread_indices();
+        let visible = self.cached_visible_thread_indices();
         let viewport_h = window.viewport_size().height;
         let layout = PaneLayout::for_width(f32::from(window.viewport_size().width));
         let decorations = window.window_decorations();
-        let resize_inset = px(6.0);
+        let resize_inset = RESIZE_INSET;
 
         let body_area: AnyElement = if self.show_onboarding {
             self.render_onboarding(&theme, viewport_h, cx)
@@ -8785,7 +8860,7 @@ impl Render for MailApp {
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .relative()
-            .bg(theme.bg)
+            // No background: `AppShell` paints it at `app_frame_bounds`, under the field.
             .text_color(theme.ink)
             .flex()
             .flex_col()

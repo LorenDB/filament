@@ -8,7 +8,8 @@ pub mod selectable;
 pub mod tokens;
 
 pub use braille::{
-    BrailleField, BrailleMask, BrailleMode, BraillePattern, SPINNER_FRAMES, braille_progress,
+    BrailleField, BrailleMask, BrailleMode, BraillePattern, FieldSlot, SPINNER_FRAMES,
+    braille_progress,
 };
 pub use components::{
     BUTTON_LINE_HEIGHT, ButtonVariant, NoticeKind, SPINNER_BOX_WIDTH, StatusKind, fl_button,
