@@ -48,80 +48,80 @@
        geometry at 3x, with the cells under the vertex lit like the field's pointer lens -->
   <rect x="101" y="153" width="310" height="206" fill="#0a0a0b" fill-opacity="0.86"/>
   <g fill="#ecebe7" fill-opacity="0.16">
-      <circle cx="127" cy="343" r="3"/>
-      <circle cx="148" cy="319" r="3"/>
-      <circle cx="148" cy="331" r="3"/>
-      <circle cx="148" cy="343" r="3"/>
-      <circle cx="160" cy="307" r="3"/>
-      <circle cx="160" cy="319" r="3"/>
-      <circle cx="160" cy="331" r="3"/>
-      <circle cx="160" cy="343" r="3"/>
-      <circle cx="181" cy="307" r="3"/>
-      <circle cx="181" cy="319" r="3"/>
-      <circle cx="181" cy="331" r="3"/>
-      <circle cx="181" cy="343" r="3"/>
-      <circle cx="193" cy="307" r="3"/>
-      <circle cx="193" cy="319" r="3"/>
-      <circle cx="193" cy="331" r="3"/>
-      <circle cx="193" cy="343" r="3"/>
-      <circle cx="214" cy="343" r="3"/>
-      <circle cx="292" cy="343" r="3"/>
-      <circle cx="313" cy="319" r="3"/>
-      <circle cx="313" cy="331" r="3"/>
-      <circle cx="313" cy="343" r="3"/>
-      <circle cx="325" cy="307" r="3"/>
-      <circle cx="325" cy="319" r="3"/>
-      <circle cx="325" cy="331" r="3"/>
-      <circle cx="325" cy="343" r="3"/>
-      <circle cx="346" cy="307" r="3"/>
-      <circle cx="346" cy="319" r="3"/>
-      <circle cx="346" cy="331" r="3"/>
-      <circle cx="346" cy="343" r="3"/>
-      <circle cx="358" cy="319" r="3"/>
-      <circle cx="358" cy="331" r="3"/>
-      <circle cx="358" cy="343" r="3"/>
-      <circle cx="379" cy="343" r="3"/>
-      <circle cx="181" cy="286" r="3"/>
-      <circle cx="193" cy="274" r="3"/>
-      <circle cx="193" cy="286" r="3"/>
-      <circle cx="325" cy="286" r="3"/>
+      <circle cx="130" cy="343" r="3"/>
+      <circle cx="151" cy="319" r="3"/>
+      <circle cx="151" cy="331" r="3"/>
+      <circle cx="151" cy="343" r="3"/>
+      <circle cx="163" cy="307" r="3"/>
+      <circle cx="163" cy="319" r="3"/>
+      <circle cx="163" cy="331" r="3"/>
+      <circle cx="163" cy="343" r="3"/>
+      <circle cx="184" cy="307" r="3"/>
+      <circle cx="184" cy="319" r="3"/>
+      <circle cx="184" cy="331" r="3"/>
+      <circle cx="184" cy="343" r="3"/>
+      <circle cx="196" cy="307" r="3"/>
+      <circle cx="196" cy="319" r="3"/>
+      <circle cx="196" cy="331" r="3"/>
+      <circle cx="196" cy="343" r="3"/>
+      <circle cx="217" cy="343" r="3"/>
+      <circle cx="295" cy="343" r="3"/>
+      <circle cx="316" cy="307" r="3"/>
+      <circle cx="316" cy="319" r="3"/>
+      <circle cx="316" cy="331" r="3"/>
+      <circle cx="316" cy="343" r="3"/>
+      <circle cx="328" cy="307" r="3"/>
+      <circle cx="328" cy="319" r="3"/>
+      <circle cx="328" cy="331" r="3"/>
+      <circle cx="328" cy="343" r="3"/>
+      <circle cx="349" cy="307" r="3"/>
+      <circle cx="349" cy="319" r="3"/>
+      <circle cx="349" cy="331" r="3"/>
+      <circle cx="349" cy="343" r="3"/>
+      <circle cx="361" cy="319" r="3"/>
+      <circle cx="361" cy="331" r="3"/>
+      <circle cx="361" cy="343" r="3"/>
+      <circle cx="382" cy="343" r="3"/>
+      <circle cx="184" cy="286" r="3"/>
+      <circle cx="196" cy="274" r="3"/>
+      <circle cx="316" cy="274" r="3"/>
+      <circle cx="328" cy="286" r="3"/>
   </g>
   <g fill="#ff5b37">
-      <circle cx="214" cy="307" r="3" fill-opacity="0.58"/>
-      <circle cx="214" cy="319" r="3" fill-opacity="0.52"/>
-      <circle cx="214" cy="331" r="3" fill-opacity="0.44"/>
-      <circle cx="226" cy="307" r="3" fill-opacity="0.69"/>
-      <circle cx="226" cy="319" r="3" fill-opacity="0.62"/>
-      <circle cx="226" cy="331" r="3" fill-opacity="0.52"/>
-      <circle cx="226" cy="343" r="3" fill-opacity="0.42"/>
-      <circle cx="247" cy="307" r="3" fill-opacity="0.83"/>
-      <circle cx="247" cy="319" r="3" fill-opacity="0.73"/>
-      <circle cx="247" cy="331" r="3" fill-opacity="0.62"/>
-      <circle cx="247" cy="343" r="3" fill-opacity="0.49"/>
-      <circle cx="259" cy="307" r="3" fill-opacity="0.84"/>
-      <circle cx="259" cy="319" r="3" fill-opacity="0.75"/>
-      <circle cx="259" cy="331" r="3" fill-opacity="0.63"/>
-      <circle cx="259" cy="343" r="3" fill-opacity="0.50"/>
-      <circle cx="280" cy="307" r="3" fill-opacity="0.74"/>
-      <circle cx="280" cy="319" r="3" fill-opacity="0.66"/>
-      <circle cx="280" cy="331" r="3" fill-opacity="0.56"/>
-      <circle cx="280" cy="343" r="3" fill-opacity="0.45"/>
-      <circle cx="292" cy="307" r="3" fill-opacity="0.64"/>
-      <circle cx="292" cy="319" r="3" fill-opacity="0.57"/>
-      <circle cx="292" cy="331" r="3" fill-opacity="0.49"/>
-      <circle cx="313" cy="307" r="3" fill-opacity="0.44"/>
-      <circle cx="214" cy="262" r="3" fill-opacity="0.53"/>
-      <circle cx="214" cy="274" r="3" fill-opacity="0.59"/>
-      <circle cx="214" cy="286" r="3" fill-opacity="0.62"/>
-      <circle cx="226" cy="274" r="3" fill-opacity="0.70"/>
-      <circle cx="226" cy="286" r="3" fill-opacity="0.74"/>
-      <circle cx="247" cy="286" r="3" fill-opacity="0.88"/>
-      <circle cx="280" cy="274" r="3" fill-opacity="0.75"/>
-      <circle cx="280" cy="286" r="3" fill-opacity="0.79"/>
-      <circle cx="292" cy="274" r="3" fill-opacity="0.64"/>
-      <circle cx="292" cy="286" r="3" fill-opacity="0.68"/>
-      <circle cx="313" cy="274" r="3" fill-opacity="0.44"/>
-      <circle cx="313" cy="286" r="3" fill-opacity="0.46"/>
+      <circle cx="217" cy="307" r="3" fill-opacity="0.61"/>
+      <circle cx="217" cy="319" r="3" fill-opacity="0.55"/>
+      <circle cx="217" cy="331" r="3" fill-opacity="0.46"/>
+      <circle cx="229" cy="307" r="3" fill-opacity="0.72"/>
+      <circle cx="229" cy="319" r="3" fill-opacity="0.64"/>
+      <circle cx="229" cy="331" r="3" fill-opacity="0.54"/>
+      <circle cx="229" cy="343" r="3" fill-opacity="0.44"/>
+      <circle cx="250" cy="307" r="3" fill-opacity="0.83"/>
+      <circle cx="250" cy="319" r="3" fill-opacity="0.74"/>
+      <circle cx="250" cy="331" r="3" fill-opacity="0.62"/>
+      <circle cx="250" cy="343" r="3" fill-opacity="0.50"/>
+      <circle cx="262" cy="307" r="3" fill-opacity="0.83"/>
+      <circle cx="262" cy="319" r="3" fill-opacity="0.74"/>
+      <circle cx="262" cy="331" r="3" fill-opacity="0.62"/>
+      <circle cx="262" cy="343" r="3" fill-opacity="0.50"/>
+      <circle cx="283" cy="307" r="3" fill-opacity="0.72"/>
+      <circle cx="283" cy="319" r="3" fill-opacity="0.64"/>
+      <circle cx="283" cy="331" r="3" fill-opacity="0.54"/>
+      <circle cx="283" cy="343" r="3" fill-opacity="0.44"/>
+      <circle cx="295" cy="307" r="3" fill-opacity="0.61"/>
+      <circle cx="295" cy="319" r="3" fill-opacity="0.55"/>
+      <circle cx="295" cy="331" r="3" fill-opacity="0.46"/>
+      <circle cx="196" cy="286" r="3" fill-opacity="0.43"/>
+      <circle cx="217" cy="262" r="3" fill-opacity="0.55"/>
+      <circle cx="217" cy="274" r="3" fill-opacity="0.62"/>
+      <circle cx="217" cy="286" r="3" fill-opacity="0.65"/>
+      <circle cx="229" cy="274" r="3" fill-opacity="0.72"/>
+      <circle cx="229" cy="286" r="3" fill-opacity="0.76"/>
+      <circle cx="283" cy="274" r="3" fill-opacity="0.72"/>
+      <circle cx="283" cy="286" r="3" fill-opacity="0.76"/>
+      <circle cx="295" cy="262" r="3" fill-opacity="0.55"/>
+      <circle cx="295" cy="274" r="3" fill-opacity="0.62"/>
+      <circle cx="295" cy="286" r="3" fill-opacity="0.65"/>
+      <circle cx="316" cy="286" r="3" fill-opacity="0.43"/>
   </g>
 
   <!-- Lower fold lines, from the bottom inner corners -->
