@@ -7,12 +7,15 @@
 //! 2. `https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml`
 //! 3. Thunderbird's ISP database, `https://autoconfig.thunderbird.net/v1.1/{domain}`
 //! 4. DNS SRV (RFC 6186, with RFC 8314's implicit-TLS names first)
-//! 5. `imap.{domain}:993` and `smtp.{domain}:465`
+//! 5. DNS MX: look up the domain's MX hosts and check their provider domain(s)
+//!    with steps 1–4 (without sending the email address in the URL)
+//! 6. `imap.{domain}:993` and `smtp.{domain}:465`
 //!
 //! Cleartext HTTP is not tried. A file fetched without TLS can name an
 //! attacker's server, and the address would be sent along with the request.
-//! MX-then-ISPDB (Thunderbird's extra step for hosted domains) is skipped: it
-//! needs a public-suffix list to know which parent domain to ask about.
+//! MX parent-domain extraction stops before common two-label ccTLD public
+//! suffixes (`co.uk`, `com.au`, `or.jp`, ...) so hosted domains resolve to
+//! their provider's domain rather than a registry suffix.
 //!
 //! Ports have to match how this client connects. IMAP is implicit TLS on 993
 //! and STARTTLS on any other port; SMTP is implicit TLS on 465 and STARTTLS
@@ -25,6 +28,9 @@ use std::time::Duration;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_AUTCONFIG_BYTES: u64 = 256 * 1024;
+const MAX_MX_DOMAINS: usize = 4;
+const DNS_TYPE_MX: u16 = 15;
+const DNS_TYPE_SRV: u16 = 33;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverySource {
@@ -32,6 +38,7 @@ pub enum DiscoverySource {
     WellKnown,
     Ispdb,
     DnsSrv,
+    DnsMx,
     Guess,
 }
 
@@ -61,11 +68,23 @@ impl DiscoveredServers {
                 format!("Found {servers} from Thunderbird's ISP database.")
             }
             DiscoverySource::DnsSrv => format!("Found {servers} from DNS SRV records."),
+            DiscoverySource::DnsMx => format!("Found {servers} via the domain's MX records."),
             DiscoverySource::Guess => format!(
                 "No published settings for this domain. Using {servers} — change them if your provider uses different servers."
             ),
         }
     }
+}
+
+fn is_valid_domain(domain: &str) -> bool {
+    domain.len() >= 3
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
 /// Domain part of `local@domain`, lowercased, or `None` when it can't be looked up.
@@ -76,15 +95,7 @@ pub fn email_domain(email: &str) -> Option<String> {
         return None;
     }
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if domain.len() < 3
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain.contains("..")
-        || !domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    {
+    if !is_valid_domain(&domain) {
         return None;
     }
     Some(domain)
@@ -98,60 +109,14 @@ pub fn email_domain(email: &str) -> Option<String> {
 /// the database answers first.
 pub fn discover_servers(email: &str) -> Option<DiscoveredServers> {
     let domain = email_domain(email)?;
-    let email = email.trim();
-    let encoded = query_encode(email);
-    let urls = [
-        (
-            format!("https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={encoded}"),
-            DiscoverySource::ProviderAutoconfig,
-        ),
-        (
-            format!(
-                "https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress={encoded}"
-            ),
-            DiscoverySource::WellKnown,
-        ),
-        (
-            format!("https://autoconfig.thunderbird.net/v1.1/{domain}"),
-            DiscoverySource::Ispdb,
-        ),
-    ];
-    let pages: Vec<(DiscoverySource, Option<String>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(urls.len());
-        for (url, source) in &urls {
-            handles.push(scope.spawn(|| (*source, LiveHttp.get(url))));
-        }
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect()
-    });
-    for (source, body) in pages {
-        if let Some(body) = body
-            && let Some(mut found) = parse_autoconfig(&body)
-        {
-            found.source = source;
-            return Some(found);
-        }
-    }
-    if let Some(found) = srv_servers(&domain, &LiveDns) {
-        return Some(found);
-    }
-    Some(DiscoveredServers {
-        imap_host: format!("imap.{domain}"),
-        imap_port: 993,
-        smtp_host: format!("smtp.{domain}"),
-        smtp_port: 465,
-        source: DiscoverySource::Guess,
-    })
+    Some(discover_with(email.trim(), &domain, &LiveHttp, &LiveDns))
 }
 
-#[cfg(test)]
 fn discover_with(
     email: &str,
     domain: &str,
-    http: &impl Fetch,
-    dns: &impl SrvLookup,
+    http: &(impl Fetch + Sync),
+    dns: &impl DnsLookup,
 ) -> DiscoveredServers {
     let encoded = query_encode(email);
     let urls = [
@@ -170,15 +135,13 @@ fn discover_with(
             DiscoverySource::Ispdb,
         ),
     ];
-    for (url, source) in urls {
-        if let Some(body) = http.get(&url)
-            && let Some(mut found) = parse_autoconfig(&body)
-        {
-            found.source = source;
-            return found;
-        }
+    if let Some(found) = fetch_first_autoconfig(&urls, http) {
+        return found;
     }
     if let Some(found) = srv_servers(domain, dns) {
+        return found;
+    }
+    if let Some(found) = mx_servers(domain, http, dns) {
         return found;
     }
     DiscoveredServers {
@@ -190,12 +153,77 @@ fn discover_with(
     }
 }
 
+fn fetch_first_autoconfig(
+    urls: &[(String, DiscoverySource)],
+    http: &(impl Fetch + Sync),
+) -> Option<DiscoveredServers> {
+    let pages: Vec<(DiscoverySource, Option<String>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(urls.len());
+        for (url, source) in urls {
+            handles.push(scope.spawn(move || (*source, http.get(url))));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    for (source, body) in pages {
+        if let Some(body) = body
+            && let Some(mut found) = parse_autoconfig(&body)
+        {
+            found.source = source;
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn mx_servers(
+    domain: &str,
+    http: &(impl Fetch + Sync),
+    dns: &impl DnsLookup,
+) -> Option<DiscoveredServers> {
+    let records = dns.mx(domain);
+    let candidates = mx_candidates(&records, domain);
+    if candidates.is_empty() {
+        return None;
+    }
+    // Omit `?emailaddress=` on MX-derived requests so an unauthenticated DNS
+    // MX answer cannot learn the user's address.
+    let mut urls = Vec::with_capacity(candidates.len() * 3);
+    for mx_domain in &candidates {
+        urls.push((
+            format!("https://autoconfig.{mx_domain}/mail/config-v1.1.xml"),
+            DiscoverySource::DnsMx,
+        ));
+        urls.push((
+            format!("https://{mx_domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
+            DiscoverySource::DnsMx,
+        ));
+        urls.push((
+            format!("https://autoconfig.thunderbird.net/v1.1/{mx_domain}"),
+            DiscoverySource::DnsMx,
+        ));
+    }
+    if let Some(found) = fetch_first_autoconfig(&urls, http) {
+        return Some(found);
+    }
+    for mx_domain in &candidates {
+        if let Some(mut found) = srv_servers(mx_domain, dns) {
+            found.source = DiscoverySource::DnsMx;
+            return Some(found);
+        }
+    }
+    None
+}
+
 trait Fetch {
     fn get(&self, url: &str) -> Option<String>;
 }
 
-trait SrvLookup {
+trait DnsLookup {
     fn srv(&self, name: &str) -> Vec<SrvRecord>;
+    fn mx(&self, name: &str) -> Vec<MxRecord>;
 }
 
 struct LiveHttp;
@@ -222,10 +250,23 @@ impl Fetch for LiveHttp {
 
 struct LiveDns;
 
-impl SrvLookup for LiveDns {
+impl DnsLookup for LiveDns {
     fn srv(&self, name: &str) -> Vec<SrvRecord> {
         for ns in system_nameservers() {
-            if let Some(records) = query_srv(&ns, name) {
+            if let Some(packet) = query_dns(&ns, name, DNS_TYPE_SRV)
+                && let Some(records) = parse_srv_response(&packet)
+            {
+                return records;
+            }
+        }
+        Vec::new()
+    }
+
+    fn mx(&self, name: &str) -> Vec<MxRecord> {
+        for ns in system_nameservers() {
+            if let Some(packet) = query_dns(&ns, name, DNS_TYPE_MX)
+                && let Some(records) = parse_mx_response(&packet)
+            {
                 return records;
             }
         }
@@ -241,7 +282,134 @@ struct SrvRecord {
     target: String,
 }
 
-fn srv_servers(domain: &str, dns: &impl SrvLookup) -> Option<DiscoveredServers> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MxRecord {
+    preference: u16,
+    exchange: String,
+}
+
+/// Ordered, deduplicated provider domains derived from `records`.
+/// For each MX host (lowest preference first), tries the host minus its first
+/// label and its registrable base domain, skipping `original_domain` (already
+/// checked directly) and bare public suffixes.
+fn mx_candidates(records: &[MxRecord], original_domain: &str) -> Vec<String> {
+    let mut sorted: Vec<&MxRecord> = records.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.preference
+            .cmp(&b.preference)
+            .then_with(|| a.exchange.cmp(&b.exchange))
+    });
+    let mut out = Vec::new();
+    for rec in sorted {
+        let exchange = rec.exchange.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !is_valid_domain(&exchange) {
+            continue;
+        }
+        if let Some((_, parent)) = exchange.split_once('.') {
+            push_mx_candidate(&mut out, parent, original_domain);
+        }
+        if let Some(base) = registrable_domain(&exchange) {
+            push_mx_candidate(&mut out, base, original_domain);
+        }
+        if out.len() >= MAX_MX_DOMAINS {
+            break;
+        }
+    }
+    out
+}
+
+fn push_mx_candidate(out: &mut Vec<String>, candidate: &str, original_domain: &str) {
+    if out.len() >= MAX_MX_DOMAINS {
+        return;
+    }
+    if candidate == original_domain || !is_valid_domain(candidate) || is_public_suffix(candidate) {
+        return;
+    }
+    if !out.iter().any(|existing| existing == candidate) {
+        out.push(candidate.to_string());
+    }
+}
+
+/// True when `domain` is a bare public suffix (a single TLD or a common
+/// two-label ccTLD registry like `co.uk` or `com.au`) that cannot host
+/// provider settings of its own.
+fn is_public_suffix(domain: &str) -> bool {
+    let mut parts = domain.rsplit('.');
+    let Some(tld) = parts.next() else {
+        return true;
+    };
+    let Some(sld) = parts.next() else {
+        return true;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    is_two_label_public_suffix(sld, tld)
+}
+
+/// Registrable (eTLD+1) domain of `host`, recognizing common two-label ccTLD
+/// public suffixes. Returns `None` if `host` is itself a public suffix.
+fn registrable_domain(host: &str) -> Option<&str> {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let tld = labels[labels.len() - 1];
+    let sld = labels[labels.len() - 2];
+    let suffix_labels = if is_two_label_public_suffix(sld, tld) {
+        2
+    } else {
+        1
+    };
+    if labels.len() <= suffix_labels {
+        return None;
+    }
+    let drop = labels.len() - (suffix_labels + 1);
+    let mut rest = host;
+    for _ in 0..drop {
+        let (_, after) = rest.split_once('.')?;
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Recognizes the common two-label ccTLD public suffixes (`co.uk`, `com.au`,
+/// `or.jp`, ...) so MX parent-domain stripping stops at `provider.co.uk`
+/// instead of querying `co.uk`.
+fn is_two_label_public_suffix(sld: &str, tld: &str) -> bool {
+    if tld.len() != 2 || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    if matches!(
+        sld,
+        "ac" | "co" | "com" | "edu" | "gob" | "gouv" | "gov" | "mil" | "net" | "org" | "sch"
+    ) {
+        return true;
+    }
+    matches!(
+        (sld, tld),
+        ("ad" | "ed" | "go" | "gr" | "lg" | "ne" | "or", "jp")
+            | ("ltd" | "me" | "nhs" | "plc" | "police", "uk")
+            | ("asn" | "id" | "oz", "au")
+            | ("geek" | "gen" | "iwi" | "kiwi" | "maori" | "school", "nz")
+            | ("gv" | "or", "at")
+            | ("es" | "go" | "hs" | "kg" | "ms" | "ne" | "or" | "pe" | "re" | "sc", "kr")
+            | ("nom", "es")
+            | ("asso" | "nom" | "prd" | "tm", "fr")
+            | ("idv", "tw" | "hk")
+            | ("per", "sg")
+            | ("go" | "in" | "mi" | "or", "th")
+            | ("biz" | "go" | "my" | "or" | "web", "id")
+            | ("biz" | "gen" | "info" | "k12" | "web", "tr")
+            | ("firm" | "gen" | "ind" | "nic" | "res", "in")
+            | ("k12" | "muni", "il")
+            | ("nom" | "web", "za")
+            | ("biz" | "info", "pl")
+            | ("msk" | "pp" | "spb", "ru")
+    )
+}
+
+fn srv_servers(domain: &str, dns: &impl DnsLookup) -> Option<DiscoveredServers> {
     // `_imaps` / `_submissions` are implicit TLS, which this client only
     // speaks on 993 and 465. The STARTTLS names are the fallback, and a
     // STARTTLS answer on those same ports would be connected the wrong way.
@@ -338,7 +506,7 @@ fn pick_smtp(servers: &[Endpoint]) -> Option<&Endpoint> {
 fn endpoint(inner: &str) -> Option<Endpoint> {
     let host = child_text(inner, "hostname")?;
     let port: u16 = child_text(inner, "port")?.parse().ok()?;
-    if port == 0 || host.is_empty() || host.contains(['/', ' ', '@']) {
+    if port == 0 || host.is_empty() || host.contains(['/', ' ', '@', '%']) {
         return None;
     }
     let mode = match child_text(inner, "socketType")
@@ -447,13 +615,14 @@ fn system_nameservers() -> Vec<String> {
     servers
 }
 
-/// `Ok` is a parsed answer (possibly empty). `None` is a timeout or a
-/// response we won't trust (truncated, or the id doesn't match).
-fn query_srv(nameserver: &str, name: &str) -> Option<Vec<SrvRecord>> {
+/// `Some` is a validated raw reply packet with matching query ID. `None` is a
+/// timeout or a response we won't trust.
+fn query_dns(nameserver: &str, name: &str, qtype: u16) -> Option<Vec<u8>> {
     let addr = nameserver_addr(nameserver)?;
     let id = random_id();
-    let query = build_srv_query(id, name);
-    let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    let query = build_dns_query(id, name, qtype);
+    let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = UdpSocket::bind(bind_addr).ok()?;
     socket.set_read_timeout(Some(DNS_TIMEOUT)).ok()?;
     socket.send_to(&query, addr).ok()?;
     let mut buf = [0u8; 2048];
@@ -462,14 +631,12 @@ fn query_srv(nameserver: &str, name: &str) -> Option<Vec<SrvRecord>> {
     if packet.len() < 12 || u16::from_be_bytes([packet[0], packet[1]]) != id {
         return None;
     }
-    parse_srv_response(packet)
+    Some(packet.to_vec())
 }
 
 fn nameserver_addr(ns: &str) -> Option<SocketAddr> {
     let with_port = if ns.contains(':') && !ns.starts_with('[') {
         format!("[{ns}]:53")
-    } else if ns.contains(':') {
-        format!("{ns}:53")
     } else {
         format!("{ns}:53")
     };
@@ -485,20 +652,23 @@ fn random_id() -> u16 {
     }
 }
 
-fn build_srv_query(id: u16, name: &str) -> Vec<u8> {
+fn build_dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
     packet.extend_from_slice(&id.to_be_bytes());
     packet.extend_from_slice(&0x0100u16.to_be_bytes());
     packet.extend_from_slice(&1u16.to_be_bytes());
     packet.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     encode_name(name, &mut packet);
-    packet.extend_from_slice(&33u16.to_be_bytes());
+    packet.extend_from_slice(&qtype.to_be_bytes());
     packet.extend_from_slice(&1u16.to_be_bytes());
     packet
 }
 
 fn encode_name(name: &str, out: &mut Vec<u8>) {
     for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() {
+            continue;
+        }
         let bytes = label.as_bytes();
         out.push(bytes.len().min(63) as u8);
         out.extend_from_slice(&bytes[..bytes.len().min(63)]);
@@ -506,7 +676,11 @@ fn encode_name(name: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
-fn parse_srv_response(packet: &[u8]) -> Option<Vec<SrvRecord>> {
+fn parse_dns_answers<T>(
+    packet: &[u8],
+    expected_type: u16,
+    mut parse_rdata: impl FnMut(&[u8], usize) -> Option<Option<T>>,
+) -> Option<Vec<T>> {
     if packet.len() < 12 {
         return None;
     }
@@ -543,23 +717,56 @@ fn parse_srv_response(packet: &[u8]) -> Option<Vec<SrvRecord>> {
         if rend > packet.len() {
             return None;
         }
-        if typ == 33 && class == 1 && rdlen >= 6 {
-            let priority = u16::from_be_bytes([packet[rdata], packet[rdata + 1]]);
-            let weight = u16::from_be_bytes([packet[rdata + 2], packet[rdata + 3]]);
-            let port = u16::from_be_bytes([packet[rdata + 4], packet[rdata + 5]]);
-            let (target, _) = read_name(packet, rdata + 6, 0)?;
-            if port != 0 && !target.is_empty() && target != "." {
-                records.push(SrvRecord {
-                    priority,
-                    weight,
-                    port,
-                    target,
-                });
-            }
+        if typ == expected_type
+            && class == 1
+            && let Some(rec) = parse_rdata(&packet[..rend], rdata)?
+        {
+            records.push(rec);
         }
         i = rend;
     }
     Some(records)
+}
+
+fn parse_srv_response(packet: &[u8]) -> Option<Vec<SrvRecord>> {
+    parse_dns_answers(packet, DNS_TYPE_SRV, |slice, rdata| {
+        if slice.len().saturating_sub(rdata) < 7 {
+            return Some(None);
+        }
+        let priority = u16::from_be_bytes([slice[rdata], slice[rdata + 1]]);
+        let weight = u16::from_be_bytes([slice[rdata + 2], slice[rdata + 3]]);
+        let port = u16::from_be_bytes([slice[rdata + 4], slice[rdata + 5]]);
+        let (target, _) = read_name(slice, rdata + 6, 0)?;
+        if port != 0 && !target.is_empty() && target != "." {
+            Some(Some(SrvRecord {
+                priority,
+                weight,
+                port,
+                target,
+            }))
+        } else {
+            Some(None)
+        }
+    })
+}
+
+fn parse_mx_response(packet: &[u8]) -> Option<Vec<MxRecord>> {
+    parse_dns_answers(packet, DNS_TYPE_MX, |slice, rdata| {
+        if slice.len().saturating_sub(rdata) < 3 {
+            return Some(None);
+        }
+        let preference = u16::from_be_bytes([slice[rdata], slice[rdata + 1]]);
+        let (exchange, _) = read_name(slice, rdata + 2, 0)?;
+        let exchange = exchange.trim().trim_end_matches('.').to_ascii_lowercase();
+        if is_valid_domain(&exchange) {
+            Some(Some(MxRecord {
+                preference,
+                exchange,
+            }))
+        } else {
+            Some(None)
+        }
+    })
 }
 
 fn read_name(packet: &[u8], offset: usize, depth: usize) -> Option<(String, usize)> {
@@ -647,12 +854,21 @@ mod tests {
     }
 
     struct MapDns<'a> {
-        records: &'a [(&'a str, SrvRecord)],
+        srv: &'a [(&'a str, SrvRecord)],
+        mx: &'a [(&'a str, MxRecord)],
     }
 
-    impl SrvLookup for MapDns<'_> {
+    impl DnsLookup for MapDns<'_> {
         fn srv(&self, name: &str) -> Vec<SrvRecord> {
-            self.records
+            self.srv
+                .iter()
+                .filter(|(n, _)| *n == name)
+                .map(|(_, r)| r.clone())
+                .collect()
+        }
+
+        fn mx(&self, name: &str) -> Vec<MxRecord> {
+            self.mx
                 .iter()
                 .filter(|(n, _)| *n == name)
                 .map(|(_, r)| r.clone())
@@ -671,6 +887,13 @@ mod tests {
             weight,
             port,
             target: target.to_string(),
+        }
+    }
+
+    fn mx(preference: u16, exchange: &str) -> MxRecord {
+        MxRecord {
+            preference,
+            exchange: exchange.to_string(),
         }
     }
 
@@ -726,7 +949,8 @@ mod tests {
             pages: &[(url, SAMPLE)],
         };
         let dns = MapDns {
-            records: &[("_imaps._tcp.example.com", rec(993, "srv.example.com", 0, 0))],
+            srv: &[("_imaps._tcp.example.com", rec(993, "srv.example.com", 0, 0))],
+            mx: &[],
         };
         let found = discover_with("ada@example.com", "example.com", &http, &dns);
         assert_eq!(found.source, DiscoverySource::ProviderAutoconfig);
@@ -739,7 +963,7 @@ mod tests {
         let http = MapHttp {
             pages: &[(url, SAMPLE)],
         };
-        let dns = MapDns { records: &[] };
+        let dns = MapDns { srv: &[], mx: &[] };
         let found = discover_with("ada@example.com", "example.com", &http, &dns);
         assert_eq!(found.source, DiscoverySource::Ispdb);
     }
@@ -748,7 +972,7 @@ mod tests {
     fn srv_is_used_when_no_autoconfig_answers() {
         let http = MapHttp { pages: &[] };
         let dns = MapDns {
-            records: &[
+            srv: &[
                 (
                     "_imaps._tcp.example.com",
                     rec(993, "imap.srv.example", 10, 0),
@@ -762,6 +986,7 @@ mod tests {
                     rec(587, "smtp.srv.example", 0, 0),
                 ),
             ],
+            mx: &[("example.com", mx(10, "mx.hosted.example"))],
         };
         let found = discover_with("ada@example.com", "example.com", &http, &dns);
         assert_eq!(found.source, DiscoverySource::DnsSrv);
@@ -772,9 +997,162 @@ mod tests {
     }
 
     #[test]
+    fn mx_provider_autoconfig_is_used_for_hosted_domain() {
+        let http = MapHttp {
+            pages: &[(
+                "https://autoconfig.hosted.example/mail/config-v1.1.xml",
+                SAMPLE,
+            )],
+        };
+        let dns = MapDns {
+            srv: &[],
+            mx: &[("custom.dev", mx(50, "mailserver.hosted.example"))],
+        };
+        let found = discover_with("ada@custom.dev", "custom.dev", &http, &dns);
+        assert_eq!(found.source, DiscoverySource::DnsMx);
+        assert_eq!(found.imap_host, "imap.example.com");
+        assert_eq!(found.smtp_host, "smtp.example.com");
+        assert!(found.summary().contains("MX records"));
+    }
+
+    #[test]
+    fn mx_ispdb_is_used_for_hosted_domain() {
+        let http = MapHttp {
+            pages: &[(
+                "https://autoconfig.thunderbird.net/v1.1/messagingengine.com",
+                SAMPLE,
+            )],
+        };
+        let dns = MapDns {
+            srv: &[],
+            mx: &[
+                ("custom.dev", mx(10, "in1-smtp.messagingengine.com")),
+                ("custom.dev", mx(20, "in2-smtp.messagingengine.com")),
+            ],
+        };
+        let found = discover_with("ada@custom.dev", "custom.dev", &http, &dns);
+        assert_eq!(found.source, DiscoverySource::DnsMx);
+        assert_eq!(found.imap_host, "imap.example.com");
+    }
+
+    #[test]
+    fn mx_srv_is_used_when_mx_domain_has_no_autoconfig() {
+        let http = MapHttp { pages: &[] };
+        let dns = MapDns {
+            srv: &[
+                (
+                    "_imaps._tcp.host.example",
+                    rec(993, "imap.host.example", 0, 0),
+                ),
+                (
+                    "_submissions._tcp.host.example",
+                    rec(465, "smtp.host.example", 0, 0),
+                ),
+            ],
+            mx: &[("custom.dev", mx(10, "mail.host.example"))],
+        };
+        let found = discover_with("ada@custom.dev", "custom.dev", &http, &dns);
+        assert_eq!(found.source, DiscoverySource::DnsMx);
+        assert_eq!(found.imap_host, "imap.host.example");
+        assert_eq!(found.imap_port, 993);
+        assert_eq!(found.smtp_host, "smtp.host.example");
+        assert_eq!(found.smtp_port, 465);
+    }
+
+    #[test]
+    fn mx_prefers_lowest_preference_record() {
+        let primary_xml = r#"
+            <incomingServer type="imap">
+              <hostname>imap.primary.example</hostname>
+              <port>993</port>
+              <socketType>SSL</socketType>
+            </incomingServer>
+            <outgoingServer type="smtp">
+              <hostname>smtp.primary.example</hostname>
+              <port>465</port>
+              <socketType>SSL</socketType>
+            </outgoingServer>
+        "#;
+        let backup_xml = r#"
+            <incomingServer type="imap">
+              <hostname>imap.backup.example</hostname>
+              <port>993</port>
+              <socketType>SSL</socketType>
+            </incomingServer>
+            <outgoingServer type="smtp">
+              <hostname>smtp.backup.example</hostname>
+              <port>465</port>
+              <socketType>SSL</socketType>
+            </outgoingServer>
+        "#;
+        let http = MapHttp {
+            pages: &[
+                (
+                    "https://autoconfig.backup.example/mail/config-v1.1.xml",
+                    backup_xml,
+                ),
+                (
+                    "https://autoconfig.primary.example/mail/config-v1.1.xml",
+                    primary_xml,
+                ),
+            ],
+        };
+        let dns = MapDns {
+            srv: &[],
+            mx: &[
+                ("custom.dev", mx(20, "mx.backup.example")),
+                ("custom.dev", mx(5, "mx.primary.example")),
+            ],
+        };
+        let found = discover_with("ada@custom.dev", "custom.dev", &http, &dns);
+        assert_eq!(found.source, DiscoverySource::DnsMx);
+        assert_eq!(found.imap_host, "imap.primary.example");
+        assert_eq!(found.smtp_host, "smtp.primary.example");
+    }
+
+    #[test]
+    fn mx_candidates_handles_public_suffixes_and_skips_same_domain() {
+        assert_eq!(
+            mx_candidates(&[mx(10, "mail.example.com")], "example.com"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mx_candidates(&[mx(0, ".")], "example.com"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mx_candidates(&[mx(10, "co.uk")], "example.com"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            mx_candidates(&[mx(10, "mx.zoho.com.au")], "example.com"),
+            vec!["zoho.com.au"]
+        );
+        assert_eq!(
+            mx_candidates(&[mx(10, "mx1.mail.yahoo.co.jp")], "example.com"),
+            vec!["mail.yahoo.co.jp", "yahoo.co.jp"]
+        );
+        assert_eq!(
+            mx_candidates(
+                &[mx(0, "example-com.mail.protection.outlook.com")],
+                "example.com"
+            ),
+            vec!["mail.protection.outlook.com", "outlook.com"]
+        );
+        assert_eq!(
+            mx_candidates(&[mx(10, "mx01.web.de")], "example.com"),
+            vec!["web.de"]
+        );
+        assert_eq!(
+            mx_candidates(&[mx(10, "purelymail.com")], "example.com"),
+            vec!["purelymail.com"]
+        );
+    }
+
+    #[test]
     fn nothing_published_guesses_standard_hosts() {
         let http = MapHttp { pages: &[] };
-        let dns = MapDns { records: &[] };
+        let dns = MapDns { srv: &[], mx: &[] };
         let found = discover_with("ada@example.com", "example.com", &http, &dns);
         assert_eq!(found.source, DiscoverySource::Guess);
         assert_eq!(found.imap_host, "imap.example.com");
@@ -804,6 +1182,70 @@ mod tests {
         assert!(email_domain("not-an-email").is_none());
         assert!(email_domain("ada@localhost").is_none());
         assert!(discover_servers("not-an-email").is_none());
+    }
+
+    #[test]
+    fn mx_packet_parses_compression_and_skips_null_mx() {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&0x4321u16.to_be_bytes());
+        packet.extend_from_slice(&0x8180u16.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&3u16.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0]);
+        let question_at = packet.len();
+        encode_name("custom.dev", &mut packet);
+        packet.extend_from_slice(&DNS_TYPE_MX.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+
+        // First answer: RFC 7505 null MX ("0 ."), must be skipped.
+        push_pointer(&mut packet, question_at);
+        packet.extend_from_slice(&DNS_TYPE_MX.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&60u32.to_be_bytes());
+        packet.extend_from_slice(&3u16.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.push(0);
+
+        // Second answer: preference 20, "mx2.provider.example".
+        push_pointer(&mut packet, question_at);
+        packet.extend_from_slice(&DNS_TYPE_MX.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&60u32.to_be_bytes());
+        let rdata_len_at = packet.len();
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        let rdata_at = packet.len();
+        packet.extend_from_slice(&20u16.to_be_bytes());
+        encode_name("mx2", &mut packet);
+        // Back up over the terminating 0 to record where "provider.example" starts.
+        packet.pop();
+        let suffix_at = packet.len();
+        encode_name("provider.example", &mut packet);
+        let rdlen = (packet.len() - rdata_at) as u16;
+        packet[rdata_len_at..rdata_len_at + 2].copy_from_slice(&rdlen.to_be_bytes());
+
+        // Third answer: preference 10, "MX1." + compression pointer to "provider.example".
+        push_pointer(&mut packet, question_at);
+        packet.extend_from_slice(&DNS_TYPE_MX.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&60u32.to_be_bytes());
+        let rdata_len_at = packet.len();
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        let rdata_at = packet.len();
+        packet.extend_from_slice(&10u16.to_be_bytes());
+        packet.push(3);
+        packet.extend_from_slice(b"MX1");
+        push_pointer(&mut packet, suffix_at);
+        let rdlen = (packet.len() - rdata_at) as u16;
+        packet[rdata_len_at..rdata_len_at + 2].copy_from_slice(&rdlen.to_be_bytes());
+
+        let records = parse_mx_response(&packet).unwrap();
+        assert_eq!(
+            records,
+            vec![
+                mx(20, "mx2.provider.example"),
+                mx(10, "mx1.provider.example"),
+            ]
+        );
     }
 
     #[test]

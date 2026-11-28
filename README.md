@@ -105,7 +105,7 @@ On first launch (or anytime via `a` or **Settings → Accounts**), choose your a
 For any provider that uses a password or app password:
 
 1. Choose **IMAP / SMTP**, enter your email address, and select **Look up servers**.
-2. Filament checks your domain's autoconfig XML (`autoconfig.<domain>` and `/.well-known/autoconfig/`), Thunderbird's ISP database, and DNS SRV records, falling back to `imap.<domain>:993` and `smtp.<domain>:465`.
+2. Filament checks your domain's autoconfig XML (`autoconfig.<domain>` and `/.well-known/autoconfig/`), Thunderbird's ISP database, and DNS SRV records. If the domain publishes none of those, it follows DNS MX records to check the hosting provider's domain before falling back to `imap.<domain>:993` and `smtp.<domain>:465`.
 3. Adjust hosts or ports if needed (`993` uses implicit TLS for IMAP, `465` uses implicit TLS for SMTP, other ports use STARTTLS). If your provider has 2FA enabled, use an app password.
 
 ### Personal Gmail (OAuth2)
