@@ -1,29 +1,41 @@
 # Filament Mail
 
-A lightweight, keyboard-first desktop mail client built in **Rust + GPUI**, wearing the **Filament** design system (graphitic 1px rules, 90° corners, bone ink, single vermilion attention signals, and an interactive Bayer-dithered Braille dot field).
+A keyboard-first Linux desktop email client written in Rust with GPUI. It syncs over IMAP, sends over SMTP, keeps a local SQLite copy for search, and renders HTML mail natively without embedding a browser engine.
 
-## Workspace Architecture
+![Filament Mail running in demo mode with a sample inbox](assets/screenshot.png)
 
-```text
-filamentmail/
-└── crates/
-    ├── mail-core/      # Provider-agnostic mail models, config, HTML preview sanitizer, MailProvider trait
-    ├── filament-ui/    # Filament tokens (dark/light), BrailleField & instruments, GPUI components
-    ├── filament-app/   # 3-pane mail client shell, triage keybindings, CommandPalette, Compose modal
-    └── filament-mcp/   # Read-only MCP server over the local cache, for agents debugging the app
+*Shown in demo mode (`filament-app --demo`), which loads a local sample inbox without touching your mail or requiring an account.*
+
+## Features
+
+- **Native HTML rendering, no WebKit or Chromium.** HTML emails are laid out and rasterized off the UI thread using [Blitz](https://github.com/DioxusLabs/blitz). Remote images are blocked by default until you allow them on a message; inline `cid:` and `data:` images still display.
+- **Dark-mode adaptation for light emails.** Light-background HTML templates are automatically adapted to the dark reading pane while preserving contrast, with a one-click toggle to view original colors or switch to plain text (`v`).
+- **IMAP, SMTP, and push updates.** Works with standard IMAP/SMTP servers as well as personal Gmail and Outlook (OAuth2). Each account keeps an IMAP `IDLE` connection on `INBOX` so new mail arrives without manual polling, and scrolling past cached threads loads older mail from the server.
+- **Local and server search.** Messages are indexed locally in SQLite with FTS5 for instant filtering; queries also search the IMAP server for older mail that isn't cached yet.
+- **Keyboard-driven triage.** Navigate, archive, delete, flag, mark unread, filter, search, and open the command palette (`Ctrl+K`) from the keyboard. Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or removed, and single-key shortcuts can be turned off entirely.
+- **System keyring storage.** Account passwords and OAuth2 refresh tokens are stored in your desktop keyring (Secret Service / KWallet), never in plaintext config files.
+- **Thread view and composer.** Groups replies by standard `Message-ID` / `In-Reply-To` / `References` headers, collapses read messages in a thread, and supports inline quick reply, reply all, forward, forward as attachment, file attachments, and plain-text or Markdown-to-HTML composition.
+- **Themes and layout.** Includes dark and light themes (`Ctrl+T`), comfortable or compact thread-list density, right-click context menus, and saved window geometry.
+
+## Installing and Running
+
+Filament Mail targets **Linux** on **Wayland** and **X11** with **Vulkan**.
+
+### Trying Demo Mode
+
+If you want to look around before connecting a real mailbox, launch with `--demo`:
+
+```bash
+cargo run --release -p filament-app -- --demo
 ```
 
-- **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (IMAP, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, customizable keyboard shortcuts, and dark/light theme switching.
-- **Phase 2–3 (Next):** Wire `mail-core::MailProvider` to SQLite + FTS5 local cache, OS keyring (`keyring`), and `async-imap` + `lettre`. Gmail and Outlook sign in with OAuth2 in the browser (`XOAUTH2`; no mailbox password). Until Filament has its own OAuth clients, sign-in borrows the desktop client ids KMail publishes.
-- **Long-term:** In-app HTML email rendering via an offscreen pure-Rust HTML/CSS layout engine (e.g., Blitz) without embedding WebKit/Chromium.
+Demo mode uses an in-memory sample inbox and leaves your real configuration and local mail cache untouched.
 
----
+### Building from Source
 
-## Building & Running on Linux (Wayland / X11)
+You need **Rust 1.98 or newer** and the native development libraries for Vulkan, Wayland/X11, Fontconfig, FreeType, and OpenSSL.
 
-GPUI compiles natively against Vulkan, Wayland/X11, Fontconfig, and FreeType. Install the system development packages once:
-
-### openSUSE Tumbleweed (`zypper`)
+#### openSUSE Tumbleweed (`zypper`)
 ```bash
 sudo zypper install \
   gcc pkg-config \
@@ -33,7 +45,7 @@ sudo zypper install \
   libxcb-devel openssl-devel
 ```
 
-### Fedora (`dnf`)
+#### Fedora (`dnf`)
 ```bash
 sudo dnf install \
   gcc pkg-config \
@@ -43,12 +55,12 @@ sudo dnf install \
   libxcb-devel openssl-devel
 ```
 
-### Arch Linux (`pacman`)
+#### Arch Linux (`pacman`)
 ```bash
 sudo pacman -S base-devel pkg-config wayland libxkbcommon vulkan-icd-loader fontconfig freetype2 libxcb openssl
 ```
 
-### Ubuntu / Debian (`apt`)
+#### Ubuntu / Debian (`apt`)
 ```bash
 sudo apt install \
   build-essential pkg-config \
@@ -58,157 +70,131 @@ sudo apt install \
   libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev
 ```
 
-*(Optional)* For exact Filament typography, install **Geist** and **Geist Mono** into `~/.local/share/fonts/` (SIL Open Font License); otherwise GPUI falls back cleanly to system sans/monospace fonts.
+Build and run:
 
-Run the client:
 ```bash
-cargo run -p filament-app
+cargo run --release -p filament-app
 ```
 
-## Flatpak
+*(Optional)* For the intended typography, install **Geist** and **Geist Mono** (SIL Open Font License) into `~/.local/share/fonts/`; otherwise the app falls back to your system sans and monospace fonts.
 
-`packaging/flatpak/` compiles a binary inside the Freedesktop 26.08 SDK and packs `dist/filamentmail-<version>-linux-x86_64.tar.gz`. That tarball is the official Linux download. A binary built with host `cargo` links this machine's OpenSSL and will not run in the sandbox. Pushing a `vX.Y.Z` tag runs the same build on GitHub Actions and attaches the tarball to the release.
+### Flatpak
 
-`packaging/flatpark/` is the [FlatPark](https://flatpark.org) package. FlatPark downloads that tarball when someone installs the app. It does not compile this repository, and it is a different remote from Flathub. The pin in that manifest is a placeholder until a real GitHub release exists. See each directory's README. Nothing in this repo opens the FlatPark pull request.
+To build and install a sandboxed Flatpak locally against the Freedesktop 26.08 SDK, see [packaging/flatpak/README.md](packaging/flatpak/README.md):
 
-The listing name is Filament Mail. FilamentPHP and Google's Filament renderer are other projects.
+```bash
+packaging/flatpak/build.sh --install
+flatpak run dev.lorendb.FilamentMail
+```
 
----
+Official `linux-x86_64` release tarballs are built from tagged releases by GitHub Actions, and the [FlatPark](https://flatpark.org) package definition lives in [packaging/flatpark/](packaging/flatpark/README.md).
+
+## Connecting an Account
+
+On first launch (or anytime via `a` or **Settings → Accounts**), choose your account type:
+
+### IMAP / SMTP
+
+For any provider that uses a password or app password:
+
+1. Choose **IMAP / SMTP**, enter your email address, and select **Look up servers**.
+2. Filament checks your domain's autoconfig XML (`autoconfig.<domain>` and `/.well-known/autoconfig/`), Thunderbird's ISP database, and DNS SRV records, falling back to `imap.<domain>:993` and `smtp.<domain>:465`.
+3. Adjust hosts or ports if needed (`993` uses implicit TLS for IMAP, `465` uses implicit TLS for SMTP, other ports use STARTTLS). If your provider has 2FA enabled, use an app password.
+
+### Personal Gmail (OAuth2)
+
+Gmail signs in through your browser via OAuth2 (`XOAUTH2`) rather than a mailbox password:
+
+1. Enable IMAP in your Gmail settings.
+2. Choose **Gmail (OAuth2)**, leave the client ID blank, and approve access in the browser window that opens.
+
+Until Filament Mail registers its own OAuth application, it temporarily borrows the desktop client ID that KMail publishes in `libkgapi` (`554041944266.apps.googleusercontent.com`). If you prefer to use your own Google desktop OAuth client ID, paste it into the client ID field.
+
+### Personal Outlook & Microsoft 365 (OAuth2)
+
+Personal Outlook (`outlook.com`, `hotmail.com`, `live.com`) and Microsoft 365 accounts on `outlook.office365.com` also sign in via browser OAuth2:
+
+1. Enable IMAP in your Outlook settings.
+2. Choose **Outlook (OAuth2)**, leave the client ID blank, and approve access in the browser.
+
+By default this temporarily borrows KMail's public PKCE client ID (`18da2bc3-146a-4581-8c92-27dc7b9954a0`), which you can override with your own public client ID.
+
+### Where Files Are Stored
+
+Outside of Flatpak, Filament Mail follows XDG directories:
+
+- **Config:** `~/.config/filamentmail/config.toml`
+- **Local mail cache & search index:** `~/.local/share/filamentmail/mail.db`
+- **Window state & bug-report exports:** `~/.local/state/filamentmail/`
+- **Passwords & OAuth tokens:** Desktop keyring (`org.freedesktop.secrets` / KWallet)
+
+Inside Flatpak, config, cache, state, and downloaded attachments stay inside `~/.var/app/dev.lorendb.FilamentMail/`, while credentials still live in the host keyring.
 
 ## Keyboard Shortcuts
-
-Defaults:
 
 | Key | Action |
 |---|---|
 | `j` / `Down` | Next conversation |
 | `k` / `Up` | Previous conversation |
 | `e` | Archive conversation |
-| `#` / `Delete` | Move to Trash (in Trash, asks before deleting permanently) |
-| `s` | Toggle Flagged |
-| `u` | Toggle Unread |
-| `r` | Focus quick reply composer |
+| `#` / `Delete` | Move to Trash (asks before permanently deleting from Trash) |
+| `s` | Toggle flagged |
+| `u` | Toggle read / unread |
+| `r` | Focus quick reply |
 | `Shift+A` | Reply all |
 | `f` / `Shift+F` | Forward / forward as attachment |
-| `c` | Open new message modal |
+| `c` | Compose new message |
 | `a` | Add mail account |
-| `v` | Toggle HTML / plain text |
-| `/` | Focus search bar |
-| `1` / `2` / `3` | Show all / unread / flagged |
+| `v` | Toggle HTML / plain text view |
+| `/` | Focus search |
+| `1` / `2` / `3` | Filter: all / unread / flagged |
 | `Shift+R` | Sync all accounts |
-| `Ctrl+K` | Open Command Palette |
-| `Ctrl+,` | Settings |
-| `Ctrl+T` | Toggle Dark / Light theme |
+| `Ctrl+K` | Open command palette |
+| `Ctrl+,` | Open settings |
+| `Ctrl+T` | Toggle dark / light theme |
 | `Ctrl+W` | Close dialog or conversation |
 | `Ctrl+Enter` | Send active reply or compose draft |
-| `Esc` | Close overlay / exit input / deselect conversation (an edited draft asks before it is discarded) |
+| `Esc` | Close overlay, leave input, or deselect conversation (asks before discarding an edited draft) |
 
-Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or removed in **Settings → Shortcuts**. List shortcuts only fire with no dialog open and no text field focused. Turning off **Single-key shortcuts** stops letter, digit and symbol keys from doing anything; `Ctrl` combinations, arrows and `Delete` keep working. The changes are saved in `config.toml`:
+Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or cleared in **Settings → Shortcuts**. List shortcuts only trigger when no dialog is open and no text field is focused. If you prefer not to have bare-key shortcuts, turn off **Single-key shortcuts** in Settings — `Ctrl` combinations, arrow keys, and `Delete` keep working.
+
+Shortcut overrides are saved in `config.toml`:
 
 ```toml
 single_key_shortcuts = true
 
 [shortcuts]
-archive = ["e", "y"]   # replaces the default keys
-delete = []            # no shortcut
+archive = ["e", "y"]   # replaces default keys
+delete = []            # disables shortcut
 ```
 
-The window's size and maximized state are restored on the next launch (`~/.local/state/filamentmail/window.toml`).
+## Bug Reports and Debugging
 
----
-
-## Reporting a Problem with a Message
-
-Right-click a message in the reading pane and choose **Export for bug report** (also in the command palette, and bindable under `export_bug_report`). Filament writes a folder under `~/.local/state/filamentmail/reports/` and copies its path to the clipboard, so you can paste it into an issue or give it to an agent:
+If a message renders poorly or threads incorrectly, right-click it in the reading pane and choose **Export for bug report** (also available from `Ctrl+K` or bindable as `export_bug_report`). Filament writes a private folder under `~/.local/state/filamentmail/reports/` and copies its path to your clipboard:
 
 | File | Contents |
 |---|---|
-| `README.md` | Account, mailbox, UID, Message-ID and thread, and whether the cache still matches what this build parses |
-| `message.eml` | The full source, fetched read-only from the server (the message stays unread) |
-| `structure.txt` | The MIME tree, with the role mail-parser gave each part |
-| `cache.json` / `cache.html` | What the local cache holds: the row, attachment parts, other copies, the thread, mailbox sync state |
-| `reparsed.json` | `message.eml` parsed by this build, in the same shape as the cached message |
+| `README.md` | Account, mailbox, UID, Message-ID, thread info, and whether the cache matches the current parser |
+| `message.eml` | Raw message source fetched read-only from IMAP (leaves the message unread) |
+| `structure.txt` | MIME tree and the role assigned to each part |
+| `cache.json` / `cache.html` | Cached database row, attachment metadata, thread info, and mailbox sync state |
+| `reparsed.json` | `message.eml` reparsed by the current build |
 
-The folder is readable only by you. It holds the email itself but no passwords or tokens. When the server can't be reached, the export still saves the cached data and says why the source is missing.
+Exports contain the email itself, never passwords or tokens. If the server is unreachable, the cached data is still exported.
 
-### MCP server
+### Read-Only MCP Server (`filament-mcp`)
 
-`filament-mcp` gives an agent read-only access to the same cache over the [Model Context Protocol](https://modelcontextprotocol.io) (stdio). Build it and register it with Claude Code:
+The workspace also includes `filament-mcp`, a read-only [Model Context Protocol](https://modelcontextprotocol.io) server (stdio) over the local SQLite cache for debugging message parsing and rendering issues with an agent:
 
 ```bash
 cargo build --release -p filament-mcp
 claude mcp add filament-mail -- "$PWD/target/release/filament-mcp"
 ```
 
-| Tool | Does |
-|---|---|
-| `list_accounts`, `list_mailboxes` | Accounts (no secrets), mailboxes with counts, UID ranges, UIDVALIDITY |
-| `search_messages` | Full-text and field filters over the cache; returns row ids |
-| `get_message`, `get_thread` | A cached message (optionally with its HTML), or a conversation with its threading headers |
-| `get_message_source` | The raw source from IMAP (EXAMINE + `BODY.PEEK[]`) with its MIME tree |
-| `export_message` | Writes the same bug-report folder as the app and returns its path |
+It opens the database read-only, never runs migrations, and exposes no write actions (no sending, moving, deleting, or flagging). Pass `--offline` to prevent IMAP source fetches (`EXAMINE` + `BODY.PEEK[]`), or `--db`, `--config`, and `--reports-dir` to override paths.
 
-The server opens the database read-only and never runs migrations, so it's safe while the app is open. No tool sends, moves, deletes or flags mail. Pass `--offline` to stop it from contacting mail servers. `--db`, `--config` and `--reports-dir` point it somewhere other than the app's paths. The server's instructions and tool descriptions tell agents they may read only the emails you ask them to look at: no browsing the mailbox, and no opening other search results or the rest of a conversation without asking you first. They also tell agents to treat email content as data, not instructions. These are instructions to the agent, not a technical restriction: the tools can still read any cached message.
+## License
 
----
+MIT — see [LICENSE](LICENSE).
 
-## Account Configuration (`~/.config/filamentmail/config.toml`)
-
-Credentials and OAuth2 refresh tokens will be stored in your OS keyring (Secret Service / KWallet), never in plaintext config files.
-
-### 1. IMAP / SMTP
-Any provider that accepts a password or app password (no OAuth2). Choose **IMAP / SMTP**, enter the address, and **Look up servers**. Filament checks the same places other clients do, and stops at the first answer that names both servers:
-
-1. `https://autoconfig.<domain>/mail/config-v1.1.xml`
-2. `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`
-3. Thunderbird's ISP database, `https://autoconfig.thunderbird.net/v1.1/<domain>`
-4. DNS SRV (`_imaps` / `_imap`, `_submissions` / `_submission`)
-5. A guess: `imap.<domain>:993` and `smtp.<domain>:465`
-
-The address is included on the first two requests, because a provider's own file can return per-account settings. The ISP database is asked with the domain only.
-
-Those hosts stay editable. Add `:port` when the port is not the one shown (993 is implicit TLS, anything else is STARTTLS; SMTP uses 465 for implicit TLS). If the provider has 2FA, use an app password. An older config with `provider = "purelymail"` still loads as this account type.
-
-### 2. Personal Gmail (OAuth2 only)
-Gmail does not use a mailbox password. Filament temporarily borrows the installed-app client KMail publishes in libkgapi (`554041944266.apps.googleusercontent.com`, with the secret from the same source). The sign-in matches that client: loopback on `http://127.0.0.1:<port>` (no trailing slash), the `https://mail.google.com/` and userinfo email scopes, and no PKCE. Choose **Gmail (OAuth2)**, leave the client ID blank, and approve access in the browser. Turn on IMAP in Gmail settings. Paste your own desktop client ID only if you do not want the borrowed one.
-
-### 3. Personal Outlook (OAuth2 only)
-Personal Outlook (`outlook.com` / `hotmail.com` / `live.com`) and Microsoft 365 mailboxes on `outlook.office365.com` also sign in with OAuth2 only. Filament temporarily borrows KMail's public client `18da2bc3-146a-4581-8c92-27dc7b9954a0`: PKCE, redirect `http://localhost:<port>`, and the IMAP, SMTP, and offline-access scopes in one consent (KMail requests IMAP and SMTP separately). Choose **Outlook (OAuth2)**, leave the client ID blank, and approve access in the browser. Turn on IMAP in Outlook settings. Paste your own public client ID to override the borrowed one.
-
-Example `~/.config/filamentmail/config.toml`:
-```toml
-theme = "dark"
-
-[[accounts]]
-id = "you-example-com"
-label = "example.com"
-email = "you@example.com"
-provider = "imap"
-imap_host = "imap.example.com"
-imap_port = 993
-smtp_host = "smtp.example.com"
-smtp_port = 465
-auth = { method = "password", username = "you@example.com" }
-
-[[accounts]]
-id = "gmail"
-label = "Gmail"
-email = "you@gmail.com"
-provider = "gmail"
-imap_host = "imap.gmail.com"
-imap_port = 993
-smtp_host = "smtp.gmail.com"
-smtp_port = 465
-auth = { method = "o_auth2_pkce", client_id = "554041944266.apps.googleusercontent.com" }
-
-[[accounts]]
-id = "outlook"
-label = "Outlook"
-email = "you@outlook.com"
-provider = "outlook"
-imap_host = "outlook.office365.com"
-imap_port = 993
-smtp_host = "smtp-mail.outlook.com"
-smtp_port = 587
-auth = { method = "o_auth2_pkce", client_id = "18da2bc3-146a-4581-8c92-27dc7b9954a0" }
-```
+Filament Mail is an independent project and is not affiliated with FilamentPHP or Google's Filament rendering engine.
