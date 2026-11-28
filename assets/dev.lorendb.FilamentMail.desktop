@@ -9,4 +9,4 @@ Terminal=false
 Categories=Network;Email;
 Keywords=email;mail;imap;smtp;
 StartupNotify=true
-StartupWMClass=filament-app
+StartupWMClass=dev.lorendb.FilamentMail

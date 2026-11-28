@@ -11,6 +11,11 @@ use gpui::{
     WindowOptions, prelude::*,
 };
 
+/// Wayland `app_id` and X11 `WM_CLASS`. Must match the installed
+/// `<APP_ID>.desktop` file so the compositor groups the window with its
+/// launcher and shows the app icon.
+const APP_ID: &str = "dev.lorendb.FilamentMail";
+
 /// Sample inbox, for screenshots and UI work. Live mail is unchanged.
 fn demo_requested() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--demo")
@@ -33,6 +38,7 @@ fn main() {
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
                 focus: true,
+                app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
             |window, cx| {
