@@ -45,6 +45,9 @@ filament-ui = { path = "crates/filament-ui" }
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
 stylo_derive = { path = "patches/stylo_derive" }
+# Stops re-presenting the whole scene at the display rate after input; see
+# patches/gpui/PATCHED.md.
+gpui = { path = "patches/gpui" }
 
 # Blitz, Stylo, vello_cpu and GPUI are very slow unoptimized: in a plain debug
 # build one 512px strip of an HTML email took ~140 ms to rasterize, so every
@@ -52,4 +55,10 @@ stylo_derive = { path = "patches/stylo_derive" }
 # dependencies in dev builds. Workspace crates stay at opt-level 0, so they
 # still rebuild quickly and debug normally.
 [profile.dev.package."*"]
+opt-level = 3
+
+# Except filament-ui: the Braille field runs its dot pass every animation frame,
+# and unoptimized it about doubled the app's CPU use in dev builds. The crate is
+# small, so an edit there still rebuilds in a few seconds.
+[profile.dev.package.filament-ui]
 opt-level = 3
