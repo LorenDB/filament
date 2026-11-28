@@ -892,7 +892,7 @@ impl MailApp {
         .detach();
     }
 
-    fn open_attachment(
+    pub(super) fn open_attachment(
         &mut self,
         message_id: &str,
         part_index: Option<usize>,

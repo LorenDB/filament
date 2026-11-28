@@ -7016,7 +7016,7 @@ impl MailApp {
                     )
                     .h(px(28.0))
                     .tooltip(fl_tooltip(
-                        "Save to Downloads · right-click to Open or Save as…",
+                        "Open · right-click to Save",
                         None,
                         theme,
                     ))
@@ -7029,7 +7029,7 @@ impl MailApp {
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.save_attachment(&msg_id, Some(part_index), &fname);
+                        this.open_attachment(&msg_id, Some(part_index), &fname);
                         cx.notify();
                     })),
                 );
