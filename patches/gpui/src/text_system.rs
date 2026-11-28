@@ -44,7 +44,7 @@ pub struct FontFamilyId(pub usize);
 pub(crate) const SUBPIXEL_VARIANTS_X: u8 = 4;
 
 pub(crate) const SUBPIXEL_VARIANTS_Y: u8 =
-    if cfg!(target_os = "windows") || cfg!(target_os = "linux") {
+    if cfg!(target_os = "windows") || cfg!(target_os = "linux") || cfg!(target_os = "android") {
         1
     } else {
         SUBPIXEL_VARIANTS_X

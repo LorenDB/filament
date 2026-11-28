@@ -5,7 +5,7 @@ use util::ResultExt;
 
 #[cfg_attr(target_os = "macos", derive(Clone))]
 pub struct BladeContext {
-    pub(super) gpu: Arc<gpu::Context>,
+    pub(crate) gpu: Arc<gpu::Context>,
 }
 
 impl BladeContext {

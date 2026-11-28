@@ -34,12 +34,15 @@ impl KeyContext {
         context.set("os", "macos");
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         context.set("os", "linux");
+        #[cfg(target_os = "android")]
+        context.set("os", "android");
         #[cfg(target_os = "windows")]
         context.set("os", "windows");
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
             target_os = "freebsd",
+            target_os = "android",
             target_os = "windows"
         )))]
         context.set("os", "unknown");

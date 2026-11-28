@@ -57,8 +57,15 @@ pub fn is_connection_error(err: &anyhow::Error) -> bool {
         if let Some(f) = cause.downcast_ref::<ImapFailure>() {
             return matches!(f, ImapFailure::Connect(_));
         }
+        #[cfg(not(target_os = "android"))]
         if cause.downcast_ref::<std::io::Error>().is_some()
             || cause.downcast_ref::<native_tls::Error>().is_some()
+        {
+            return true;
+        }
+        #[cfg(target_os = "android")]
+        if cause.downcast_ref::<std::io::Error>().is_some()
+            || cause.downcast_ref::<rustls::Error>().is_some()
         {
             return true;
         }
@@ -88,7 +95,12 @@ fn connect_tcp(host: &str, port: u16) -> anyhow::Result<TcpStream> {
                 // silently (sleep, network change) fail within minutes instead of
                 // blocking that read forever.
                 let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "windows"
+                ))]
                 let keepalive = keepalive.with_interval(Duration::from_secs(15));
                 let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
                 return Ok(tcp);
@@ -119,15 +131,77 @@ fn read_line_unbuffered(tcp: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("overlong line during STARTTLS negotiation")
 }
 
+#[cfg(target_os = "android")]
+struct RustlsImapStream(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
+
+#[cfg(target_os = "android")]
+impl Read for RustlsImapStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Write for RustlsImapStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(target_os = "android")]
+impl imap::extensions::idle::SetReadTimeout for RustlsImapStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::error::Result<()> {
+        self.0
+            .get_ref()
+            .set_read_timeout(timeout)
+            .map_err(imap::Error::Io)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn connect_tls_imap(host: &str, tcp: TcpStream) -> anyhow::Result<Connection> {
+    use std::sync::{Arc, OnceLock};
+    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let config = TLS_CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("rustls default protocol versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(cfg)
+        })
+        .clone();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|err| anyhow::anyhow!("invalid TLS server name {host}: {err}"))?;
+    let conn = rustls::ClientConnection::new(config, server_name)?;
+    Ok(Box::new(RustlsImapStream(rustls::StreamOwned::new(
+        conn, tcp,
+    ))))
+}
+
+#[cfg(not(target_os = "android"))]
+fn connect_tls_imap(host: &str, tcp: TcpStream) -> anyhow::Result<Connection> {
+    let connector = native_tls::TlsConnector::new()?;
+    let tls = connector.connect(host, tcp)?;
+    Ok(Box::new(tls) as Connection)
+}
+
 /// Opens a TLS connection to the IMAP server with connect and I/O timeouts
 /// on the underlying socket: implicit TLS on 993, STARTTLS otherwise.
 /// (`imap::ClientBuilder` exposes no timeouts, so the stream is built here.)
 fn open_imap_client(host: &str, port: u16) -> anyhow::Result<Client<Connection>> {
-    let connector = native_tls::TlsConnector::new()?;
     let mut tcp = connect_tcp(host, port)?;
     if port == 993 {
-        let tls = connector.connect(host, tcp)?;
-        let mut client = Client::new(Box::new(tls) as Connection);
+        let tls = connect_tls_imap(host, tcp)?;
+        let mut client = Client::new(tls);
         client.read_greeting()?;
         return Ok(client);
     }
@@ -152,8 +226,8 @@ fn open_imap_client(host: &str, port: u16) -> anyhow::Result<Client<Connection>>
             );
         }
     }
-    let tls = connector.connect(host, tcp)?;
-    let mut client = Client::new(Box::new(tls) as Connection);
+    let tls = connect_tls_imap(host, tcp)?;
+    let mut client = Client::new(tls);
     client.greeting_read = true;
     Ok(client)
 }

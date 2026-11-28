@@ -28,6 +28,9 @@ pub enum Icon {
     Plus,
     Sun,
     Moon,
+    Menu,
+    ArrowLeft,
+    Search,
 }
 
 /// Renders a custom Filament vector icon on a `size x size` logical box using `PathBuilder`.
@@ -322,6 +325,35 @@ pub fn fl_icon(icon: Icon, size: f32, color: Hsla) -> AnyElement {
                         ],
                         true,
                     );
+                }
+                Icon::Menu => {
+                    // Three crisp architectural bars
+                    paint_stroke(window, &[(2.5, 4.0), (13.5, 4.0)], false);
+                    paint_stroke(window, &[(2.5, 8.0), (13.5, 8.0)], false);
+                    paint_stroke(window, &[(2.5, 12.0), (13.5, 12.0)], false);
+                }
+                Icon::ArrowLeft => {
+                    // Left chevron + horizontal shaft
+                    paint_stroke(window, &[(7.5, 3.0), (2.5, 8.0), (7.5, 13.0)], false);
+                    paint_stroke(window, &[(2.5, 8.0), (13.5, 8.0)], false);
+                }
+                Icon::Search => {
+                    // Architectural octagonal/square lens + diagonal handle
+                    paint_stroke(
+                        window,
+                        &[
+                            (5.0, 2.5),
+                            (9.0, 2.5),
+                            (11.0, 4.5),
+                            (11.0, 8.5),
+                            (9.0, 10.5),
+                            (5.0, 10.5),
+                            (3.0, 8.5),
+                            (3.0, 4.5),
+                        ],
+                        true,
+                    );
+                    paint_stroke(window, &[(10.0, 10.0), (13.5, 13.5)], false);
                 }
             }
         },

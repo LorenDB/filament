@@ -87,6 +87,8 @@ use key_dispatch::*;
 pub use keymap::*;
 pub use path_builder::*;
 pub use platform::*;
+#[cfg(target_os = "android")]
+pub use platform::android as android_bridge;
 pub use refineable::*;
 pub use scene::*;
 pub use shared_string::*;

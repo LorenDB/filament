@@ -39,5 +39,13 @@ Changes from upstream:
   dependencies belong to features this workspace does not enable.
 - `examples/` and its `[[example]]` entries in `Cargo.toml` were removed (4.8 MB,
   not built).
+- `src/platform/android/`: Android platform backend using Blade Vulkan on
+  `ANativeWindow` (preserving `BladeAtlas` across surface recreation via
+  `BladeRenderer::new_with_atlas` / `destroy_preserving_atlas`), pure-Rust
+  `cosmic-text` + `swash` text rendering without `font-kit`/`fontconfig`, touch
+  gesture recognition (tap, drag scroll, momentum fling, long-press context
+  menu), safe-area/IME inset reporting, and a host callback bridge (`gpui::android_bridge`).
+- `src/window.rs`: skip the 1-second post-input re-present loop on Android as
+  well as Linux.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

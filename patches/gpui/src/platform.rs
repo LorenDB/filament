@@ -5,6 +5,9 @@ mod keystroke;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux;
 
+#[cfg(target_os = "android")]
+pub mod android;
+
 #[cfg(target_os = "macos")]
 mod mac;
 
@@ -13,6 +16,7 @@ mod mac;
         any(target_os = "linux", target_os = "freebsd"),
         any(feature = "x11", feature = "wayland")
     ),
+    target_os = "android",
     all(target_os = "macos", feature = "macos-blade")
 ))]
 mod blade;
@@ -74,6 +78,8 @@ pub use keystroke::*;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::*;
+#[cfg(target_os = "android")]
+pub(crate) use android::*;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::*;
 pub use semantic_version::SemanticVersion;
@@ -149,6 +155,11 @@ pub fn guess_compositor() -> &'static str {
     } else {
         "Headless"
     }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn current_platform(_headless: bool) -> Rc<dyn Platform> {
+    Rc::new(AndroidPlatform::new())
 }
 
 #[cfg(target_os = "windows")]

@@ -14,19 +14,28 @@
 
 use crate::config::{AccountConfig, AuthConfig};
 use crate::model::ProviderKind;
-use crate::secrets::{self, SERVICE_NAME};
+use crate::secrets;
 use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use keyring::v1::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+type UrlOpener = Arc<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
+static CUSTOM_URL_OPENER: OnceLock<UrlOpener> = OnceLock::new();
+
+/// Registers a platform-specific URL opener (used on Android to launch
+/// `Intent.ACTION_VIEW` instead of spawning `xdg-open`).
+pub fn set_url_opener(opener: UrlOpener) {
+    let _ = CUSTOM_URL_OPENER.set(opener);
+}
 
 /// How long the loopback listener waits for the browser to come back.
 const AUTH_WAIT: Duration = Duration::from_secs(180);
@@ -274,8 +283,11 @@ impl AuthSession {
     }
 }
 
-/// Opens `url` in the desktop browser without waiting for it to exit.
+/// Opens `url` in the system browser without waiting for it to exit.
 pub fn open_browser(url: &str) -> std::io::Result<()> {
+    if let Some(opener) = CUSTOM_URL_OPENER.get() {
+        return opener(url);
+    }
     let mut command = if cfg!(target_os = "windows") {
         let mut command = Command::new("cmd");
         command.args(["/C", "start", "", url]);
@@ -330,11 +342,7 @@ pub fn has_refresh_token(account_id: &str) -> anyhow::Result<bool> {
 
 /// Removes the OAuth2 token for `account_id` if one is stored.
 pub fn delete_tokens(account_id: &str) -> anyhow::Result<()> {
-    let entry = Entry::new(SERVICE_NAME, &oauth_user(account_id))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    secrets::delete_password(&oauth_user(account_id))
 }
 
 fn ensure_access_token(cfg: &AccountConfig) -> Result<String, SessionSecretError> {
@@ -395,26 +403,22 @@ fn oauth_user(account_id: &str) -> String {
 }
 
 fn load_stored(account_id: &str) -> Result<Option<StoredOAuth>, SessionSecretError> {
-    let entry = Entry::new(SERVICE_NAME, &oauth_user(account_id))
-        .map_err(|err| SessionSecretError::Failed(format!("Keyring: {err}")))?;
-    match entry.get_password() {
-        Ok(raw) => match serde_json::from_str(&raw) {
+    match secrets::load_password(&oauth_user(account_id)) {
+        Ok(Some(raw)) => match serde_json::from_str(&raw) {
             Ok(stored) => Ok(Some(stored)),
             Err(_) => Err(SessionSecretError::NeedsAuth(
                 "Stored OAuth2 token could not be read. Add the account again to sign in."
                     .to_string(),
             )),
         },
-        Err(keyring::v1::Error::NoEntry) => Ok(None),
+        Ok(None) => Ok(None),
         Err(err) => Err(SessionSecretError::Failed(format!("Keyring: {err}"))),
     }
 }
 
 fn save_stored(account_id: &str, stored: &StoredOAuth) -> anyhow::Result<()> {
-    let entry = Entry::new(SERVICE_NAME, &oauth_user(account_id))?;
     let raw = serde_json::to_string(stored)?;
-    entry.set_password(&raw)?;
-    Ok(())
+    secrets::store_password(&oauth_user(account_id), &raw)
 }
 
 #[derive(Debug)]

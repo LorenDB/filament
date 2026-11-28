@@ -460,6 +460,31 @@ optional = true
 version = "25.0"
 features = ["wgsl-in"]
 
+[target.'cfg(target_os = "android")'.dependencies.blade-graphics]
+version = "0.7.0"
+
+[target.'cfg(target_os = "android")'.dependencies.blade-macros]
+version = "0.3.0"
+
+[target.'cfg(target_os = "android")'.dependencies.blade-util]
+version = "0.3.0"
+
+[target.'cfg(target_os = "android")'.dependencies.bytemuck]
+version = "1"
+
+[target.'cfg(target_os = "android")'.dependencies.cosmic-text]
+version = "0.14.0"
+
+[target.'cfg(target_os = "android")'.dependencies.flume]
+version = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies.pathfinder_geometry]
+version = "0.5"
+
+[target.'cfg(target_os = "android")'.build-dependencies.naga]
+version = "25.0"
+features = ["wgsl-in"]
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies.pathfinder_geometry]
 version = "0.5"
 

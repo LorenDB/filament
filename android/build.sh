@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build Filament Mail for Android (Rust native library + APK).
+# Usage:
+#   android/build.sh [--abi x86_64|arm64-v8a|all] [--release] [--install] [--run] [--demo]
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ANDROID_DIR="$ROOT_DIR/android"
+JNI_LIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
+
+ABI="arm64-v8a"
+PROFILE="debug"
+DO_INSTALL=0
+DO_RUN=0
+DEMO_MODE=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --abi)
+            ABI="$2"
+            shift 2
+            ;;
+        --release)
+            PROFILE="release"
+            shift
+            ;;
+        --install)
+            DO_INSTALL=1
+            shift
+            ;;
+        --run)
+            DO_INSTALL=1
+            DO_RUN=1
+            shift
+            ;;
+        --demo)
+            DEMO_MODE=1
+            shift
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+ANDROID_SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/Sdk}}"
+if [[ ! -d "$ANDROID_SDK" ]]; then
+    echo "Android SDK not found at $ANDROID_SDK (set ANDROID_SDK_ROOT or ANDROID_HOME)" >&2
+    exit 1
+fi
+
+NDK_DIR="${ANDROID_NDK_HOME:-}"
+if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+    NDK_DIR="$(find "$ANDROID_SDK/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+fi
+if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+    echo "Android NDK not found under $ANDROID_SDK/ndk" >&2
+    exit 1
+fi
+
+NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+API_LEVEL=28
+
+build_abi() {
+    local abi="$1"
+    local target=""
+    local clang_prefix=""
+    local target_env=""
+    local target_upper=""
+
+    case "$abi" in
+        arm64-v8a)
+            target="aarch64-linux-android"
+            clang_prefix="aarch64-linux-android${API_LEVEL}"
+            target_env="aarch64_linux_android"
+            target_upper="AARCH64_LINUX_ANDROID"
+            ;;
+        x86_64)
+            target="x86_64-linux-android"
+            clang_prefix="x86_64-linux-android${API_LEVEL}"
+            target_env="x86_64_linux_android"
+            target_upper="X86_64_LINUX_ANDROID"
+            ;;
+        *)
+            echo "Unsupported ABI: $abi (expected arm64-v8a, x86_64, or all)" >&2
+            exit 1
+            ;;
+    esac
+
+    echo "==> Building libfilament_app.so for $abi ($target, $PROFILE)..."
+    local cargo_args=(build -p filament-app --lib --target "$target")
+    if [[ "$PROFILE" == "release" ]]; then
+        cargo_args+=(--release)
+    fi
+
+    env \
+        "CC_${target_env}=$NDK_BIN/${clang_prefix}-clang" \
+        "CXX_${target_env}=$NDK_BIN/${clang_prefix}-clang++" \
+        "AR_${target_env}=$NDK_BIN/llvm-ar" \
+        "CARGO_TARGET_${target_upper}_LINKER=$NDK_BIN/${clang_prefix}-clang" \
+        cargo "${cargo_args[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
+
+    mkdir -p "$JNI_LIBS_DIR/$abi"
+    cp "$ROOT_DIR/target/$target/$PROFILE/libfilament_app.so" "$JNI_LIBS_DIR/$abi/libfilament_app.so"
+}
+
+rm -rf "$JNI_LIBS_DIR"
+if [[ "$ABI" == "all" ]]; then
+    build_abi "arm64-v8a"
+    build_abi "x86_64"
+else
+    build_abi "$ABI"
+fi
+
+# Ensure local.properties points to the detected SDK.
+printf 'sdk.dir=%s\n' "$ANDROID_SDK" > "$ANDROID_DIR/local.properties"
+
+GRADLE_TASK="assembleDebug"
+APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+if [[ "$PROFILE" == "release" ]]; then
+    GRADLE_TASK="assembleRelease"
+    APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release-unsigned.apk"
+fi
+
+echo "==> Running Gradle :app:$GRADLE_TASK..."
+(
+    cd "$ANDROID_DIR"
+    export ANDROID_HOME="$ANDROID_SDK"
+    export ANDROID_SDK_ROOT="$ANDROID_SDK"
+    if [[ -x "./gradlew" ]]; then
+        ./gradlew ":app:$GRADLE_TASK"
+    else
+        GRADLE_BIN="$(find "$HOME/.gradle/wrapper/dists" -name gradle -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+        if [[ -z "$GRADLE_BIN" ]]; then
+            GRADLE_BIN="$(command -v gradle)"
+        fi
+        "$GRADLE_BIN" ":app:$GRADLE_TASK"
+    fi
+)
+
+echo "==> Built APK: $APK_PATH"
+
+if [[ "$DO_INSTALL" -eq 1 ]]; then
+    echo "==> Installing APK via adb..."
+    adb install -r "$APK_PATH"
+fi
+
+if [[ "$DO_RUN" -eq 1 ]]; then
+    echo "==> Launching Filament Mail..."
+    if [[ "$DEMO_MODE" -eq 1 ]]; then
+        adb shell am start -n dev.lorendb.filamentmail/.MainActivity --ez demo true
+    else
+        adb shell am start -n dev.lorendb.filamentmail/.MainActivity
+    fi
+fi

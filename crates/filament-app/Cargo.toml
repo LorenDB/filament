@@ -4,6 +4,15 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[lib]
+name = "filament_app"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "filament-app"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 anyrender.workspace = true
@@ -25,3 +34,8 @@ keyboard-types.workspace = true
 mail-core.workspace = true
 smallvec.workspace = true
 ureq.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+jni = "0.21"
+log = "0.4"

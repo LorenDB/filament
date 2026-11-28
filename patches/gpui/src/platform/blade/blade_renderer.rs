@@ -349,6 +349,18 @@ impl BladeRenderer {
         window: &I,
         config: BladeSurfaceConfig,
     ) -> anyhow::Result<Self> {
+        let atlas = Arc::new(BladeAtlas::new(&context.gpu));
+        Self::new_with_atlas(context, atlas, window, config)
+    }
+
+    pub fn new_with_atlas<
+        I: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle,
+    >(
+        context: &BladeContext,
+        atlas: Arc<BladeAtlas>,
+        window: &I,
+        config: BladeSurfaceConfig,
+    ) -> anyhow::Result<Self> {
         let surface_config = gpu::SurfaceConfig {
             size: config.size,
             usage: gpu::TextureUsage::TARGET,
@@ -377,7 +389,6 @@ impl BladeRenderer {
             min_chunk_size: 0x1000,
             alignment: 0x40, // Vulkan `minStorageBufferOffsetAlignment` on Intel Xe
         });
-        let atlas = Arc::new(BladeAtlas::new(&context.gpu));
         let atlas_sampler = context.gpu.create_sampler(gpu::SamplerDesc {
             name: "path rasterization sampler",
             mag_filter: gpu::FilterMode::Linear,
@@ -527,7 +538,12 @@ impl BladeRenderer {
     }
 
     #[cfg_attr(
-        any(target_os = "macos", feature = "wayland", target_os = "windows"),
+        any(
+            target_os = "macos",
+            feature = "wayland",
+            target_os = "windows",
+            target_os = "android"
+        ),
         allow(dead_code)
     )]
     pub fn viewport_size(&self) -> gpu::Extent {
@@ -618,6 +634,25 @@ impl BladeRenderer {
                 },
             );
             encoder.draw(0, vertices.len() as u32, 0, 1);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn destroy_preserving_atlas(&mut self) {
+        self.wait_for_gpu();
+        self.gpu.destroy_sampler(self.atlas_sampler);
+        self.instance_belt.destroy(&self.gpu);
+        self.gpu.destroy_command_encoder(&mut self.command_encoder);
+        self.pipelines.destroy(&self.gpu);
+        self.gpu.destroy_surface(&mut self.surface);
+        self.gpu.destroy_texture(self.path_intermediate_texture);
+        self.gpu
+            .destroy_texture_view(self.path_intermediate_texture_view);
+        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
+            self.gpu.destroy_texture(msaa_texture);
+        }
+        if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
+            self.gpu.destroy_texture_view(msaa_view);
         }
     }
 

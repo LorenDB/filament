@@ -16,6 +16,7 @@ use gpui::{
     Point, SharedString, Window, anchored, deferred, div, prelude::*, px,
 };
 use mail_core::{FolderRole, FolderSelection, Message};
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 
 /// What a context menu was opened on.
@@ -998,13 +999,20 @@ pub(super) fn restrict_to_owner(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn xdg_open(target: &str) -> std::io::Result<()> {
-    Command::new("xdg-open")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+    #[cfg(target_os = "android")]
+    {
+        mail_core::oauth::open_browser(target)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
 }
 
 #[cfg(test)]

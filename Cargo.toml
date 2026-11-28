@@ -48,6 +48,9 @@ stylo_derive = { path = "patches/stylo_derive" }
 # Stops re-presenting the whole scene at the display rate after input; see
 # patches/gpui/PATCHED.md.
 gpui = { path = "patches/gpui" }
+# Optional VK_EXT_debug_utils and Android swapchain format/present-mode support;
+# see patches/blade-graphics/PATCHED.md.
+blade-graphics = { path = "patches/blade-graphics" }
 
 # Blitz, Stylo, vello_cpu and GPUI are very slow unoptimized: in a plain debug
 # build one 512px strip of an HTML email took ~140 ms to rasterize, so every

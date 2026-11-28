@@ -1,0 +1,954 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SafeInsets {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+    pub ime_bottom: f32,
+}
+
+impl SafeInsets {
+    pub fn current() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            let i = gpui::android_bridge::current_insets();
+            Self {
+                top: i.top,
+                bottom: i.bottom,
+                left: i.left,
+                right: i.right,
+                ime_bottom: i.ime_bottom,
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Self::default()
+        }
+    }
+
+    pub fn effective_bottom(self) -> f32 {
+        self.bottom.max(self.ime_bottom)
+    }
+}
+
+pub(super) fn sync_soft_keyboard(visible: bool) {
+    #[cfg(target_os = "android")]
+    {
+        gpui::android_bridge::set_soft_keyboard_visible(visible);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = visible;
+    }
+}
+
+pub(super) fn sync_system_bars(dark: bool) {
+    #[cfg(target_os = "android")]
+    {
+        gpui::android_bridge::set_system_bars_dark(dark);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = dark;
+    }
+}
+
+/// Width threshold below which the app switches from the multi-pane desktop
+/// layout to the single-pane mobile navigation layout.
+pub(super) const MOBILE_BREAKPOINT_WIDTH: f32 = 720.0;
+pub(super) const MOBILE_TOP_BAR_HEIGHT: f32 = 52.0;
+
+pub(super) fn responsive_modal_width(viewport_w: f32, desktop_w: f32) -> Pixels {
+    px(desktop_w.min((viewport_w - 16.0).max(280.0)))
+}
+
+impl MailApp {
+    pub(super) fn enter_demo_mode(&mut self, cx: &mut Context<Self>) {
+        self.demo_mode = true;
+        self.show_onboarding = false;
+        self.add_account_open = false;
+        self.active_input = ActiveInput::None;
+        self.store = mock::seed_store();
+        self.selected_thread_id = None;
+        self.folder_selection = FolderSelection::Role(FolderRole::Inbox);
+        self.active_account = None;
+        self.filter_mode = FilterMode::All;
+        self.search_query.clear();
+        self.fts_hits = None;
+        if let Some(first) = self.store.accounts.first() {
+            self.compose_account_id = first.id.clone();
+        }
+        self.set_status("Sample inbox loaded — open Settings anytime to connect an account");
+        self.sync_braille_state(cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_mobile_top_bar(
+        &self,
+        theme: &FilamentTheme,
+        visible_count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.show_onboarding {
+            let toggle_icon = match theme.mode.toggle() {
+                ThemeMode::Light => Icon::Sun,
+                ThemeMode::Dark => Icon::Moon,
+            };
+            return div()
+                .id("mobile-top-bar-onboard")
+                .h(px(MOBILE_TOP_BAR_HEIGHT))
+                .w_full()
+                .px(px(14.0))
+                .bg(theme.surf)
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_color(theme.ink)
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Filament Mail"),
+                )
+                .child(
+                    fl_button_with_icon(
+                        "mobile-btn-theme-onboard",
+                        toggle_icon,
+                        theme.mode.toggle().label(),
+                        None,
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                )
+                .into_any_element();
+        }
+
+        // Reading a thread: back arrow + quick triage actions.
+        if let Some(idx) = self.selected_thread_index() {
+            let thread = &self.store.threads[idx];
+            let flagged = thread.flagged;
+            let unread = thread.unread;
+            let is_trash = self.folder_selection == FolderSelection::Role(FolderRole::Trash);
+
+            return div()
+                .id("mobile-top-bar-reader")
+                .h(px(MOBILE_TOP_BAR_HEIGHT))
+                .w_full()
+                .px(px(8.0))
+                .bg(theme.surf)
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(
+                    fl_icon_button_untipped(
+                        "mobile-btn-back-thread",
+                        Icon::ArrowLeft,
+                        ButtonVariant::Ghost,
+                        None,
+                        theme,
+                    )
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_selected_thread(cx))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            fl_icon_button_untipped(
+                                "mobile-act-archive",
+                                Icon::Archive,
+                                ButtonVariant::Ghost,
+                                None,
+                                theme,
+                            )
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archive_selected(cx);
+                                this.close_selected_thread(cx);
+                            })),
+                        )
+                        .child(
+                            fl_icon_button_untipped(
+                                "mobile-act-flag",
+                                if flagged {
+                                    Icon::FlagFilled
+                                } else {
+                                    Icon::Flag
+                                },
+                                ButtonVariant::Ghost,
+                                flagged.then_some(theme.sig),
+                                theme,
+                            )
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
+                        )
+                        .child(
+                            fl_icon_button_untipped(
+                                "mobile-act-read",
+                                if unread {
+                                    Icon::MailOpen
+                                } else {
+                                    Icon::MailUnread
+                                },
+                                ButtonVariant::Ghost,
+                                None,
+                                theme,
+                            )
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx)),
+                            ),
+                        )
+                        .child(
+                            fl_icon_button_untipped(
+                                "mobile-act-delete",
+                                Icon::Trash,
+                                ButtonVariant::Ghost,
+                                Some(theme.sig),
+                                theme,
+                            )
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_selected(cx);
+                                if !is_trash {
+                                    this.close_selected_thread(cx);
+                                }
+                            })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        // Inline search mode in the mobile top bar.
+        if self.mobile_search_open {
+            let search_focused = self.active_input == ActiveInput::Search;
+            return div()
+                .id("mobile-top-bar-search")
+                .h(px(MOBILE_TOP_BAR_HEIGHT))
+                .w_full()
+                .px(px(8.0))
+                .bg(theme.surf)
+                .border_b_1()
+                .border_color(if search_focused { theme.sig } else { theme.line })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    fl_icon_button_untipped(
+                        "mobile-btn-close-search",
+                        Icon::ArrowLeft,
+                        ButtonVariant::Ghost,
+                        None,
+                        theme,
+                    )
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mobile_search_open = false;
+                        this.clear_search(cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .id("mobile-search-input")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(36.0))
+                        .px(px(10.0))
+                        .bg(theme.bg)
+                        .border_1()
+                        .border_color(if search_focused { theme.sig } else { theme.line })
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_input = ActiveInput::Search;
+                            cx.notify();
+                        }))
+                        .child(self.search_query.render_content(
+                            "Search messages…",
+                            search_focused,
+                            false,
+                            false,
+                            14.0,
+                            20.0,
+                            theme,
+                        )),
+                )
+                .when(!self.search_query.is_empty(), |bar| {
+                    bar.child(
+                        fl_icon_button_untipped(
+                            "mobile-btn-clear-search",
+                            Icon::Close,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.search_query.clear();
+                            this.fts_hits = None;
+                            this.server_search = None;
+                            this.active_input = ActiveInput::Search;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .into_any_element();
+        }
+
+        // Default mobile folder header: Menu + folder title + count + Search/Sync/Settings.
+        let folder_label = match &self.folder_selection {
+            FolderSelection::Role(r) => r.display_name().to_string(),
+            FolderSelection::Custom { mailbox_name, .. } => mailbox_name.clone(),
+        };
+        let account_sub = self
+            .active_account
+            .as_deref()
+            .and_then(|id| self.store.account_by_id(id))
+            .map(|a| a.label.clone());
+
+        let sync_leading = if self.is_syncing {
+            fl_spinner(self.spinner_frame, BUTTON_LINE_HEIGHT, theme).into_any_element()
+        } else {
+            fl_icon(Icon::Sync, ICON_SIZE, theme.mute)
+        };
+
+        div()
+            .id("mobile-top-bar-list")
+            .h(px(MOBILE_TOP_BAR_HEIGHT))
+            .w_full()
+            .px(px(8.0))
+            .bg(theme.surf)
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        fl_icon_button_untipped(
+                            "mobile-btn-drawer",
+                            Icon::Menu,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mobile_drawer_open = true;
+                            this.active_input = ActiveInput::None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_color(theme.ink)
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(folder_label),
+                                    )
+                                    .child(
+                                        fl_chip(visible_count.to_string(), false, theme)
+                                            .flex_shrink_0(),
+                                    ),
+                            )
+                            .when_some(account_sub, |col, acc| {
+                                col.child(
+                                    div()
+                                        .text_color(theme.mute)
+                                        .text_size(px(11.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(acc),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        fl_icon_button_untipped(
+                            "mobile-btn-open-search",
+                            Icon::Search,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mobile_search_open = true;
+                            this.active_input = ActiveInput::Search;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        fl_square_button("mobile-btn-sync", sync_leading, ButtonVariant::Ghost, theme)
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx))),
+                    )
+                    .child(
+                        fl_icon_button_untipped(
+                            "mobile-btn-settings",
+                            Icon::Settings,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_mobile_filter_bar(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut bar = div()
+            .id("mobile-filter-bar")
+            .h(px(36.0))
+            .w_full()
+            .bg(theme.bg)
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row();
+
+        for (idx, mode) in FilterMode::ALL.iter().copied().enumerate() {
+            let active = self.filter_mode == mode;
+            if idx > 0 {
+                bar = bar.child(div().w(px(1.0)).h_full().bg(theme.line));
+            }
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("mobile-seg-{}", mode.label())))
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if active {
+                        theme.ink
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if active { theme.bg } else { theme.mute })
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.filter_mode = mode;
+                        this.ensure_valid_selection(cx);
+                        cx.notify();
+                    }))
+                    .child(mode.label()),
+            );
+        }
+
+        bar.into_any_element()
+    }
+
+    pub(super) fn render_mobile_status_banner(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let status = self.visible_status()?;
+        let is_err = self.status_level == StatusLevel::Error;
+        Some(
+            div()
+                .id("mobile-status-banner")
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(theme.surf)
+                .border_b_1()
+                .border_color(if is_err { theme.sig } else { theme.line })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(if is_err { theme.sig } else { theme.mute })
+                        .text_size(px(12.0))
+                        .child(status.to_string()),
+                )
+                .child(
+                    fl_icon_button_untipped(
+                        "mobile-dismiss-status",
+                        Icon::Close,
+                        ButtonVariant::Ghost,
+                        None,
+                        theme,
+                    )
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_status(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_mobile_fab(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("mobile-fab-compose")
+            .absolute()
+            .bottom(px(16.0))
+            .right(px(16.0))
+            .h(px(46.0))
+            .px(px(18.0))
+            .bg(theme.sig)
+            .border_1()
+            .border_color(theme.sig)
+            .text_color(theme.on_sig)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx)))
+            .child(fl_icon(Icon::Compose, 16.0, theme.on_sig))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Compose"),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_mobile_drawer(
+        &self,
+        theme: &FilamentTheme,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let drawer_w = (viewport_w - 56.0).clamp(240.0, 308.0);
+        let toggle_icon = match theme.mode.toggle() {
+            ThemeMode::Light => Icon::Sun,
+            ThemeMode::Dark => Icon::Moon,
+        };
+
+        let mut folder_list = div().flex().flex_col();
+        for role in FolderRole::SIDEBAR_ROLES {
+            let active = self.folder_selection == FolderSelection::Role(role);
+            let unread = self
+                .store
+                .unread_count(self.active_account.as_deref(), role);
+            folder_list = folder_list.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "drawer-folder-{}",
+                        role.display_name()
+                    )))
+                    .h(px(44.0))
+                    .pr(px(16.0))
+                    .bg(if active {
+                        theme.surf2
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mobile_drawer_open = false;
+                        this.selected_thread_id = None;
+                        this.open_folder(FolderSelection::Role(role), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(div().w(px(3.0)).h(px(44.0)).bg(if active {
+                                theme.sig
+                            } else {
+                                gpui::transparent_black()
+                            }))
+                            .child(
+                                div()
+                                    .text_color(if active { theme.ink } else { theme.mute })
+                                    .text_size(px(14.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(role.display_name()),
+                            ),
+                    )
+                    .when(unread > 0, |row| {
+                        row.child(
+                            div()
+                                .text_color(if active { theme.ink } else { theme.mute })
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(unread.to_string()),
+                        )
+                    }),
+            );
+        }
+
+        let all_active = self.active_account.is_none();
+        let mut account_list = div().flex().flex_col().child(
+            div()
+                .id("drawer-acc-all")
+                .h(px(44.0))
+                .px(px(16.0))
+                .bg(if all_active {
+                    theme.surf2
+                } else {
+                    gpui::transparent_black()
+                })
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mobile_drawer_open = false;
+                    this.selected_thread_id = None;
+                    this.open_account(None, cx);
+                }))
+                .child(div().w(px(8.0)).h(px(8.0)).bg(if all_active {
+                    theme.ink
+                } else {
+                    theme.line2
+                }))
+                .child(
+                    div()
+                        .text_color(if all_active { theme.ink } else { theme.mute })
+                        .text_size(px(14.0))
+                        .font_weight(if all_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child("All accounts"),
+                ),
+        );
+
+        for acc in &self.store.accounts {
+            let acc_id = acc.id.clone();
+            let active = self.active_account.as_deref() == Some(acc.id.as_str());
+            let unread = self.store.unread_count(Some(&acc.id), FolderRole::Inbox);
+            let needs_auth = matches!(acc.status, AccountStatus::NeedsAuth(_));
+            let dot_color = match acc.status {
+                AccountStatus::Connected | AccountStatus::Syncing => {
+                    if active {
+                        theme.ink
+                    } else {
+                        theme.line2
+                    }
+                }
+                AccountStatus::NeedsAuth(_) | AccountStatus::Error(_) => theme.sig,
+            };
+
+            account_list = account_list.child(
+                div()
+                    .id(SharedString::from(format!("drawer-acc-{}", acc.id)))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .bg(if active {
+                        theme.surf2
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mobile_drawer_open = false;
+                        this.selected_thread_id = None;
+                        this.open_account(Some(acc_id.clone()), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(dot_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_color(if active { theme.ink } else { theme.mute })
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(acc.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.mute)
+                                            .text_size(px(11.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(acc.email.clone()),
+                                    ),
+                            ),
+                    )
+                    .when(needs_auth, |row| {
+                        row.child(
+                            div()
+                                .text_color(theme.sig)
+                                .text_size(px(11.0))
+                                .child("auth"),
+                        )
+                    })
+                    .when(!needs_auth && unread > 0, |row| {
+                        row.child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(12.0))
+                                .child(unread.to_string()),
+                        )
+                    }),
+            );
+        }
+
+        let drawer_body = div()
+            .id("mobile-drawer-scroll-content")
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(6.0))
+                    .text_color(theme.mute)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("MAILBOXES"),
+            )
+            .child(folder_list)
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(16.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if self.demo_mode {
+                                "ACCOUNTS (SAMPLE)"
+                            } else {
+                                "ACCOUNTS"
+                            }),
+                    )
+                    .child(
+                        fl_button_with_icon(
+                            "drawer-btn-add-account",
+                            Icon::Plus,
+                            "Add",
+                            None,
+                            ButtonVariant::Ghost,
+                            theme,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mobile_drawer_open = false;
+                            this.open_add_account(cx);
+                        })),
+                    ),
+            )
+            .child(account_list);
+
+        div()
+            .id("mobile-drawer-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .id("mobile-drawer-panel")
+                    .w(px(drawer_w))
+                    .h_full()
+                    .bg(theme.surf)
+                    .border_r_1()
+                    .border_color(theme.line2)
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(MOBILE_TOP_BAR_HEIGHT))
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_color(theme.ink)
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Filament Mail"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        fl_icon_button_untipped(
+                                            "drawer-btn-theme",
+                                            toggle_icon,
+                                            ButtonVariant::Ghost,
+                                            None,
+                                            theme,
+                                        )
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_theme(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        fl_icon_button_untipped(
+                                            "drawer-btn-close",
+                                            Icon::Close,
+                                            ButtonVariant::Ghost,
+                                            None,
+                                            theme,
+                                        )
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mobile_drawer_open = false;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(fl_yscroll(&self.rail_scroll, theme, "mobile-drawer-sb", drawer_body)),
+                    )
+                    .when(self.demo_mode, |panel| {
+                        panel.child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(12.0))
+                                .border_t_1()
+                                .border_color(theme.line)
+                                .text_color(theme.mute)
+                                .text_size(px(12.0))
+                                .child("Sample inbox · tap + Add to connect a real account"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("mobile-drawer-scrim")
+                    .flex_1()
+                    .h_full()
+                    .bg(theme.scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.mobile_drawer_open = false;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+}

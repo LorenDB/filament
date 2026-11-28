@@ -1,6 +1,12 @@
 mod context_menu;
 mod links;
+mod mobile;
 mod shortcuts;
+
+use mobile::{
+    MOBILE_BREAKPOINT_WIDTH, SafeInsets, responsive_modal_width, sync_soft_keyboard,
+    sync_system_bars,
+};
 
 use crate::background::run_blocking;
 use crate::html_view::{
@@ -486,16 +492,20 @@ struct PaneLayout {
     list_w: f32,
     /// Top-bar Sync, Commands and Settings show icons only.
     compact_top_bar: bool,
+    /// Single-pane mobile navigation layout (phone / narrow viewports).
+    mobile: bool,
 }
 
 impl PaneLayout {
     fn for_width(width: f32) -> Self {
+        let mobile = width < MOBILE_BREAKPOINT_WIDTH;
         let rail_w = if width >= 1100.0 { 240.0 } else { 200.0 };
         let list_w = ((width - rail_w) * 0.36).clamp(280.0, 370.0);
         Self {
             rail_w,
             list_w,
             compact_top_bar: width < 1040.0,
+            mobile,
         }
     }
 }
@@ -676,6 +686,14 @@ pub struct MailApp {
     /// index list without rescanning.
     render_rev: u64,
     cached_visible: Option<(u64, Arc<Vec<usize>>)>,
+    /// Mobile navigation drawer visibility.
+    mobile_drawer_open: bool,
+    /// Mobile top-bar inline search visibility.
+    mobile_search_open: bool,
+    /// Last soft-keyboard visibility sent to Android IME.
+    last_soft_keyboard: bool,
+    /// Last status/nav bar dark-mode state sent to Android.
+    last_system_bars_dark: Option<bool>,
 }
 
 /// Everything needed to put a composed message back if sending fails.
@@ -927,7 +945,7 @@ impl MailApp {
             filter_mode: FilterMode::All,
             search_query: TextBuffer::new(),
             selected_thread_id: None,
-            active_input: if show_onboarding {
+            active_input: if show_onboarding && !cfg!(target_os = "android") {
                 ActiveInput::AddEmail
             } else {
                 ActiveInput::None
@@ -1021,6 +1039,10 @@ impl MailApp {
             window_state_save_pending: false,
             render_rev: 0,
             cached_visible: None,
+            mobile_drawer_open: false,
+            mobile_search_open: false,
+            last_soft_keyboard: false,
+            last_system_bars_dark: None,
         };
         cx.observe_self(|this, cx| {
             this.render_rev = this.render_rev.wrapping_add(1);
@@ -2651,7 +2673,12 @@ impl MailApp {
         }
     }
 
-    fn render_delete_confirm(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_delete_confirm(
+        &self,
+        theme: &FilamentTheme,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let subject = self
             .pending_permanent_delete
             .as_ref()
@@ -2667,7 +2694,7 @@ impl MailApp {
             )
         };
         fl_panel(theme, true, true)
-            .w(px(440.0))
+            .w(responsive_modal_width(viewport_w, 440.0))
             .flex()
             .flex_col()
             .child(
@@ -4641,6 +4668,7 @@ impl MailApp {
         if let Some(command) = self.shortcut_recording {
             if self.settings_open && self.settings_tab == SettingsTab::Shortcuts {
                 self.record_shortcut(command, ks, cx);
+                cx.stop_propagation();
                 return;
             }
             self.shortcut_recording = None;
@@ -4649,6 +4677,7 @@ impl MailApp {
         // An open context menu is modal and takes every key.
         if self.context_menu.is_some() {
             self.context_menu_key(ks, cx);
+            cx.stop_propagation();
             return;
         }
 
@@ -4659,6 +4688,7 @@ impl MailApp {
                 "escape" => self.close_dialogs(cx),
                 _ => {}
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -4668,10 +4698,12 @@ impl MailApp {
             match key {
                 "enter" if !ctrl_or_cmd => {
                     self.discard_compose(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "escape" => {
                     self.compose_discard_prompt = false;
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -4739,16 +4771,31 @@ impl MailApp {
 
         // Escape always unwinds overlays / active inputs / selection
         if key == "escape" {
-            if self.dialog_open() {
+            if self.mobile_drawer_open {
+                self.mobile_drawer_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            } else if self.dialog_open() {
                 self.close_dialogs(cx);
+                cx.stop_propagation();
+                return;
+            } else if self.mobile_search_open {
+                self.mobile_search_open = false;
+                self.clear_search(cx);
+                cx.stop_propagation();
                 return;
             } else if self.active_input != ActiveInput::None && !self.show_onboarding {
                 self.active_input = ActiveInput::None;
-            } else if !self.show_onboarding {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            } else if !self.show_onboarding && self.selected_thread_id.is_some() {
                 self.close_selected_thread(cx);
+                cx.stop_propagation();
                 return;
             }
-            cx.notify();
+            // Nothing to unwind: let Android Back minimize the activity cleanly.
             return;
         }
 
@@ -5546,6 +5593,15 @@ impl MailApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let insets = SafeInsets::current();
+        let top_pad = if top_aligned {
+            px(96.0 + insets.top)
+        } else {
+            let usable_h = (window.viewport_size().height
+                - px(insets.top + insets.effective_bottom()))
+            .max(px(200.0));
+            px(insets.top) + dialog_top(usable_h)
+        };
         let mut layer = div()
             .id(SharedString::from(format!("{id}-overlay")))
             .absolute()
@@ -5554,11 +5610,7 @@ impl MailApp {
             .flex()
             .justify_center()
             .items_start()
-            .pt(if top_aligned {
-                px(96.0)
-            } else {
-                dialog_top(window.viewport_size().height)
-            })
+            .pt(top_pad)
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-backdrop")))
@@ -6201,6 +6253,7 @@ impl MailApp {
         theme: &FilamentTheme,
         visible: Arc<Vec<usize>>,
         width: f32,
+        mobile: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let search_focused = self.active_input == ActiveInput::Search;
@@ -6317,8 +6370,14 @@ impl MailApp {
             let theme_copy = *theme;
             let selected_id = self.selected_thread_id.clone();
             let menu_thread_id = self.context_thread_id().map(str::to_string);
-            let compact = self.config.compact_list;
-            let row_h = if compact { 66.0 } else { 86.0 };
+            let compact = self.config.compact_list && !mobile;
+            let row_h = if compact {
+                66.0
+            } else if mobile {
+                92.0
+            } else {
+                86.0
+            };
             let footer = self.list_footer();
             // Reaching the end fetches more on its own only in the plain view: under
             // Unread or Flagged a batch may add no rows and the end would stay in sight.
@@ -6566,17 +6625,22 @@ impl MailApp {
                 .into_any_element()
         };
 
-        div()
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
+        let mut container = div()
             .bg(theme.bg)
-            .border_r_1()
-            .border_color(theme.line)
             .flex()
-            .flex_col()
-            .child(search_bar)
-            .child(list_body)
+            .flex_col();
+        if mobile {
+            container = container.flex_1().w_full().min_h_0();
+        } else {
+            container = container
+                .w(px(width))
+                .flex_shrink_0()
+                .h_full()
+                .border_r_1()
+                .border_color(theme.line)
+                .child(search_bar);
+        }
+        container.child(list_body)
     }
 
     fn render_collapsed_message_card(
@@ -7051,6 +7115,7 @@ impl MailApp {
     fn render_reading_pane(
         &mut self,
         theme: &FilamentTheme,
+        mobile: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(idx) = self.selected_thread_index() else {
@@ -7158,55 +7223,59 @@ impl MailApp {
                 .when(!menu_open, |b| b.tooltip(fl_tooltip("Forward", self.hint(Command::Forward), theme)))
                 .on_click(cx.listener(|this, _, _, cx| this.open_forward_compose(cx)))
                 .context_menu(ContextTarget::ForwardButton, cx)
-            })
-            .child(
-                fl_icon_button(
-                    "act-archive",
-                    Icon::Archive,
-                    "Archive",
-                    self.hint(Command::Archive),
-                    ButtonVariant::Secondary,
-                    None,
-                    theme,
+            });
+
+        if !mobile {
+            action_bar = action_bar
+                .child(
+                    fl_icon_button(
+                        "act-archive",
+                        Icon::Archive,
+                        "Archive",
+                        self.hint(Command::Archive),
+                        ButtonVariant::Secondary,
+                        None,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.archive_selected(cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.archive_selected(cx))),
-            )
-            .child(
-                fl_icon_button(
-                    "act-flag",
-                    if thread.flagged {
-                        Icon::FlagFilled
-                    } else {
-                        Icon::Flag
-                    },
-                    if thread.flagged { "Unflag" } else { "Flag" },
-                    self.hint(Command::ToggleFlag),
-                    ButtonVariant::Secondary,
-                    thread.flagged.then_some(theme.sig),
-                    theme,
+                .child(
+                    fl_icon_button(
+                        "act-flag",
+                        if thread.flagged {
+                            Icon::FlagFilled
+                        } else {
+                            Icon::Flag
+                        },
+                        if thread.flagged { "Unflag" } else { "Flag" },
+                        self.hint(Command::ToggleFlag),
+                        ButtonVariant::Secondary,
+                        thread.flagged.then_some(theme.sig),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
-            )
-            .child(
-                fl_icon_button(
-                    "act-unread",
-                    if thread.unread {
-                        Icon::MailOpen
-                    } else {
-                        Icon::MailUnread
-                    },
-                    if thread.unread {
-                        "Mark read"
-                    } else {
-                        "Mark unread"
-                    },
-                    self.hint(Command::ToggleUnread),
-                    ButtonVariant::Secondary,
-                    None,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx))),
-            );
+                .child(
+                    fl_icon_button(
+                        "act-unread",
+                        if thread.unread {
+                            Icon::MailOpen
+                        } else {
+                            Icon::MailUnread
+                        },
+                        if thread.unread {
+                            "Mark read"
+                        } else {
+                            "Mark unread"
+                        },
+                        self.hint(Command::ToggleUnread),
+                        ButtonVariant::Secondary,
+                        None,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx))),
+                );
+        }
 
         if thread.has_html() {
             action_bar = action_bar
@@ -7232,28 +7301,31 @@ impl MailApp {
                 );
         }
 
-        action_bar = action_bar.child(
-            fl_icon_button(
-                "act-delete",
-                Icon::Trash,
-                if self.folder_selection == FolderSelection::Role(FolderRole::Trash) {
-                    "Delete permanently"
-                } else {
-                    "Move to Trash"
-                },
-                self.hint(Command::Delete),
-                ButtonVariant::Secondary,
-                Some(theme.sig),
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
-        );
+        if !mobile {
+            action_bar = action_bar.child(
+                fl_icon_button(
+                    "act-delete",
+                    Icon::Trash,
+                    if self.folder_selection == FolderSelection::Role(FolderRole::Trash) {
+                        "Delete permanently"
+                    } else {
+                        "Move to Trash"
+                    },
+                    self.hint(Command::Delete),
+                    ButtonVariant::Secondary,
+                    Some(theme.sig),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+            );
+        }
 
+        let reader_pad_x = if mobile { 12.0 } else { READER_PAD_X };
         let header_panel = fl_panel(theme, true, false)
-            .p(px(20.0))
+            .p(px(if mobile { 14.0 } else { 20.0 }))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(if mobile { 10.0 } else { 12.0 }))
             .child(
                 div()
                     .flex()
@@ -7286,29 +7358,31 @@ impl MailApp {
                                         if thread.messages.len() == 1 { "" } else { "s" }
                                     )),
                             )
-                            .child(
-                                fl_icon_button(
-                                    "act-close-thread",
-                                    Icon::Close,
-                                    "Close",
-                                    self.hint(Command::Close),
-                                    ButtonVariant::Ghost,
-                                    None,
-                                    theme,
+                            .when(!mobile, |row| {
+                                row.child(
+                                    fl_icon_button(
+                                        "act-close-thread",
+                                        Icon::Close,
+                                        "Close",
+                                        self.hint(Command::Close),
+                                        ButtonVariant::Ghost,
+                                        None,
+                                        theme,
+                                    )
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.close_selected_thread(cx)),
+                                    ),
                                 )
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.close_selected_thread(cx)),
-                                ),
-                            ),
+                            }),
                     ),
             )
             .child(
                 div()
                     .text_color(theme.ink)
-                    .text_size(px(22.0))
-                    .line_height(px(28.0))
+                    .text_size(px(if mobile { 18.0 } else { 22.0 }))
+                    .line_height(px(if mobile { 24.0 } else { 28.0 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(thread.subject.clone()),
             )
@@ -7316,7 +7390,7 @@ impl MailApp {
 
         let mut thread_scroll = div()
             .id("reader-scroll")
-            .px(px(READER_PAD_X))
+            .px(px(reader_pad_x))
             .pt(px(8.0))
             .pb(px(16.0))
             .flex()
@@ -7398,8 +7472,8 @@ impl MailApp {
                     .top(translate)
                     .left_0()
                     .right(px(SCROLLBAR_SIZE))
-                    .pl(px(READER_PAD_X))
-                    .pr(px(READER_PAD_X))
+                    .pl(px(reader_pad_x))
+                    .pr(px(reader_pad_x))
                     .bg(theme.bg)
                     .block_mouse_except_scroll()
                     .child(self.render_message_header(msg, collapsible, "-pin", theme, cx)),
@@ -7585,7 +7659,11 @@ impl MailApp {
                                 .text_color(if reply_blank { theme.mute } else { theme.ink })
                                 .text_size(px(13.0))
                                 .child(if reply_blank {
-                                    format!("Reply to {reply_to}… (or drop files)")
+                                    if mobile {
+                                        format!("Reply to {reply_to}…")
+                                    } else {
+                                        format!("Reply to {reply_to}… (or drop files)")
+                                    }
                                 } else {
                                     reply_line
                                 }),
@@ -7621,7 +7699,7 @@ impl MailApp {
                                 this.pick_quick_reply_attachments(cx);
                             })),
                         )
-                        .when(reply_blank && qr_att_count == 0, |row| {
+                        .when(!mobile && reply_blank && qr_att_count == 0, |row| {
                             row.children(self.hint(Command::Reply).map(|key| fl_kbd(key, theme)))
                         }),
                 )
@@ -7638,9 +7716,9 @@ impl MailApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px(px(READER_PAD_X))
-                    .pt(px(16.0))
-                    .pb(px(12.0))
+                    .px(px(reader_pad_x))
+                    .pt(px(if mobile { 12.0 } else { 16.0 }))
+                    .pb(px(if mobile { 10.0 } else { 12.0 }))
                     .border_b_1()
                     .border_color(theme.line)
                     .child(header_panel),
@@ -8013,6 +8091,7 @@ impl MailApp {
     fn render_onboarding(
         &self,
         theme: &FilamentTheme,
+        viewport_w: f32,
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -8028,14 +8107,16 @@ impl MailApp {
             "Connect & Start"
         };
 
+        let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
+        let card_pad = if mobile { 16.0 } else { 24.0 };
         let card = fl_panel(theme, true, true)
-            .w(px(620.0))
+            .w(responsive_modal_width(viewport_w, 620.0))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .px(px(24.0))
-                    .py(px(20.0))
+                    .px(px(card_pad))
+                    .py(px(if mobile { 14.0 } else { 20.0 }))
                     .border_b_1()
                     .border_color(theme.line)
                     .flex()
@@ -8044,16 +8125,16 @@ impl MailApp {
                     .child(
                         div()
                             .text_color(theme.ink)
-                            .text_size(px(24.0))
-                            .line_height(px(28.0))
+                            .text_size(px(if mobile { 20.0 } else { 24.0 }))
+                            .line_height(px(if mobile { 24.0 } else { 28.0 }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Welcome to Filament Mail"),
                     )
                     .child(
                         div()
                             .text_color(theme.mute)
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
+                            .text_size(px(if mobile { 13.0 } else { 14.0 }))
+                            .line_height(px(if mobile { 18.0 } else { 20.0 }))
                             .child("A fast, local-first mail client. Connect your first mailbox to sync mail into encrypted keyring + local SQLite FTS5 storage."),
                     ),
             )
@@ -8061,27 +8142,39 @@ impl MailApp {
                 &self.onboard_scroll,
                 theme,
                 "onboard-sb",
-                (viewport_h - px(280.0)).max(px(180.0)),
+                (viewport_h - px(if mobile { 230.0 } else { 280.0 })).max(px(160.0)),
                 div()
                     .id("onboard-form")
-                    .p(px(24.0))
+                    .p(px(card_pad))
                     .child(self.render_account_form_fields(theme, "onboard", cx)),
             ))
             .child(
                 div()
-                    .px(px(24.0))
+                    .px(px(card_pad))
                     .py(px(14.0))
                     .border_t_1()
                     .border_color(theme.line)
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        fl_button(
+                            "btn-onboard-demo",
+                            "Try Sample Inbox",
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.enter_demo_mode(cx))),
+                    )
                     .child(
                         fl_button(
                             "btn-onboard-connect",
                             connect_label,
-                            Some("Ctrl+Enter".into()),
+                            if mobile { None } else { Some("Ctrl+Enter".into()) },
                             ButtonVariant::Signal,
                             theme,
                         )
@@ -8112,6 +8205,7 @@ impl MailApp {
     fn render_command_palette(
         &self,
         theme: &FilamentTheme,
+        viewport_w: f32,
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -8177,7 +8271,7 @@ impl MailApp {
         let palette_card = div()
             .id("palette-card")
             .relative()
-            .w(px(560.0))
+            .w(responsive_modal_width(viewport_w, 560.0))
             .bg(theme.surf)
             .border_1()
             .border_color(theme.line)
@@ -8208,7 +8302,19 @@ impl MailApp {
                                 theme,
                             )),
                     )
-                    .child(fl_kbd("Esc", theme)),
+                    .child(if viewport_w < MOBILE_BREAKPOINT_WIDTH {
+                        fl_icon_button_untipped(
+                            "btn-settings-close-x",
+                            Icon::Close,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialogs(cx)))
+                        .into_any_element()
+                    } else {
+                        fl_kbd("Esc", theme).into_any_element()
+                    }),
             )
             .child(fl_yscroll_max(
                 &self.palette_scroll,
@@ -8302,6 +8408,7 @@ impl MailApp {
     fn render_compose_modal(
         &self,
         theme: &FilamentTheme,
+        viewport_w: f32,
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -8717,7 +8824,7 @@ impl MailApp {
         let drop_bg = theme.surf2;
         let panel = fl_panel(theme, true, true)
             .id("compose-modal-panel")
-            .w(px(680.0))
+            .w(responsive_modal_width(viewport_w, 680.0))
             .flex()
             .flex_col()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -8743,7 +8850,19 @@ impl MailApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("New message"),
                     )
-                    .child(fl_kbd("Tab to advance", theme)),
+                    .child(if viewport_w < MOBILE_BREAKPOINT_WIDTH {
+                        fl_icon_button_untipped(
+                            "btn-compose-close-x",
+                            Icon::Close,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialogs(cx)))
+                        .into_any_element()
+                    } else {
+                        fl_kbd("Tab to advance", theme).into_any_element()
+                    }),
             )
             .child(fl_yscroll_max(
                 &self.compose_fields_scroll,
@@ -8752,143 +8871,167 @@ impl MailApp {
                 dialog_body_max(viewport_h, 112.0, 200.0),
                 fields_col,
             ))
-            .child(if self.compose_discard_prompt {
-                div()
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_color(theme.ink)
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Discard this message?"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(
-                                fl_button(
-                                    "btn-compose-keep",
-                                    "Keep editing",
-                                    Some("Esc".into()),
-                                    ButtonVariant::Secondary,
-                                    theme,
+            .child({
+                let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
+                if self.compose_discard_prompt {
+                    div()
+                        .px(px(if mobile { 14.0 } else { 20.0 }))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Discard this message?"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(
+                                    fl_button(
+                                        "btn-compose-keep",
+                                        "Keep editing",
+                                        (!mobile).then(|| "Esc".into()),
+                                        ButtonVariant::Secondary,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.compose_discard_prompt = false;
+                                        cx.notify();
+                                    })),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.compose_discard_prompt = false;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                fl_button(
-                                    "btn-compose-save-instead",
-                                    "Save draft",
-                                    None,
-                                    ButtonVariant::Secondary,
-                                    theme,
+                                .child(
+                                    fl_button(
+                                        "btn-compose-save-instead",
+                                        "Save draft",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        theme,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                    ),
                                 )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                .child(
+                                    fl_button(
+                                        "btn-compose-discard",
+                                        "Discard",
+                                        (!mobile).then(|| "Enter".into()),
+                                        ButtonVariant::Signal,
+                                        theme,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.discard_compose(cx)),
+                                    ),
                                 ),
-                            )
-                            .child(
-                                fl_button(
-                                    "btn-compose-discard",
-                                    "Discard",
-                                    Some("Enter".into()),
-                                    ButtonVariant::Signal,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.discard_compose(cx))),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(
-                                fl_button_with_icon(
-                                    "btn-compose-attach",
-                                    Icon::Paperclip,
-                                    "Attach file",
-                                    None,
-                                    ButtonVariant::Secondary,
-                                    theme,
-                                )
-                                .tooltip(fl_tooltip(
-                                    "Attach files (or drag & drop onto this dialog)",
-                                    None,
-                                    theme,
-                                ))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
+                        )
+                        .into_any_element()
+                } else {
+                    let attach_btn: AnyElement = if mobile {
+                        fl_icon_button_untipped(
+                            "btn-compose-attach",
+                            Icon::Paperclip,
+                            ButtonVariant::Secondary,
+                            None,
+                            theme,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
+                        )
+                        .into_any_element()
+                    } else {
+                        fl_button_with_icon(
+                            "btn-compose-attach",
+                            Icon::Paperclip,
+                            "Attach file",
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .tooltip(fl_tooltip(
+                            "Attach files (or drag & drop onto this dialog)",
+                            None,
+                            theme,
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
+                        )
+                        .into_any_element()
+                    };
+                    div()
+                        .px(px(if mobile { 12.0 } else { 20.0 }))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(attach_btn)
+                                .child(
+                                    fl_button(
+                                        "btn-compose-draft",
+                                        if mobile { "Draft" } else { "Save draft" },
+                                        None,
+                                        ButtonVariant::Ghost,
+                                        theme,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                    ),
                                 ),
-                            )
-                            .child(
-                                fl_button(
-                                    "btn-compose-draft",
-                                    "Save draft",
-                                    None,
-                                    ButtonVariant::Ghost,
-                                    theme,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    fl_button(
+                                        "btn-compose-cancel",
+                                        "Cancel",
+                                        (!mobile).then(|| "Esc".into()),
+                                        ButtonVariant::Secondary,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_close_compose(cx)
+                                    })),
                                 )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                .child(
+                                    fl_button_with_icon(
+                                        "btn-compose-send",
+                                        Icon::Send,
+                                        "Send",
+                                        (!mobile).then(|| "Ctrl+Enter".into()),
+                                        ButtonVariant::Signal,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx))),
                                 ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(
-                                fl_button(
-                                    "btn-compose-cancel",
-                                    "Cancel",
-                                    Some("Esc".into()),
-                                    ButtonVariant::Secondary,
-                                    theme,
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.request_close_compose(cx)),
-                                ),
-                            )
-                            .child(
-                                fl_button_with_icon(
-                                    "btn-compose-send",
-                                    Icon::Send,
-                                    "Send",
-                                    Some("Ctrl+Enter".into()),
-                                    ButtonVariant::Signal,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx))),
-                            ),
-                    )
-                    .into_any_element()
+                        )
+                        .into_any_element()
+                }
             });
 
         panel.into_any_element()
@@ -8897,6 +9040,7 @@ impl MailApp {
     fn render_add_account_modal(
         &self,
         theme: &FilamentTheme,
+        viewport_w: f32,
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -8913,7 +9057,7 @@ impl MailApp {
         };
 
         let panel = fl_panel(theme, true, true)
-            .w(px(600.0))
+            .w(responsive_modal_width(viewport_w, 600.0))
             .flex()
             .flex_col()
             .child(
@@ -8933,7 +9077,19 @@ impl MailApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Add mail account"),
                     )
-                    .child(fl_kbd("Tab to advance", theme)),
+                    .child(if viewport_w < MOBILE_BREAKPOINT_WIDTH {
+                        fl_icon_button_untipped(
+                            "btn-compose-close-x",
+                            Icon::Close,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialogs(cx)))
+                        .into_any_element()
+                    } else {
+                        fl_kbd("Tab to advance", theme).into_any_element()
+                    }),
             )
             .child(fl_yscroll_max(
                 &self.add_account_scroll,
@@ -8988,6 +9144,7 @@ impl MailApp {
     fn render_settings_modal(
         &self,
         theme: &FilamentTheme,
+        viewport_w: f32,
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -9469,7 +9626,7 @@ impl MailApp {
 
         let body_h = dialog_body_max(viewport_h, 153.0, 180.0).min(px(520.0));
         let panel = fl_panel(theme, true, true)
-            .w(px(640.0))
+            .w(responsive_modal_width(viewport_w, 640.0))
             .flex()
             .flex_col()
             .child(
@@ -9489,7 +9646,19 @@ impl MailApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
-                    .child(fl_kbd("Esc", theme)),
+                    .child(if viewport_w < MOBILE_BREAKPOINT_WIDTH {
+                        fl_icon_button_untipped(
+                            "btn-settings-close-x",
+                            Icon::Close,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialogs(cx)))
+                        .into_any_element()
+                    } else {
+                        fl_kbd("Esc", theme).into_any_element()
+                    }),
             )
             .child(tabs_row)
             // One height for every tab, so switching tabs never resizes the dialog.
@@ -9658,15 +9827,64 @@ impl Render for MailApp {
         // The empty state's placeholder sets it again if it is still shown.
         self.field_slot.clear();
 
+        let want_kb = self.active_input != ActiveInput::None;
+        if want_kb != self.last_soft_keyboard {
+            self.last_soft_keyboard = want_kb;
+            sync_soft_keyboard(want_kb);
+        }
+
         let theme = FilamentTheme::from_mode(self.theme_mode);
+        let bars_dark = theme.mode == ThemeMode::Dark;
+        if self.last_system_bars_dark != Some(bars_dark) {
+            self.last_system_bars_dark = Some(bars_dark);
+            sync_system_bars(bars_dark);
+        }
         let visible = self.cached_visible_thread_indices();
-        let viewport_h = window.viewport_size().height;
-        let layout = PaneLayout::for_width(f32::from(window.viewport_size().width));
+        let insets = SafeInsets::current();
+        let viewport_size = window.viewport_size();
+        let viewport_w = f32::from(viewport_size.width) - insets.left - insets.right;
+        let viewport_h = (viewport_size.height - px(insets.top + insets.effective_bottom()))
+            .max(px(200.0));
+        let layout = PaneLayout::for_width(viewport_w);
         let decorations = window.window_decorations();
         let resize_inset = RESIZE_INSET;
 
+        let top_bar: AnyElement = if layout.mobile {
+            self.render_mobile_top_bar(&theme, visible.len(), cx)
+        } else {
+            self.render_top_bar(&theme, visible.len(), layout.compact_top_bar, window, cx)
+                .into_any_element()
+        };
+
         let body_area: AnyElement = if self.show_onboarding {
-            self.render_onboarding(&theme, viewport_h, cx)
+            self.render_onboarding(&theme, viewport_w, viewport_h, cx)
+        } else if layout.mobile {
+            if self.selected_thread_id.is_some() {
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_reading_pane(&theme, true, cx))
+                    .into_any_element()
+            } else {
+                let mut list_col = div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_mobile_filter_bar(&theme, cx));
+                if let Some(banner) = self.render_mobile_status_banner(&theme, cx) {
+                    list_col = list_col.child(banner);
+                }
+                list_col
+                    .child(self.render_thread_list(&theme, visible.clone(), viewport_w, true, cx))
+                    .child(self.render_mobile_fab(&theme, cx))
+                    .into_any_element()
+            }
         } else {
             div()
                 .flex_1()
@@ -9675,8 +9893,8 @@ impl Render for MailApp {
                 .flex()
                 .flex_row()
                 .child(self.render_left_rail(&theme, layout.rail_w, cx))
-                .child(self.render_thread_list(&theme, visible.clone(), layout.list_w, cx))
-                .child(self.render_reading_pane(&theme, cx))
+                .child(self.render_thread_list(&theme, visible.clone(), layout.list_w, false, cx))
+                .child(self.render_reading_pane(&theme, false, cx))
                 .into_any_element()
         };
 
@@ -9690,19 +9908,61 @@ impl Render for MailApp {
             .text_color(theme.ink)
             .flex()
             .flex_col()
-            .child(self.render_top_bar(&theme, visible.len(), layout.compact_top_bar, window, cx))
-            .child(body_area);
+            .when(insets.top > 0.0, |d| {
+                d.child(div().w_full().h(px(insets.top)).flex_shrink_0().bg(theme.surf))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .relative()
+                    .when(insets.left > 0.0, |d| d.pl(px(insets.left)))
+                    .when(insets.right > 0.0, |d| d.pr(px(insets.right)))
+                    .flex()
+                    .flex_col()
+                    .child(top_bar)
+                    .child(body_area)
+                    .when(layout.mobile && self.mobile_drawer_open && !self.show_onboarding, |d| {
+                        d.child(self.render_mobile_drawer(&theme, viewport_w, cx))
+                    }),
+            )
+            .when(insets.effective_bottom() > 0.0, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(insets.effective_bottom()))
+                        .flex_shrink_0()
+                        .bg(theme.bg),
+                )
+            });
 
         let dialog = if self.pending_permanent_delete.is_some() {
-            Some(("confirm-delete", false, self.render_delete_confirm(&theme, cx)))
+            Some(("confirm-delete", false, self.render_delete_confirm(&theme, viewport_w, cx)))
         } else if self.palette_open {
-            Some(("palette", true, self.render_command_palette(&theme, viewport_h, cx)))
+            Some((
+                "palette",
+                true,
+                self.render_command_palette(&theme, viewport_w, viewport_h, cx),
+            ))
         } else if self.compose_open {
-            Some(("compose", false, self.render_compose_modal(&theme, viewport_h, cx)))
+            Some((
+                "compose",
+                false,
+                self.render_compose_modal(&theme, viewport_w, viewport_h, cx),
+            ))
         } else if self.add_account_open {
-            Some(("add-account", false, self.render_add_account_modal(&theme, viewport_h, cx)))
+            Some((
+                "add-account",
+                false,
+                self.render_add_account_modal(&theme, viewport_w, viewport_h, cx),
+            ))
         } else if self.settings_open {
-            Some(("settings", false, self.render_settings_modal(&theme, viewport_h, cx)))
+            Some((
+                "settings",
+                false,
+                self.render_settings_modal(&theme, viewport_w, viewport_h, cx),
+            ))
         } else {
             None
         };
@@ -9826,8 +10086,13 @@ mod ui_tests {
 
         let min = PaneLayout::for_width(MIN_WINDOW_SIZE.0);
         assert!(min.compact_top_bar);
+        assert!(!min.mobile);
         let reading = MIN_WINDOW_SIZE.0 - min.rail_w - min.list_w;
         assert!(reading >= 360.0, "reading pane {reading}px at the minimum width");
+
+        let phone = PaneLayout::for_width(412.0);
+        assert!(phone.mobile);
+        assert!(phone.compact_top_bar);
     }
 
     #[test]

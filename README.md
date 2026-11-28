@@ -96,6 +96,25 @@ packaging/flatpak/build.sh --install
 flatpak run dev.lorendb.FilamentMail
 ```
 
+### Android
+
+Filament Mail also builds and runs on **Android** (API 28+, Vulkan 1.1+ / 1.3) using the same GPUI + Blitz + `mail-core` stack, with a responsive single-pane mobile layout, slide-over mailbox/account drawer, touch/fling scrolling, Android KeyStore credential storage, and soft-keyboard / safe-area inset handling.
+
+Prerequisites: Android SDK (platform 35), Android NDK, Java 17+, and the Rust Android targets (`rustup target add aarch64-linux-android x86_64-linux-android`).
+
+```bash
+# Build for physical Android phones (arm64-v8a):
+android/build.sh --abi arm64-v8a
+
+# Build, install, and launch in demo mode on a connected device or x86_64 emulator:
+android/build.sh --abi x86_64 --run --demo
+
+# Build a universal debug/release APK (arm64-v8a + x86_64):
+android/build.sh --abi all --release
+```
+
+On first launch without configured accounts, tap **Try Sample Inbox** on the welcome screen to explore the demo inbox, or connect an IMAP/SMTP, Gmail, or Outlook account.
+
 ## Connecting an Account
 
 On first launch (or anytime via `a` or **Settings → Accounts**), choose your account type:

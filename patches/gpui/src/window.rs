@@ -1043,7 +1043,7 @@ impl Window {
                 // work. Wayland and X11 compositors keep the refresh rate themselves.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (cfg!(not(target_os = "linux"))
+                    || (cfg!(not(any(target_os = "linux", target_os = "android")))
                         && active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
