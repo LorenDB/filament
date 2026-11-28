@@ -11,6 +11,17 @@ Changes from upstream:
   on Linux it re-uploaded and redrew the unchanged scene at the display's
   refresh rate (120 Hz on the dev laptop) whenever the pointer moved, roughly
   doubling the app's CPU use while it was being used.
+- `src/platform/linux/wayland/{client,window}.rs`: a window that is not shown
+  (minimized, or otherwise not composited) stops drawing. KWin keeps sending
+  frame callbacks to minimized windows whenever the output repaints, so the
+  animated empty state kept drawing (~8% CPU) and every window kept answering
+  callbacks at the refresh rate while minimized. The window now asks for
+  `wp_presentation` feedback on the last commit of a frame, at most every
+  250 ms whether or not it drew; after two `discarded` frames in a
+  row it parks its frame loop and draws at most every 500 ms, and it resumes at
+  full rate on the first `presented` frame, focus, pointer enter, or configure.
+  (KWin 6.8 does not send the xdg-shell `suspended` state for minimized
+  windows, so that is not an option.)
 - `src/taffy.rs`: two float literals typed as `f32`. Rust is phasing out the
   `f32` fallback they relied on (rust-lang/rust#154024); as a path dependency the
   crate's warnings are no longer hidden, and it would eventually stop compiling.

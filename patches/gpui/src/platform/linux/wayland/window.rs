@@ -4,6 +4,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use blade_graphics as gpu;
@@ -14,6 +15,7 @@ use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{Proxy, protocol::wl_surface};
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -39,6 +41,26 @@ use crate::{
     },
 };
 use crate::{WindowKind, scene::Scene};
+
+/// Filament Mail patch: how often a window asks the compositor whether its frames
+/// are shown. Rarely enough that the replies cost no measurable wakeups, and often
+/// enough that every hidden-window draw (`HIDDEN_DRAW_INTERVAL`) carries one.
+const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
+/// Filament Mail patch: discarded frames in a row before a window counts as hidden.
+const HIDDEN_AFTER_DISCARDED_FRAMES: u32 = 2;
+/// Filament Mail patch: how often a hidden window may draw (which also notices it
+/// was shown again without a configure, focus or pointer event, e.g. uncovered).
+const HIDDEN_DRAW_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Filament Mail patch: restarts a frame loop `WaylandWindowStatePtr::frame` parked
+/// while the window was hidden. The next frame callback runs `frame` as usual.
+fn unpark_frame_loop(state: &RefCell<WaylandWindowState>) {
+    let mut state = state.borrow_mut();
+    if std::mem::take(&mut state.frame_loop_parked) {
+        state.surface.frame(&state.globals.qh, state.surface.id());
+        state.surface.commit();
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -85,6 +107,15 @@ struct InProgressConfigure {
 pub struct WaylandWindowState {
     xdg_surface: xdg_surface::XdgSurface,
     acknowledged_first_configure: bool,
+    /// When presentation feedback was last requested.
+    last_feedback_at: Option<Instant>,
+    /// Frames the compositor discarded in a row (it did not show them).
+    discarded_frames: u32,
+    /// When a frame was last let through while hidden.
+    last_hidden_draw: Option<Instant>,
+    /// Hidden between draws: no frame callback is requested; a timer, or the
+    /// window being shown, re-arms the loop (`unpark_frame_loop`).
+    frame_loop_parked: bool,
     pub surface: wl_surface::WlSurface,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     app_id: Option<String>,
@@ -160,6 +191,10 @@ impl WaylandWindowState {
         Ok(Self {
             xdg_surface,
             acknowledged_first_configure: false,
+            last_feedback_at: None,
+            discarded_frames: 0,
+            last_hidden_draw: None,
+            frame_loop_parked: false,
             surface,
             decoration,
             app_id: None,
@@ -355,8 +390,35 @@ impl WaylandWindowStatePtr {
 
     pub fn frame(&self) {
         let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
         state.resize_throttle = false;
+        // Filament Mail patch: while hidden, let GPUI draw only every
+        // `HIDDEN_DRAW_INTERVAL` (each such frame also probes visibility), and park
+        // the frame loop in between instead of answering every frame callback.
+        if state.discarded_frames >= HIDDEN_AFTER_DISCARDED_FRAMES {
+            let now = Instant::now();
+            if let Some(at) = state.last_hidden_draw
+                && now.duration_since(at) < HIDDEN_DRAW_INTERVAL
+            {
+                if !state.frame_loop_parked {
+                    state.frame_loop_parked = true;
+                    let wait = HIDDEN_DRAW_INTERVAL - now.duration_since(at);
+                    let weak = Rc::downgrade(&self.state);
+                    state
+                        .globals
+                        .executor
+                        .spawn(async move {
+                            smol::Timer::after(wait).await;
+                            if let Some(state) = weak.upgrade() {
+                                unpark_frame_loop(&state);
+                            }
+                        })
+                        .detach();
+                }
+                return;
+            }
+            state.last_hidden_draw = Some(now);
+        }
+        state.surface.frame(&state.globals.qh, state.surface.id());
         drop(state);
 
         let mut cb = self.callbacks.borrow_mut();
@@ -435,6 +497,9 @@ impl WaylandWindowStatePtr {
                 state.acknowledged_first_configure = true;
                 drop(state);
                 self.frame();
+            } else {
+                drop(state);
+                self.mark_visible();
             }
         }
     }
@@ -467,6 +532,37 @@ impl WaylandWindowStatePtr {
                 }
             }
         }
+    }
+
+    /// Filament Mail patch: whether the compositor showed the last frame. KWin keeps
+    /// sending frame callbacks to minimized windows (whenever the output repaints),
+    /// so an animating window kept drawing, and every window kept answering
+    /// callbacks, while nobody could see it. Two discarded frames in a row mark the
+    /// window hidden; `frame` then parks the frame loop and draws at most every
+    /// `HIDDEN_DRAW_INTERVAL` until a frame is presented again.
+    pub fn handle_presentation_feedback(&self, event: wp_presentation_feedback::Event) {
+        let mut state = self.state.borrow_mut();
+        match event {
+            wp_presentation_feedback::Event::Presented { .. } => {
+                state.discarded_frames = 0;
+                state.last_hidden_draw = None;
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                state.discarded_frames = state.discarded_frames.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Something showed the window again (focus, pointer, a configure): draw at
+    /// full rate until feedback says otherwise.
+    fn mark_visible(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.discarded_frames = 0;
+            state.last_hidden_draw = None;
+        }
+        unpark_frame_loop(&self.state);
     }
 
     pub fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
@@ -736,6 +832,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_focused(&self, focus: bool) {
+        if focus {
+            self.mark_visible();
+        }
         self.state.borrow_mut().active = focus;
         if let Some(ref mut fun) = self.callbacks.borrow_mut().active_status_change {
             fun(focus);
@@ -743,6 +842,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_hovered(&self, focus: bool) {
+        if focus {
+            self.mark_visible();
+        }
         if let Some(ref mut fun) = self.callbacks.borrow_mut().hover_status_change {
             fun(focus);
         }
@@ -1023,7 +1125,21 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn completed_frame(&self) {
-        let state = self.borrow();
+        let mut state = self.borrow_mut();
+        // Filament Mail patch: every `FEEDBACK_INTERVAL`, ask whether this commit is
+        // shown (see `handle_presentation_feedback`), whether or not the frame drew,
+        // so idle windows notice they are hidden too. The request has to ride on
+        // this last commit of the frame: a later commit supersedes an earlier one,
+        // whose feedback then reads as discarded.
+        let now = Instant::now();
+        let due = state
+            .last_feedback_at
+            .is_none_or(|at| now.duration_since(at) >= FEEDBACK_INTERVAL);
+        if due && let Some(presentation) = state.globals.presentation.clone()
+        {
+            state.last_feedback_at = Some(now);
+            presentation.feedback(&state.surface, &state.globals.qh, state.surface.id());
+        }
         state.surface.commit();
     }
 
