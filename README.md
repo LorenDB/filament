@@ -80,14 +80,21 @@ cargo run --release -p filament-app
 
 ### Flatpak
 
+Download `dev.lorendb.FilamentMail.flatpakref` from the latest [GitHub Release](https://github.com/LorenDB/filamentmail/releases) and open it in GNOME Software / KDE Discover, or install from the terminal:
+
+```bash
+flatpak install --user https://github.com/LorenDB/filamentmail/releases/latest/download/dev.lorendb.FilamentMail.flatpakref
+flatpak run dev.lorendb.FilamentMail
+```
+
+Once installed, `flatpak update` pulls future releases automatically from the Flatpak repository hosted on GitHub Pages.
+
 To build and install a sandboxed Flatpak locally against the Freedesktop 26.08 SDK, see [packaging/flatpak/README.md](packaging/flatpak/README.md):
 
 ```bash
 packaging/flatpak/build.sh --install
 flatpak run dev.lorendb.FilamentMail
 ```
-
-Official `linux-x86_64` release tarballs are built from tagged releases by GitHub Actions, and the [FlatPark](https://flatpark.org) package definition lives in [packaging/flatpark/](packaging/flatpark/README.md).
 
 ## Connecting an Account
 

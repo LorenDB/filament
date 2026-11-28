@@ -1,10 +1,8 @@
-# SDK build
+# Flatpak build and distribution
 
-This builds Filament Mail inside the Freedesktop 26.08 SDK. The resulting binary links that runtime's OpenSSL (`libssl.so.3`), not the host's. A binary built with `cargo` on the host will not run in the sandbox.
+This builds Filament Mail inside the Freedesktop 26.08 SDK so the binary links that runtime's libraries (`libssl.so.3`, `libxcb`, `libxkbcommon`), not the host's. A binary built with `cargo` on the host will not run in the sandbox.
 
-FlatPark does not compile this manifest. It downloads the tarball from `make-tarball.sh`. The package that gets submitted is `packaging/flatpark/`.
-
-## One-time setup
+## One-time local build setup
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -20,7 +18,7 @@ flatpak install -y --user flathub \
 
 GPUI's build script runs bindgen, so the manifest also pulls in the LLVM 23 SDK extension and points `LIBCLANG_PATH` at it.
 
-## Build and install
+## Build and install locally
 
 ```bash
 packaging/flatpak/build.sh --install
@@ -29,18 +27,51 @@ flatpak run dev.lorendb.FilamentMail
 
 `build.sh` copies the source into `packaging/flatpak/stage` (gitignored) without `target/` or `.git`, then runs `flatpak-builder`. There is no network during the build. Dependencies come from `cargo-sources.json`.
 
-## Release tarball
+## Automated releases (`.flatpakref` + GitHub Pages OSTree repo)
+
+A `.flatpakref` file is a small pointer to an HTTP(S) OSTree repository rather than a self-contained binary. Because GitHub Releases only serves flat files, `.github/workflows/release-flatpak.yml` splits hosting cleanly:
+
+- **OSTree repository:** Deployed to GitHub Pages at `https://lorendb.github.io/filamentmail/repo/` (using `actions/deploy-pages`, so no binary blobs are committed to git).
+- **`.flatpakref` installer:** Generated with the repository URL, Flathub `RuntimeRepo`, and base64 GPG public key, published on GitHub Pages, and attached to the GitHub Release as `dev.lorendb.FilamentMail.flatpakref`.
+
+When you push a tag `vX.Y.Z` matching the `version` in `Cargo.toml`:
+
+1. The workflow builds the app inside `org.freedesktop.Sdk//26.08` (`FLATPAK_SYSTEM=1 packaging/flatpak/build.sh`).
+2. `packaging/flatpak/make-repo.sh` pulls the previous `stable` commit(s) from GitHub Pages (if present) so `flatpak update` keeps commit history and generates static deltas, exports and GPG-signs the new commit, prunes older history (`--prune-depth=2`), and writes `dev.lorendb.FilamentMail.flatpakref`, `filamentmail.flatpakrepo`, and `index.html`.
+3. `deploy-pages` publishes `packaging/flatpak/_site/` to GitHub Pages.
+4. `release` creates (or updates) the GitHub Release for `vX.Y.Z` with `dev.lorendb.FilamentMail.flatpakref` attached.
+
+Running the workflow manually (`workflow_dispatch`) builds and uploads `dev.lorendb.FilamentMail.flatpakref` as a workflow artifact without publishing to Pages or creating a release.
+
+### One-time GitHub repository setup
+
+1. **Enable GitHub Pages:** In the repository **Settings → Pages**, set **Source** to **GitHub Actions**.
+2. **Create a dedicated GPG signing key** (no passphrase is simplest for CI; if you set one, also add `FLATPAK_GPG_PASSPHRASE`):
+
+   ```bash
+   gpg --batch --passphrase '' --quick-generate-key \
+     "Filament Mail Flatpak Signing Key <noreply@lorendb.dev>" rsa4096 sign never
+   ```
+
+3. **Export the private key** (replace `<FINGERPRINT>` with the fingerprint printed above):
+
+   ```bash
+   gpg --armor --export-secret-keys <FINGERPRINT>
+   ```
+
+4. **Add the GitHub Actions secret:** In **Settings → Secrets and variables → Actions**, create a repository secret named `FLATPAK_GPG_PRIVATE_KEY` containing the entire `-----BEGIN PGP PRIVATE KEY BLOCK-----` … `-----END PGP PRIVATE KEY BLOCK-----` output. If your key has a passphrase, also add `FLATPAK_GPG_PASSPHRASE`.
+5. Keep a secure backup of the GPG private key. Rotating keys later requires users to reinstall from a new `.flatpakref`.
+
+### Testing repo export locally
+
+After running `packaging/flatpak/build.sh`, you can generate the static site locally and test installing from a local HTTP server:
 
 ```bash
-packaging/flatpak/build.sh
-packaging/flatpak/make-tarball.sh
+PAGES_URL=http://127.0.0.1:8765 packaging/flatpak/make-repo.sh
+python3 -m http.server -d packaging/flatpak/_site 8765
 ```
 
-The file is `dist/filamentmail-<version>-linux-x86_64.tar.gz` with a single top-level directory `filamentmail/` containing `filament-app`. Tag the same version and upload that asset to the GitHub release. The filename has to stay `filamentmail-<version>-linux-x86_64.tar.gz` so `packaging/flatpark/resolve-update.sh` can see it.
-
-`.github/workflows/release-linux.yml` does this on GitHub-hosted runners. Push a tag `vX.Y.Z` that matches the `version` in `Cargo.toml`, and the workflow builds the tarball, attaches it to that GitHub release, and notifies FlatPark. The notification does nothing until the app is listed, and it is allowed to fail. Running the workflow by hand uploads the tarball as an artifact and does not publish a release.
-
-The runner installs the SDK system-wide and calls `FLATPAK_SYSTEM=1 packaging/flatpak/build.sh`. A local build leaves that variable unset and uses your per-user Flatpak install.
+Pass `GPG_SIGN=<fingerprint>` to test a signed `.flatpakref` end-to-end with `flatpak install --user http://127.0.0.1:8765/dev.lorendb.FilamentMail.flatpakref`. Without `GPG_SIGN`, the local export is unsigned.
 
 ## After Cargo.lock changes
 

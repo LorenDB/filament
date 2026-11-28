@@ -27,7 +27,6 @@
       <li>Attachments saved into the app's own Downloads folder</li>
     </ul>
     <p>Mail, the database, and settings stay inside the Flatpak sandbox. Account passwords are the exception: they are stored in the desktop keyring (Secret Service or KWallet).</p>
-    <p>This package installs the official Linux build of Filament Mail and runs that binary unmodified.</p>
   </description>
   <releases>
     <release version="0.1.0" date="2026-11-26">

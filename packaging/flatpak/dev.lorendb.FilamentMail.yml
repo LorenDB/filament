@@ -1,8 +1,7 @@
 # Builds Filament Mail inside org.freedesktop.Sdk//26.08 so the binary links
 # the runtime's libraries (libssl.so.3, libxcb, libxkbcommon), not the host's.
-# FlatPark does not accept this manifest: it installs the tarball produced by
-# packaging/flatpak/make-tarball.sh. See packaging/flatpark/.
 id: dev.lorendb.FilamentMail
+default-branch: stable
 runtime: org.freedesktop.Platform
 runtime-version: "26.08"
 sdk: org.freedesktop.Sdk

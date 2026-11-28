@@ -30,10 +30,9 @@ tar -C "$root" \
   --exclude ./.flatpak-builder \
   --exclude ./packaging/flatpak/stage \
   --exclude ./packaging/flatpak/_build \
+  --exclude ./packaging/flatpak/_site \
   --exclude ./packaging/flatpak/repo \
   --exclude ./packaging/flatpak/cargo-sources.json \
-  --exclude ./packaging/flatpark/_local \
-  --exclude ./dist \
   -cf - . | tar -C "$stage" -xf -
 
 # GitHub Actions has no per-user Flatpak session. FLATPAK_SYSTEM=1 uses the

@@ -49,7 +49,7 @@ Keep `mail-core` free of GPUI and `filament-ui` free of mail logic.
 
 - Flatpak builds run inside the Freedesktop 26.08 SDK (`packaging/flatpak/build.sh`); a host `cargo` binary will not run in the sandbox. The SDK ships Rust 1.98, so don't require newer compiler features for shipped builds.
 - After changing `Cargo.lock`, run `packaging/flatpak/update-cargo-sources.sh` and commit `cargo-sources.json` and `cargo-sources.stamp`.
-- Release tag `vX.Y.Z` must match the root `Cargo.toml` version. `.github/workflows/release-linux.yml` builds `filamentmail-<version>-linux-x86_64.tar.gz`; keep that name for FlatPark.
+- Release tag `vX.Y.Z` must match the root `Cargo.toml` version. `.github/workflows/release-flatpak.yml` builds the Flatpak inside the SDK, publishes the signed OSTree repository to GitHub Pages, and attaches `dev.lorendb.FilamentMail.flatpakref` to the GitHub release.
 
 ## Committing
 
