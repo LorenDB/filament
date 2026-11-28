@@ -29,7 +29,7 @@
     <p>Mail, the database, and settings stay inside the Flatpak sandbox. Account passwords are the exception: they are stored in the desktop keyring (Secret Service or KWallet).</p>
   </description>
   <releases>
-    <release version="0.1.0" date="2026-11-26">
+    <release version="0.1.0" date="2026-11-28">
       <description>
         <p>First release of Filament Mail.</p>
       </description>
