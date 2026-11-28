@@ -15,11 +15,11 @@ pub mod sync_state;
 pub mod ui_state;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
-pub use mime::{is_synthetic_plain_html, markdown_to_simple_html};
+pub use mime::{ParsedAttachment, is_synthetic_plain_html, markdown_to_simple_html};
 pub use model::{
     Account, AccountStatus, Address, Attachment, BodyBlock, FilterMode, Folder, FolderRole,
     FolderSelection, MailStore, MailboxInfo, Message, MessageCopy, ProviderKind, Thread,
-    format_list_timestamp, format_message_timestamp,
+    format_list_timestamp, format_message_timestamp, human_size_bytes,
 };
 pub use imap_worker::{EventSink, ImapCommand, ImapWorker, WorkerEvent};
 pub use inbox_watch::InboxWatcher;

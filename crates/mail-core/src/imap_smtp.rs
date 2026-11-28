@@ -1284,26 +1284,131 @@ pub fn append_message(
     Ok(appended.uid_validity.zip(uid))
 }
 
-fn guess_content_type(path: &std::path::Path) -> ContentType {
+/// Guesses a MIME media type string for a local file path based on extension.
+pub fn guess_mime_type(path: &std::path::Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let mime_str = match ext.as_str() {
+    match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
         "pdf" => "application/pdf",
-        "txt" | "md" | "rs" | "toml" | "patch" | "diff" => "text/plain; charset=utf-8",
+        "txt" | "md" | "rs" | "toml" | "patch" | "diff" | "log" | "sh" | "py" | "c" | "h"
+        | "cpp" | "hpp" | "go" | "java" | "rb" => "text/plain; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "ics" => "text/calendar; charset=utf-8",
+        "vcf" => "text/vcard; charset=utf-8",
+        "xml" => "application/xml",
         "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "js" | "mjs" | "ts" => "text/javascript; charset=utf-8",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
         "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "7z" => "application/x-7z-compressed",
+        "zst" => "application/zstd",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
         "eml" => "message/rfc822",
         _ => "application/octet-stream",
-    };
-    ContentType::parse(mime_str).unwrap_or(ContentType::TEXT_PLAIN)
+    }
+}
+
+fn guess_content_type(path: &std::path::Path) -> ContentType {
+    ContentType::parse(guess_mime_type(path)).unwrap_or(ContentType::TEXT_PLAIN)
+}
+
+/// Reads local file paths into [`crate::mime::ParsedAttachment`]s for storing in
+/// local Sent / Draft records.
+pub fn read_attachments_from_paths(
+    paths: &[std::path::PathBuf],
+) -> anyhow::Result<Vec<crate::mime::ParsedAttachment>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading attachment {}", path.display()))?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let mime_type = guess_mime_type(path)
+            .split(';')
+            .next()
+            .unwrap_or("application/octet-stream")
+            .trim()
+            .to_string();
+        let size_bytes = bytes.len() as u64;
+        out.push(crate::mime::ParsedAttachment {
+            meta: crate::model::Attachment {
+                filename,
+                mime_type,
+                size_bytes,
+                content_id: None,
+                inline: false,
+            },
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds lightweight attachment metadata from local file paths without reading
+/// file contents into memory (used for optimistic UI and demo mode).
+pub fn attachment_meta_from_paths(paths: &[std::path::PathBuf]) -> Vec<crate::model::Attachment> {
+    paths
+        .iter()
+        .map(|path| {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let mime_type = guess_mime_type(path)
+                .split(';')
+                .next()
+                .unwrap_or("application/octet-stream")
+                .trim()
+                .to_string();
+            let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            crate::model::Attachment {
+                filename,
+                mime_type,
+                size_bytes,
+                content_id: None,
+                inline: false,
+            }
+        })
+        .collect()
 }
 
 /// A message accepted by the SMTP server.
@@ -1914,6 +2019,42 @@ mod tests {
 
         let blank = build_outgoing_message(&account(Some("  ")), &d, "id3@example.com").unwrap();
         assert_eq!(blank.headers().get_raw("From"), Some("me@example.com"));
+    }
+
+    #[test]
+    fn outgoing_attachments_round_trip_through_mime_parser() {
+        let dir = std::env::temp_dir().join(format!("filament-att-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("summary.pdf");
+        let csv = dir.join("metrics.csv");
+        std::fs::write(&pdf, b"%PDF-1.4\x00\x01\x02binary").unwrap();
+        std::fs::write(&csv, b"a,b\n1,2\n").unwrap();
+
+        let mut d = draft();
+        d.body_text = String::new();
+        d.attachments = vec![pdf.clone(), csv.clone()];
+        let msg = build_outgoing_message(&account(None), &d, "att-rt@example.com").unwrap();
+        let raw = msg.formatted();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let parsed = parse_rfc822(&raw, "me", FolderRole::Sent, "Sent", 1, false, false);
+        assert_eq!(parsed.attachments.len(), 2);
+        assert_eq!(parsed.attachments[0].meta.filename, "summary.pdf");
+        assert_eq!(parsed.attachments[0].meta.mime_type, "application/pdf");
+        assert_eq!(parsed.attachments[0].bytes, b"%PDF-1.4\x00\x01\x02binary");
+        assert_eq!(parsed.attachments[1].meta.filename, "metrics.csv");
+        assert_eq!(parsed.attachments[1].meta.mime_type, "text/csv");
+        assert_eq!(parsed.attachments[1].bytes, b"a,b\n1,2\n");
+    }
+
+    #[test]
+    fn guess_mime_type_covers_common_extensions() {
+        assert_eq!(guess_mime_type(std::path::Path::new("a.docx")), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        assert_eq!(guess_mime_type(std::path::Path::new("a.SVG")), "image/svg+xml");
+        assert_eq!(guess_mime_type(std::path::Path::new("a.csv")), "text/csv; charset=utf-8");
+        assert_eq!(guess_mime_type(std::path::Path::new("a.mp4")), "video/mp4");
+        assert_eq!(guess_mime_type(std::path::Path::new("a.unknownext")), "application/octet-stream");
     }
 
     #[test]

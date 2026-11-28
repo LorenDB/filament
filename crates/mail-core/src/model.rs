@@ -344,17 +344,21 @@ pub struct Attachment {
     pub inline: bool,
 }
 
+pub fn human_size_bytes(size_bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if size_bytes >= MB {
+        format!("{:.1} MB", size_bytes as f64 / MB as f64)
+    } else if size_bytes >= KB {
+        format!("{} KB", (size_bytes + KB - 1) / KB)
+    } else {
+        format!("{} B", size_bytes)
+    }
+}
+
 impl Attachment {
     pub fn human_size(&self) -> String {
-        const KB: u64 = 1024;
-        const MB: u64 = 1024 * 1024;
-        if self.size_bytes >= MB {
-            format!("{:.1} MB", self.size_bytes as f64 / MB as f64)
-        } else if self.size_bytes >= KB {
-            format!("{} KB", (self.size_bytes + KB - 1) / KB)
-        } else {
-            format!("{} B", self.size_bytes)
-        }
+        human_size_bytes(self.size_bytes)
     }
 }
 
@@ -441,13 +445,16 @@ impl Message {
         self.from.is_any_of(emails)
     }
 
-    /// Attachments to offer as chips: inline parts the HTML body references
-    /// via `cid:` are rendered in place, so they are hidden here.
-    pub fn visible_attachments(&self) -> Vec<&Attachment> {
+    /// Attachments to offer as chips alongside their original `part_index` in
+    /// `self.attachments` (matching `attachment_parts.part_index` in the DB):
+    /// inline parts the HTML body references via `cid:` are rendered in place,
+    /// so they are hidden here.
+    pub fn visible_attachments_indexed(&self) -> Vec<(usize, &Attachment)> {
         let html_lower = self.raw_html.as_deref().map(str::to_ascii_lowercase);
         self.attachments
             .iter()
-            .filter(|att| {
+            .enumerate()
+            .filter(|(_, att)| {
                 let (Some(html), Some(cid)) = (html_lower.as_deref(), att.content_id.as_deref())
                 else {
                     return true;
@@ -455,6 +462,15 @@ impl Message {
                 let cid = cid.trim().trim_matches(|c| c == '<' || c == '>');
                 cid.is_empty() || !html.contains(&format!("cid:{}", cid.to_ascii_lowercase()))
             })
+            .collect()
+    }
+
+    /// Attachments to offer as chips: inline parts the HTML body references
+    /// via `cid:` are rendered in place, so they are hidden here.
+    pub fn visible_attachments(&self) -> Vec<&Attachment> {
+        self.visible_attachments_indexed()
+            .into_iter()
+            .map(|(_, att)| att)
             .collect()
     }
 
@@ -612,6 +628,20 @@ impl Thread {
 
     pub fn has_remote_images(&self) -> bool {
         self.messages.iter().any(|m| m.has_remote_images)
+    }
+
+    /// Whether any message in this thread has at least one visible attachment.
+    pub fn has_attachments(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| !m.visible_attachments_indexed().is_empty())
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|m| m.visible_attachments_indexed().len())
+            .sum()
     }
 
     pub fn combined_raw_html(&self) -> Option<String> {
@@ -951,6 +981,9 @@ impl MailStore {
                 let in_snippet = thread.snippet.to_lowercase().contains(&q);
                 let in_messages = thread.messages.iter().any(|m| {
                     m.from.display_full().to_lowercase().contains(&q)
+                        || m.attachments
+                            .iter()
+                            .any(|a| a.filename.to_lowercase().contains(&q))
                         || m.body_blocks.iter().any(|block| match block {
                             BodyBlock::Heading(s)
                             | BodyBlock::Paragraph(s)
@@ -1095,8 +1128,17 @@ impl MailStore {
     }
 
     pub fn append_reply(&mut self, thread_id: &str, body_text: &str) -> Option<String> {
+        self.append_reply_with_attachments(thread_id, body_text, Vec::new())
+    }
+
+    pub fn append_reply_with_attachments(
+        &mut self,
+        thread_id: &str,
+        body_text: &str,
+        attachments: Vec<Attachment>,
+    ) -> Option<String> {
         let trimmed = body_text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
             return None;
         }
 
@@ -1114,7 +1156,19 @@ impl MailStore {
 
         self.next_id += 1;
         let msg_id = format!("msg-{}", self.next_id);
-        let snippet = trimmed.lines().next().unwrap_or(trimmed).to_string();
+        let snippet = if trimmed.is_empty() {
+            attachment_fallback_snippet(&attachments)
+        } else {
+            trimmed.lines().next().unwrap_or(trimmed).to_string()
+        };
+        let body_blocks = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed
+                .split("\n\n")
+                .map(|p| BodyBlock::Paragraph(p.trim().to_string()))
+                .collect()
+        };
 
         let thread = &mut self.threads[thread_idx];
         thread.unread = false;
@@ -1128,10 +1182,8 @@ impl MailStore {
             subject,
             snippet: thread.snippet.clone(),
             timestamp: "just now".to_string(),
-            body_blocks: trimmed
-                .split("\n\n")
-                .map(|p| BodyBlock::Paragraph(p.trim().to_string()))
-                .collect(),
+            body_blocks,
+            attachments,
             folder: FolderRole::Sent,
             ..Default::default()
         });
@@ -1146,9 +1198,20 @@ impl MailStore {
         subject: &str,
         body_text: &str,
     ) -> Option<String> {
+        self.create_sent_thread_with_attachments(account_id, to_raw, subject, body_text, Vec::new())
+    }
+
+    pub fn create_sent_thread_with_attachments(
+        &mut self,
+        account_id: &str,
+        to_raw: &str,
+        subject: &str,
+        body_text: &str,
+        attachments: Vec<Attachment>,
+    ) -> Option<String> {
         let to_raw = to_raw.trim();
         let body_trimmed = body_text.trim();
-        if to_raw.is_empty() || body_trimmed.is_empty() {
+        if to_raw.is_empty() || (body_trimmed.is_empty() && attachments.is_empty()) {
             return None;
         }
 
@@ -1172,11 +1235,23 @@ impl MailStore {
         } else {
             subject.trim().to_string()
         };
-        let snippet = body_trimmed
-            .lines()
-            .next()
-            .unwrap_or(body_trimmed)
-            .to_string();
+        let snippet = if body_trimmed.is_empty() {
+            attachment_fallback_snippet(&attachments)
+        } else {
+            body_trimmed
+                .lines()
+                .next()
+                .unwrap_or(body_trimmed)
+                .to_string()
+        };
+        let body_blocks = if body_trimmed.is_empty() {
+            Vec::new()
+        } else {
+            body_trimmed
+                .split("\n\n")
+                .map(|p| BodyBlock::Paragraph(p.trim().to_string()))
+                .collect()
+        };
 
         self.threads.insert(
             0,
@@ -1197,10 +1272,8 @@ impl MailStore {
                     subject: subj,
                     snippet,
                     timestamp: "just now".to_string(),
-                    body_blocks: body_trimmed
-                        .split("\n\n")
-                        .map(|p| BodyBlock::Paragraph(p.trim().to_string()))
-                        .collect(),
+                    body_blocks,
+                    attachments,
                     folder: FolderRole::Sent,
                     ..Default::default()
                 }],
@@ -1208,6 +1281,14 @@ impl MailStore {
         );
 
         Some(thread_id)
+    }
+}
+
+fn attachment_fallback_snippet(attachments: &[Attachment]) -> String {
+    match attachments {
+        [] => String::new(),
+        [one] => format!("Attached: {}", one.filename),
+        many => format!("Attached {} files", many.len()),
     }
 }
 
@@ -1609,9 +1690,45 @@ mod tests {
             .map(|a| a.filename.as_str())
             .collect();
         assert_eq!(names, vec!["unused.png", "report.pdf"]);
+        let indexed: Vec<(usize, &str)> = m
+            .visible_attachments_indexed()
+            .iter()
+            .map(|(idx, a)| (*idx, a.filename.as_str()))
+            .collect();
+        assert_eq!(indexed, vec![(1, "unused.png"), (2, "report.pdf")]);
+
+        let t = thread(vec![m.clone()]);
+        assert!(t.has_attachments());
+        assert_eq!(t.attachment_count(), 2);
 
         m.raw_html = None;
         assert_eq!(m.visible_attachments().len(), 3);
+    }
+
+    #[test]
+    fn attachment_only_reply_and_sent_thread_work_and_match_search() {
+        let inbox = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        let mut store = store_with(thread(vec![inbox]));
+        let pdf = Attachment {
+            filename: "budget-2026.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            size_bytes: 2048,
+            ..Default::default()
+        };
+        assert!(store.append_reply_with_attachments("acc::t", "", vec![pdf.clone()]).is_some());
+        assert_eq!(store.threads[0].snippet, "Attached: budget-2026.pdf");
+        assert!(store.threads[0].has_attachments());
+        assert_eq!(
+            store.filtered_threads(None, FolderRole::Inbox, FilterMode::All, "budget-2026"),
+            vec![0]
+        );
+
+        let sent_id = store
+            .create_sent_thread_with_attachments("acc", "bob@example.com", "Files", "  ", vec![pdf])
+            .expect("sent thread");
+        let sent = store.threads.iter().find(|t| t.id == sent_id).unwrap();
+        assert_eq!(sent.snippet, "Attached: budget-2026.pdf");
+        assert_eq!(sent.messages[0].attachments.len(), 1);
     }
 
     #[test]

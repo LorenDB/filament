@@ -18,11 +18,11 @@ use filament_ui::{
     fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, FocusHandle,
-    FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder, PathPromptOptions, Pixels,
-    Point, Render, ResizeEdge, ScrollHandle, ScrollStrategy, SharedString, Size,
-    UniformListScrollHandle, Window, WindowBounds, canvas, div, point, prelude::*, px, rgb,
-    uniform_list,
+    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, ExternalPaths,
+    FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder,
+    PathPromptOptions, Pixels, Point, Render, ResizeEdge, ScrollHandle, ScrollStrategy,
+    SharedString, Size, UniformListScrollHandle, Window, WindowBounds, canvas, div, point,
+    prelude::*, px, rgb, uniform_list,
 };
 use futures::StreamExt;
 use mail_core::autoconfig;
@@ -30,9 +30,9 @@ use mail_core::imap_smtp::{SentMessage, SyncReport};
 use mail_core::imap_worker::group_by_mailbox;
 use mail_core::{
     Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, EventSink,
-    FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, MailDb, MailStore,
-    InboxWatcher, MailboxInfo, Message, ProviderKind, SendDraft, WorkerEvent, imap_smtp,
-    WindowState, markdown_to_simple_html, mock, oauth, secrets,
+    FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, InboxWatcher, MailDb,
+    MailStore, MailboxInfo, Message, ProviderKind, SendDraft, WindowState, WorkerEvent,
+    human_size_bytes, imap_smtp, markdown_to_simple_html, mock, oauth, secrets,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -316,9 +316,19 @@ impl ComposeError {
     }
 }
 
+/// Total outgoing attachment size above which we show a soft warning
+/// (many providers cap messages at 25 MB, and base64 adds ~33% overhead).
+const ATTACHMENT_WARN_BYTES: u64 = 25 * 1024 * 1024;
+
 /// Checks a message before it goes to SMTP: someone to send to, addresses that
-/// parse, and a body.
-fn validate_compose(to: &str, cc: &str, bcc: &str, body: &str) -> Result<(), ComposeError> {
+/// parse, and either body text or at least one attachment.
+fn validate_compose(
+    to: &str,
+    cc: &str,
+    bcc: &str,
+    body: &str,
+    has_attachments: bool,
+) -> Result<(), ComposeError> {
     if to.trim().is_empty() {
         return Err(ComposeError::field(ComposeField::To, "Add at least one recipient."));
     }
@@ -347,10 +357,108 @@ fn validate_compose(to: &str, cc: &str, bcc: &str, body: &str) -> Result<(), Com
             }
         }
     }
-    if body.trim().is_empty() {
-        return Err(ComposeError::field(ComposeField::Body, "Write a message before sending."));
+    if body.trim().is_empty() && !has_attachments {
+        return Err(ComposeError::field(
+            ComposeField::Body,
+            "Write a message or attach a file before sending.",
+        ));
     }
     Ok(())
+}
+
+/// Checks that every outgoing attachment path still exists as a readable file.
+fn validate_attachment_paths(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment");
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(format!("\u{201c}{name}\u{201d} is not a regular file.")),
+            Err(err) => return Err(format!("Cannot read attachment \u{201c}{name}\u{201d}: {err}")),
+        }
+    }
+    Ok(())
+}
+
+/// Appends unique regular files from `paths` into `target`, returning
+/// `(added, duplicates, skipped_non_files, single_added_name)`.
+fn add_attachment_paths(
+    target: &mut Vec<PathBuf>,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> (usize, usize, usize, Option<String>) {
+    let mut added = 0usize;
+    let mut duplicates = 0usize;
+    let mut skipped_non_files = 0usize;
+    let mut first_name = None;
+    for path in paths {
+        if !path.is_file() {
+            skipped_non_files += 1;
+            continue;
+        }
+        if target.contains(&path) {
+            duplicates += 1;
+            continue;
+        }
+        if first_name.is_none() {
+            first_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+        }
+        target.push(path);
+        added += 1;
+    }
+    (added, duplicates, skipped_non_files, first_name)
+}
+
+fn summarize_added_attachments(
+    added: usize,
+    duplicates: usize,
+    skipped_non_files: usize,
+    first_name: Option<String>,
+) -> Option<(String, bool)> {
+    if added > 0 {
+        let base = if added == 1 {
+            format!("Attached {}", first_name.as_deref().unwrap_or("1 file"))
+        } else {
+            format!("Attached {added} files")
+        };
+        let suffix = if skipped_non_files > 0 {
+            format!(
+                " (skipped {} non-file{})",
+                skipped_non_files,
+                if skipped_non_files == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
+        Some((format!("{base}{suffix}"), false))
+    } else if skipped_non_files > 0 {
+        Some((
+            "Only files can be attached (folders were skipped)".to_string(),
+            true,
+        ))
+    } else if duplicates > 0 {
+        Some((
+            if duplicates == 1 {
+                "File is already attached".to_string()
+            } else {
+                "Those files are already attached".to_string()
+            },
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
+fn total_attachment_bytes(paths: &[PathBuf]) -> u64 {
+    paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum()
 }
 
 /// "1 thread", "6 threads".
@@ -441,6 +549,11 @@ pub struct MailApp {
     selected_thread_id: Option<String>,
     active_input: ActiveInput,
     quick_reply_draft: TextBuffer,
+    quick_reply_attachments: Vec<PathBuf>,
+    /// Per-thread quick-reply text and attachments saved when switching threads,
+    /// so drafts aren't lost and files attached to one conversation never leak
+    /// into another.
+    quick_reply_stashes: HashMap<String, (TextBuffer, Vec<PathBuf>)>,
     palette_open: bool,
     palette_query: TextBuffer,
     palette_index: usize,
@@ -586,6 +699,7 @@ enum SendOrigin {
         thread_id: String,
         thread_key: Option<String>,
         body: String,
+        attachments: Vec<PathBuf>,
     },
 }
 
@@ -814,6 +928,8 @@ impl MailApp {
                 ActiveInput::None
             },
             quick_reply_draft: TextBuffer::new(),
+            quick_reply_attachments: Vec::new(),
+            quick_reply_stashes: HashMap::new(),
             palette_open: false,
             palette_query: TextBuffer::new(),
             palette_index: 0,
@@ -1378,7 +1494,37 @@ impl MailApp {
         self.store.threads.iter().position(|t| t.id == id)
     }
 
+    fn stash_quick_reply(&mut self) {
+        let Some(prev_id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        if self.quick_reply_draft.is_empty() && self.quick_reply_attachments.is_empty() {
+            self.quick_reply_stashes.remove(&prev_id);
+        } else {
+            let draft = std::mem::take(&mut self.quick_reply_draft);
+            let atts = std::mem::take(&mut self.quick_reply_attachments);
+            self.quick_reply_stashes.insert(prev_id, (draft, atts));
+        }
+    }
+
+    fn restore_quick_reply(&mut self, thread_id: &str) {
+        if let Some((draft, atts)) = self.quick_reply_stashes.remove(thread_id) {
+            self.quick_reply_draft = draft;
+            self.quick_reply_attachments = atts;
+        } else {
+            self.quick_reply_draft.clear();
+            self.quick_reply_attachments.clear();
+        }
+    }
+
     fn select_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
+            self.stash_quick_reply();
+            self.restore_quick_reply(&thread_id);
+            if self.active_input == ActiveInput::QuickReply {
+                self.active_input = ActiveInput::None;
+            }
+        }
         let was_unread = self
             .store
             .threads
@@ -1413,6 +1559,7 @@ impl MailApp {
     }
 
     fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
+        self.stash_quick_reply();
         self.selected_thread_id = None;
         self.allow_remote_images_once = false;
         self.collapsed_messages.clear();
@@ -2628,7 +2775,12 @@ impl MailApp {
             return;
         };
         let body = self.quick_reply_draft.as_str().trim().to_string();
-        if body.is_empty() {
+        if body.is_empty() && self.quick_reply_attachments.is_empty() {
+            return;
+        }
+        if let Err(err) = validate_attachment_paths(&self.quick_reply_attachments) {
+            self.set_error(format!("Reply NOT sent: {err}"));
+            cx.notify();
             return;
         }
 
@@ -2649,13 +2801,22 @@ impl MailApp {
             (t.account_id.clone(), recipient, subj, in_reply_to, references, thread_key)
         });
 
+        let attachments = self.quick_reply_attachments.clone();
+        let att_metas = imap_smtp::attachment_meta_from_paths(&attachments);
+
         // Optimistic: the reply shows in the thread right away; if SMTP
         // fails, the store is reloaded from the DB (dropping it) and the
-        // text is restored.
-        if self.store.append_reply(&id, &body).is_none() {
+        // text and attachments are restored.
+        if self
+            .store
+            .append_reply_with_attachments(&id, &body, att_metas)
+            .is_none()
+        {
             return;
         }
         self.quick_reply_draft.clear();
+        self.quick_reply_attachments.clear();
+        self.quick_reply_stashes.remove(&id);
         self.active_input = ActiveInput::None;
 
         if self.demo_mode {
@@ -2690,7 +2851,7 @@ impl MailApp {
                 subject,
                 body_text: body.clone(),
                 body_html: None,
-                attachments: Vec::new(),
+                attachments: attachments.clone(),
                 references,
                 in_reply_to,
             };
@@ -2698,11 +2859,13 @@ impl MailApp {
                 thread_id: id,
                 thread_key,
                 body,
+                attachments,
             };
             self.spawn_smtp_send(cfg, draft, origin, cx);
         } else {
             self.reload_store_from_db(cx);
             self.quick_reply_draft.set_text(body);
+            self.quick_reply_attachments = attachments;
             self.focus_quick_reply(cx);
             self.set_error("Reply NOT sent: no recipient or account found for this conversation");
         }
@@ -2712,6 +2875,80 @@ impl MailApp {
         self.active_input = ActiveInput::QuickReply;
         self.reply_scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    fn attach_paths_to_quick_reply(
+        &mut self,
+        paths: Vec<PathBuf>,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_thread_id.is_none() {
+            return;
+        }
+        let (added, duplicates, skipped, first_name) =
+            add_attachment_paths(&mut self.quick_reply_attachments, paths);
+        if let Some((msg, is_err)) =
+            summarize_added_attachments(added, duplicates, skipped, first_name)
+        {
+            if is_err {
+                self.set_error(msg);
+            } else {
+                self.set_status(msg);
+            }
+        }
+        if focus && (added > 0 || !self.quick_reply_attachments.is_empty()) {
+            self.active_input = ActiveInput::QuickReply;
+            self.reply_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn attach_paths_to_compose(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (added, duplicates, skipped, first_name) =
+            add_attachment_paths(&mut self.compose_attachments, paths);
+        if added > 0
+            && self
+                .compose_error
+                .as_ref()
+                .is_some_and(|e| e.field == Some(ComposeField::Body) || e.field.is_none())
+        {
+            self.compose_error = None;
+        }
+        if let Some((msg, is_err)) =
+            summarize_added_attachments(added, duplicates, skipped, first_name)
+        {
+            if is_err {
+                self.set_error(msg);
+            } else {
+                self.set_status(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn pick_quick_reply_attachments(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files to reply".into()),
+        });
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.attach_paths_to_quick_reply(paths, true, cx);
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_error(format!("Could not open file picker: {err}"));
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     fn open_compose(&mut self, cx: &mut Context<Self>) {
@@ -2855,6 +3092,7 @@ impl MailApp {
         } else {
             format!("Fwd: {}", t.subject)
         };
+        let mut forward_attachments = Vec::new();
         let mut quoted = String::from("\n\n---------- Forwarded message ----------\n");
         if let Some(last) = t.messages.last() {
             quoted.push_str(&format!(
@@ -2883,9 +3121,70 @@ impl MailApp {
                     BodyBlock::Divider => quoted.push_str("---\n"),
                 }
             }
+            forward_attachments = self.materialize_message_attachments(last);
         }
         let account_id = t.account_id.clone();
-        self.open_forward_draft(account_id, subj, quoted, Vec::new(), cx);
+        self.open_forward_draft(account_id, subj, quoted, forward_attachments, cx);
+    }
+
+    /// Reopens a saved draft message (including any cached attachments) in the
+    /// composer so the user can keep editing or send it.
+    fn open_draft_in_compose(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        let Some((account_id, msg)) = self
+            .store
+            .threads
+            .iter()
+            .find_map(|t| {
+                t.messages
+                    .iter()
+                    .find(|m| m.id == msg_id)
+                    .map(|m| (t.account_id.clone(), m.clone()))
+            })
+        else {
+            return;
+        };
+        let to_text = msg
+            .to
+            .iter()
+            .map(Address::display_full)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cc_text = msg
+            .cc
+            .iter()
+            .map(Address::display_full)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let subject = if msg.subject == "(no subject)" {
+            String::new()
+        } else {
+            msg.subject.clone()
+        };
+        let body = Self::plain_text_of_message(&msg);
+        let attachments = self.materialize_message_attachments(&msg);
+
+        self.palette_open = false;
+        self.add_account_open = false;
+        self.close_settings();
+        self.compose_open = true;
+        self.compose_account_id = account_id;
+        self.compose_to.set_text(to_text);
+        self.compose_cc.set_text(cc_text);
+        self.compose_show_cc = !self.compose_cc.is_empty();
+        self.compose_bcc.clear();
+        self.compose_show_bcc = false;
+        self.compose_subject.set_text(subject);
+        self.compose_body = TextBuffer::from_text(body);
+        self.compose_attachments = attachments;
+        self.compose_in_reply_to = msg.in_reply_to;
+        self.compose_references = msg.references;
+        self.mark_compose_baseline();
+        self.active_input = if self.compose_to.is_empty() {
+            ActiveInput::ComposeTo
+        } else {
+            ActiveInput::ComposeBody
+        };
+        cx.notify();
     }
 
     /// Opens compose as a new forward: no recipients, no reply headers.
@@ -3088,17 +3387,19 @@ impl MailApp {
             multiple: true,
             prompt: Some("Attach files to email".into()),
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
                 let _ = this.update(cx, |app, cx| {
-                    for p in paths {
-                        if !app.compose_attachments.contains(&p) {
-                            app.compose_attachments.push(p);
-                        }
-                    }
+                    app.attach_paths_to_compose(paths, cx);
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_error(format!("Could not open file picker: {err}"));
                     cx.notify();
                 });
             }
+            _ => {}
         })
         .detach();
     }
@@ -3122,6 +3423,12 @@ impl MailApp {
             .collect();
         let subj = self.compose_subject.as_str().trim().to_string();
         let body = self.compose_body.as_str().to_string();
+        let draft_attachments: Vec<mail_core::ParsedAttachment> = self
+            .compose_attachments
+            .iter()
+            .filter_map(|p| imap_smtp::read_attachments_from_paths(std::slice::from_ref(p)).ok())
+            .flatten()
+            .collect();
 
         if !self.demo_mode
             && let Some(db) = &mut self.db
@@ -3131,13 +3438,14 @@ impl MailApp {
                 .account_by_id(&self.compose_account_id)
                 .map(|a| Address::new(a.label.clone(), a.email.clone()))
                 .unwrap_or_else(|| Address::from_email("me@local"));
-            let _ = db.record_local_draft(
+            let _ = db.record_local_draft_with_attachments(
                 &self.compose_account_id,
                 from_addr,
                 to_list,
                 cc_list,
                 &subj,
                 &body,
+                draft_attachments,
             );
             if let Ok(threads) = db.load_threads() {
                 self.store.threads = threads;
@@ -3164,7 +3472,13 @@ impl MailApp {
         let body = self.compose_body.as_str().trim().to_string();
 
         self.compose_discard_prompt = false;
-        if let Err(err) = validate_compose(&to_raw, &cc_raw, &bcc_raw, &body) {
+        if let Err(err) = validate_compose(
+            &to_raw,
+            &cc_raw,
+            &bcc_raw,
+            &body,
+            !self.compose_attachments.is_empty(),
+        ) {
             match err.field {
                 Some(ComposeField::To) => self.active_input = ActiveInput::ComposeTo,
                 Some(ComposeField::Cc) => {
@@ -3179,6 +3493,14 @@ impl MailApp {
                 None => {}
             }
             self.compose_error = Some(err);
+            cx.notify();
+            return;
+        }
+        if let Err(err) = validate_attachment_paths(&self.compose_attachments) {
+            self.compose_error = Some(ComposeError {
+                field: None,
+                message: err,
+            });
             cx.notify();
             return;
         }
@@ -3202,10 +3524,14 @@ impl MailApp {
         };
 
         if self.demo_mode {
-            if let Some(thread_id) =
-                self.store
-                    .create_sent_thread(&account_id, &to_raw, &subj, &body)
-            {
+            let att_metas = imap_smtp::attachment_meta_from_paths(&snapshot.attachments);
+            if let Some(thread_id) = self.store.create_sent_thread_with_attachments(
+                &account_id,
+                &to_raw,
+                &subj,
+                &body,
+                att_metas,
+            ) {
                 self.clear_compose();
                 if self.folder_selection == FolderSelection::Role(FolderRole::Sent) {
                     self.selected_thread_id = Some(thread_id);
@@ -3371,13 +3697,20 @@ impl MailApp {
                         }
                     }
                     SendOrigin::QuickReply {
-                        thread_id, body, ..
+                        thread_id,
+                        body,
+                        attachments,
+                        ..
                     } => {
                         self.reload_store_from_db(cx);
                         let same_thread =
                             self.selected_thread_id.as_deref() == Some(thread_id.as_str());
-                        if same_thread && self.quick_reply_draft.is_empty() {
+                        if same_thread
+                            && self.quick_reply_draft.is_empty()
+                            && self.quick_reply_attachments.is_empty()
+                        {
                             self.quick_reply_draft.set_text(body);
+                            self.quick_reply_attachments = attachments;
                             self.active_input = ActiveInput::QuickReply;
                             self.reply_scroll.scroll_to_bottom();
                             format!("Reply NOT sent via {label}: {err} · draft restored")
@@ -3405,8 +3738,24 @@ impl MailApp {
             cfg.email.clone(),
         );
         let to: Vec<Address> = draft.to.iter().map(|e| Address::from_email(e.clone())).collect();
+        let sent_attachments = if draft.attachments.is_empty() {
+            Vec::new()
+        } else {
+            mail_core::mime::parse_rfc822(
+                &sent.raw,
+                &cfg.id,
+                FolderRole::Sent,
+                "",
+                0,
+                false,
+                false,
+            )
+            .attachments
+        };
+        let att_metas: Vec<mail_core::Attachment> =
+            sent_attachments.iter().map(|a| a.meta.clone()).collect();
         let local_row_id = self.db.as_mut().and_then(|db| {
-            db.record_local_sent(
+            db.record_local_sent_with_attachments(
                 &cfg.id,
                 from,
                 to,
@@ -3414,21 +3763,43 @@ impl MailApp {
                 &draft.body_text,
                 thread_key.as_deref(),
                 Some(&sent.message_id),
+                sent_attachments,
             )
             .ok()
         });
 
-        if let SendOrigin::Compose(_) = &origin
-            && let Some(thread_id) = self.store.create_sent_thread(
-                &cfg.id,
-                &draft.to.join(", "),
-                &draft.subject,
-                &draft.body_text,
-            )
-            && self.folder_selection == FolderSelection::Role(FolderRole::Sent)
-        {
-            self.selected_thread_id = Some(thread_id);
-            self.sync_braille_state(cx);
+        match &origin {
+            SendOrigin::Compose(_) => {
+                if let Some(thread_id) = self.store.create_sent_thread_with_attachments(
+                    &cfg.id,
+                    &draft.to.join(", "),
+                    &draft.subject,
+                    &draft.body_text,
+                    att_metas,
+                ) {
+                    if let Some(row_id) = &local_row_id
+                        && let Some(thread) =
+                            self.store.threads.iter_mut().find(|t| t.id == thread_id)
+                        && let Some(msg) = thread.messages.last_mut()
+                    {
+                        msg.id = row_id.clone();
+                    }
+                    if self.folder_selection == FolderSelection::Role(FolderRole::Sent) {
+                        self.selected_thread_id = Some(thread_id);
+                        self.sync_braille_state(cx);
+                    }
+                }
+            }
+            SendOrigin::QuickReply { thread_id, .. } => {
+                if let Some(row_id) = &local_row_id
+                    && let Some(thread) =
+                        self.store.threads.iter_mut().find(|t| t.id == *thread_id)
+                    && let Some(msg) = thread.messages.last_mut()
+                    && msg.imap_uid.is_none()
+                {
+                    msg.id = row_id.clone();
+                }
+            }
         }
 
         if !cfg.server_saves_sent_copy() {
@@ -3445,20 +3816,27 @@ impl MailApp {
     }
 
     /// Records a message that failed to send as a local draft so its text
-    /// survives. Returns whether that worked.
+    /// and attachments survive. Returns whether that worked.
     fn save_failed_send_as_draft(&mut self, cfg: &AccountConfig, draft: &SendDraft) -> bool {
         let Some(db) = &mut self.db else {
             return false;
         };
         let addrs = |list: &[String]| list.iter().map(|e| Address::from_email(e.clone())).collect();
+        let draft_attachments: Vec<mail_core::ParsedAttachment> = draft
+            .attachments
+            .iter()
+            .filter_map(|p| imap_smtp::read_attachments_from_paths(std::slice::from_ref(p)).ok())
+            .flatten()
+            .collect();
         let saved = db
-            .record_local_draft(
+            .record_local_draft_with_attachments(
                 &cfg.id,
                 Address::new(cfg.sender_name().unwrap_or(&cfg.label).to_string(), cfg.email.clone()),
                 addrs(&draft.to),
                 addrs(&draft.cc),
                 &draft.subject,
                 &draft.body_text,
+                draft_attachments,
             )
             .is_ok();
         if saved && let Ok(threads) = db.load_threads() {
@@ -6101,10 +6479,24 @@ impl MailApp {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_color(theme_copy.mute)
-                                            .text_size(px(11.0))
-                                            .whitespace_nowrap()
-                                            .child(provider_tag),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(thread.has_attachments(), |row| {
+                                                row.child(fl_icon(
+                                                    Icon::Paperclip,
+                                                    12.0,
+                                                    theme_copy.mute,
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_color(theme_copy.mute)
+                                                    .text_size(px(11.0))
+                                                    .whitespace_nowrap()
+                                                    .child(provider_tag),
+                                            ),
                                     ),
                             );
 
@@ -6239,10 +6631,21 @@ impl MailApp {
             )
             .child(
                 div()
-                    .text_color(theme.mute)
-                    .text_size(px(12.0))
-                    .whitespace_nowrap()
-                    .child(msg.timestamp.clone()),
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(!msg.visible_attachments_indexed().is_empty(), |row| {
+                        row.child(fl_icon(Icon::Paperclip, 12.0, theme.mute))
+                    })
+                    .child(
+                        div()
+                            .text_color(theme.mute)
+                            .text_size(px(12.0))
+                            .whitespace_nowrap()
+                            .child(msg.timestamp.clone()),
+                    ),
             );
         // Padding sits outside the rule so the next message's header starts
         // exactly at this child's bottom (used by the sticky-header math).
@@ -6341,6 +6744,22 @@ impl MailApp {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0));
+                if msg.folder == FolderRole::Drafts {
+                    let msg_id = msg.id.clone();
+                    actions = actions.child(
+                        fl_button(
+                            SharedString::from(format!("edit-draft-{}{id_suffix}", msg.id)),
+                            "Edit draft",
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .h(px(22.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_draft_in_compose(msg_id.clone(), cx);
+                        })),
+                    );
+                }
                 if collapsible {
                     let msg_id = msg.id.clone();
                     actions = actions.child(
@@ -6544,35 +6963,79 @@ impl MailApp {
             )
             .child(body_el);
 
-        let visible_attachments = msg.visible_attachments();
+        let visible_attachments = msg.visible_attachments_indexed();
         if !visible_attachments.is_empty() {
+            let mut att_section = div().flex().flex_col().gap(px(8.0));
+            if visible_attachments.len() > 1 {
+                let msg_id = msg.id.clone();
+                let all_parts: Vec<(usize, String)> = visible_attachments
+                    .iter()
+                    .map(|(part_idx, att)| (*part_idx, att.filename.clone()))
+                    .collect();
+                att_section = att_section.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_color(theme.mute)
+                                .text_size(px(12.0))
+                                .child(format!("{} attachments", visible_attachments.len())),
+                        )
+                        .child(
+                            fl_button(
+                                SharedString::from(format!("att-save-all-{}", msg.id)),
+                                "Save all",
+                                None,
+                                ButtonVariant::Ghost,
+                                theme,
+                            )
+                            .h(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_all_attachments(&msg_id, &all_parts);
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
             let mut att_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
-            for (att_idx, att) in visible_attachments.into_iter().enumerate() {
+            for (part_index, att) in visible_attachments {
                 let msg_id = msg.id.clone();
                 let fname = att.filename.clone();
                 att_row = att_row.child(
-                    fl_button(
-                        SharedString::from(format!("att-{}-{att_idx}", msg.id)),
+                    fl_button_with_icon(
+                        SharedString::from(format!("att-{}-{part_index}", msg.id)),
+                        Icon::Paperclip,
                         format!("{} · {}", att.filename, att.human_size()),
                         None,
                         ButtonVariant::Secondary,
                         theme,
                     )
-                    .h(px(26.0))
+                    .h(px(28.0))
+                    .tooltip(fl_tooltip(
+                        "Save to Downloads · right-click to Open or Save as…",
+                        None,
+                        theme,
+                    ))
                     .context_menu(
                         ContextTarget::Attachment {
                             message_id: msg.id.clone(),
+                            part_index,
                             filename: att.filename.clone(),
                         },
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.save_attachment(&msg_id, &fname);
+                        this.save_attachment(&msg_id, Some(part_index), &fname);
                         cx.notify();
                     })),
                 );
             }
-            inner = inner.child(att_row);
+            att_section = att_section.child(att_row);
+            inner = inner.child(att_section);
         }
 
         // Trailing padding is the gap before the next message, and it is part of
@@ -6952,78 +7415,143 @@ impl MailApp {
             .trim()
             .to_string();
         let reply_blank = reply_line.is_empty();
+        let qr_att_count = self.quick_reply_attachments.len();
+        let drop_sig = theme.sig;
+        let drop_bg = theme.surf2;
         let composer = if reply_focused {
-            div()
-                .p(px(16.0))
-                .border_t_1()
-                .border_color(theme.line)
-                .bg(theme.bg)
+            let mut panel = fl_panel(theme, true, true)
+                .id("quick-reply-panel")
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(drop_sig).bg(drop_bg)
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx)))
+                .context_menu(ContextTarget::Input(ActiveInput::QuickReply), cx)
                 .child(
-                    fl_panel(theme, true, true)
-                        .id("quick-reply-panel")
-                        .p(px(14.0))
+                    div()
                         .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx)))
-                        .context_menu(ContextTarget::Input(ActiveInput::QuickReply), cx)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .text_color(theme.mute)
                                 .text_size(px(13.0))
                                 .child("Reply"),
                         )
-                        .child(fl_yscroll_max(
-                            &self.reply_scroll,
-                            theme,
-                            "reply-sb",
-                            px(140.0),
-                            div()
-                                .id("quick-reply-body")
-                                .min_h(px(64.0))
-                                .w_full()
-                                .child(self.quick_reply_draft.render_content(
-                                    "",
-                                    true,
-                                    false,
-                                    true,
-                                    14.0,
-                                    20.0,
-                                    theme,
-                                )),
-                        ))
                         .child(
                             div()
-                                .pt(px(8.0))
-                                .border_t_1()
-                                .border_color(theme.line)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(fl_chip(format!("to {reply_to}"), false, theme))
-                                .child(
-                                    fl_button_with_icon(
-                                        "btn-send-reply",
-                                        Icon::Send,
-                                        "Send reply",
-                                        Some("Ctrl+Enter".into()),
-                                        ButtonVariant::Primary,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.send_quick_reply(cx))),
-                                ),
+                                .text_color(theme.mute)
+                                .text_size(px(11.0))
+                                .child("Drop files to attach"),
                         ),
                 )
+                .child(fl_yscroll_max(
+                    &self.reply_scroll,
+                    theme,
+                    "reply-sb",
+                    px(140.0),
+                    div()
+                        .id("quick-reply-body")
+                        .min_h(px(64.0))
+                        .w_full()
+                        .child(self.quick_reply_draft.render_content(
+                            "",
+                            true,
+                            false,
+                            true,
+                            14.0,
+                            20.0,
+                            theme,
+                        )),
+                ));
+
+            if qr_att_count > 0 {
+                panel = panel.child(self.render_outgoing_attachments(
+                    "qr-att",
+                    &self.quick_reply_attachments,
+                    false,
+                    theme,
+                    cx,
+                ));
+            }
+
+            panel = panel.child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(fl_chip(format!("to {reply_to}"), false, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                fl_icon_button(
+                                    "btn-qr-attach",
+                                    Icon::Paperclip,
+                                    "Attach file (or drag & drop)",
+                                    None,
+                                    ButtonVariant::Secondary,
+                                    None,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pick_quick_reply_attachments(cx);
+                                })),
+                            )
+                            .child(
+                                fl_button_with_icon(
+                                    "btn-send-reply",
+                                    Icon::Send,
+                                    "Send reply",
+                                    Some("Ctrl+Enter".into()),
+                                    ButtonVariant::Primary,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.send_quick_reply(cx);
+                                })),
+                            ),
+                    ),
+            );
+
+            div()
+                .id("quick-reply-drop-zone")
+                .p(px(16.0))
+                .border_t_1()
+                .border_color(theme.line)
+                .bg(theme.bg)
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.attach_paths_to_quick_reply(paths.paths().to_vec(), true, cx);
+                }))
+                .child(panel)
                 .into_any_element()
         } else {
             div()
+                .id("quick-reply-collapsed-drop")
                 .px(px(16.0))
                 .py(px(8.0))
                 .border_t_1()
                 .border_color(theme.line)
                 .bg(theme.bg)
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.attach_paths_to_quick_reply(paths.paths().to_vec(), true, cx);
+                }))
                 .child(
                     div()
                         .id("quick-reply-collapsed")
@@ -7038,6 +7566,9 @@ impl MailApp {
                         .items_center()
                         .gap(px(8.0))
                         .cursor_pointer()
+                        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                            style.border_color(drop_sig).bg(drop_bg)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx)))
                         .child(
                             div()
@@ -7049,14 +7580,45 @@ impl MailApp {
                                 .text_color(if reply_blank { theme.mute } else { theme.ink })
                                 .text_size(px(13.0))
                                 .child(if reply_blank {
-                                    format!("Reply to {reply_to}…")
+                                    format!("Reply to {reply_to}… (or drop files)")
                                 } else {
                                     reply_line
                                 }),
                         )
-                        .when(reply_blank, |row| {
-                            row.children(self.hint(Command::Reply).map(|key| fl_kbd(key, theme)))
+                        .when(qr_att_count > 0, |row| {
+                            row.child(
+                                fl_chip(
+                                    format!(
+                                        "{qr_att_count} file{}",
+                                        if qr_att_count == 1 { "" } else { "s" }
+                                    ),
+                                    false,
+                                    theme,
+                                )
+                                .h(px(22.0))
+                                .child(fl_icon(Icon::Paperclip, 12.0, theme.mute)),
+                            )
                         })
+                        .child(
+                            fl_icon_button(
+                                "btn-qr-attach-collapsed",
+                                Icon::Paperclip,
+                                "Attach file to reply",
+                                None,
+                                ButtonVariant::Ghost,
+                                None,
+                                theme,
+                            )
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pick_quick_reply_attachments(cx);
+                            })),
+                        )
+                        .when(reply_blank && qr_att_count == 0, |row| {
+                            row.children(self.hint(Command::Reply).map(|key| fl_kbd(key, theme)))
+                        }),
                 )
                 .into_any_element()
         };
@@ -7654,6 +8216,84 @@ impl MailApp {
         palette_card.into_any_element()
     }
 
+    fn render_outgoing_attachments(
+        &self,
+        id_prefix: &'static str,
+        paths: &[PathBuf],
+        for_compose: bool,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let total_bytes = total_attachment_bytes(paths);
+        let summary = format!(
+            "{} attachment{} · {}",
+            paths.len(),
+            if paths.len() == 1 { "" } else { "s" },
+            human_size_bytes(total_bytes)
+        );
+        let mut col = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(px(12.0))
+                        .child(summary),
+                )
+                .when(total_bytes > ATTACHMENT_WARN_BYTES, |row| {
+                    row.child(
+                        div()
+                            .text_color(theme.sig)
+                            .text_size(px(12.0))
+                            .child("Over 25 MB — some mail servers may reject large messages"),
+                    )
+                }),
+        );
+
+        let mut att_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        for (idx, path) in paths.iter().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let size_label = std::fs::metadata(path)
+                .map(|m| human_size_bytes(m.len()))
+                .unwrap_or_else(|_| "missing".to_string());
+            let tip = format!("Remove {name}");
+            att_chips = att_chips.child(
+                fl_button_with_icon(
+                    SharedString::from(format!("{id_prefix}-rm-{idx}")),
+                    Icon::Paperclip,
+                    format!("{name} · {size_label} ×"),
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .h(px(26.0))
+                .tooltip(fl_tooltip(tip, None, theme))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let list = if for_compose {
+                        &mut this.compose_attachments
+                    } else {
+                        &mut this.quick_reply_attachments
+                    };
+                    if idx < list.len() {
+                        list.remove(idx);
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        col = col.child(att_chips);
+        col.into_any_element()
+    }
+
     fn render_compose_modal(
         &self,
         theme: &FilamentTheme,
@@ -8059,37 +8699,28 @@ impl MailApp {
         fields_col = fields_col.children(field_error(ComposeField::Body));
 
         if !self.compose_attachments.is_empty() {
-            let mut att_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
-            for (idx, path) in self.compose_attachments.iter().enumerate() {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-                    .to_string();
-                att_chips = att_chips.child(
-                    fl_button(
-                        SharedString::from(format!("comp-att-rm-{idx}")),
-                        format!("{name} ×"),
-                        None,
-                        ButtonVariant::Secondary,
-                        theme,
-                    )
-                    .h(px(26.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if idx < this.compose_attachments.len() {
-                            this.compose_attachments.remove(idx);
-                            cx.notify();
-                        }
-                    })),
-                );
-            }
-            fields_col = fields_col.child(att_chips);
+            fields_col = fields_col.child(self.render_outgoing_attachments(
+                "comp-att",
+                &self.compose_attachments,
+                true,
+                theme,
+                cx,
+            ));
         }
 
+        let drop_sig = theme.sig;
+        let drop_bg = theme.surf2;
         let panel = fl_panel(theme, true, true)
+            .id("compose-modal-panel")
             .w(px(680.0))
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_color(drop_sig).bg(drop_bg)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.attach_paths_to_compose(paths.paths().to_vec(), cx);
+            }))
             .child(
                 div()
                     .px(px(20.0))
@@ -8201,6 +8832,11 @@ impl MailApp {
                                     ButtonVariant::Secondary,
                                     theme,
                                 )
+                                .tooltip(fl_tooltip(
+                                    "Attach files (or drag & drop onto this dialog)",
+                                    None,
+                                    theme,
+                                ))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
                                 ),
@@ -9157,22 +9793,25 @@ mod ui_tests {
 
     #[test]
     fn compose_needs_a_recipient_then_valid_addresses_then_a_body() {
-        let err = validate_compose("", "", "", "hi").unwrap_err();
+        let err = validate_compose("", "", "", "hi", false).unwrap_err();
         assert_eq!(err.field, Some(ComposeField::To));
 
-        let err = validate_compose("not-an-address", "", "", "hi").unwrap_err();
+        let err = validate_compose("not-an-address", "", "", "hi", false).unwrap_err();
         assert_eq!(err.field, Some(ComposeField::To));
         assert!(err.message.contains("not-an-address"), "{}", err.message);
 
-        let err = validate_compose("a@example.com", "x, y", "", "hi").unwrap_err();
+        let err = validate_compose("a@example.com", "x, y", "", "hi", false).unwrap_err();
         assert_eq!(err.field, Some(ComposeField::Cc));
         assert!(err.message.contains("and 1 more"), "{}", err.message);
 
-        let err = validate_compose("a@example.com", "", "", "  \n").unwrap_err();
+        let err = validate_compose("a@example.com", "", "", "  \n", false).unwrap_err();
         assert_eq!(err.field, Some(ComposeField::Body));
 
+        // Attachments satisfy the body requirement even when no text is written.
+        assert!(validate_compose("a@example.com", "", "", "  \n", true).is_ok());
+
         let to = "Sam Ortiz <sam@example.com>, b@example.com";
-        assert!(validate_compose(to, "", "", "hi").is_ok());
+        assert!(validate_compose(to, "", "", "hi", false).is_ok());
     }
 
     #[test]
@@ -9191,5 +9830,37 @@ mod ui_tests {
         assert_eq!(thread_count_label(1), "1 thread");
         assert_eq!(thread_count_label(0), "0 threads");
         assert_eq!(thread_count_label(6), "6 threads");
+    }
+
+    #[test]
+    fn attachment_path_helpers_dedupe_and_reject_non_files() {
+        let dir = std::env::temp_dir().join(format!("filament-att-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("notes.txt");
+        let f2 = dir.join("photo.png");
+        let sub = dir.join("subfolder");
+        std::fs::write(&f1, b"hello").unwrap();
+        std::fs::write(&f2, b"png").unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut list = Vec::new();
+        let (added, dups, skipped, first) =
+            add_attachment_paths(&mut list, vec![f1.clone(), f1.clone(), sub.clone(), f2.clone()]);
+        assert_eq!((added, dups, skipped), (2, 1, 1));
+        assert_eq!(first.as_deref(), Some("notes.txt"));
+        assert_eq!(list, vec![f1.clone(), f2.clone()]);
+        assert!(validate_attachment_paths(&list).is_ok());
+        assert_eq!(total_attachment_bytes(&list), 8);
+
+        let (summary, is_err) = summarize_added_attachments(added, dups, skipped, first).unwrap();
+        assert!(!is_err);
+        assert!(summary.contains("Attached 2 files"), "{summary}");
+        assert!(summary.contains("skipped 1 non-file"), "{summary}");
+
+        assert!(validate_attachment_paths(&[sub]).is_err());
+        assert!(validate_attachment_paths(&[dir.join("missing.pdf")]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

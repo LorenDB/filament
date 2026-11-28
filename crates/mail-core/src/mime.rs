@@ -527,11 +527,6 @@ pub fn parse_rfc822(
     let mut attachments = Vec::new();
     for part in msg.attachments() {
         let content_id = part.content_id().and_then(normalize_msg_id);
-        let filename = part
-            .attachment_name()
-            .map(|s| s.to_string())
-            .or_else(|| content_id.clone())
-            .unwrap_or_else(|| "attachment.bin".to_string());
         let mime_type = part
             .content_type()
             .map(|ct| match ct.subtype() {
@@ -539,6 +534,17 @@ pub fn parse_rfc822(
                 None => ct.ctype().to_string(),
             })
             .unwrap_or_else(|| "application/octet-stream".to_string());
+        let filename = part
+            .attachment_name()
+            .map(|s| s.to_string())
+            .or_else(|| {
+                if mime_type.eq_ignore_ascii_case("message/rfc822") {
+                    Some("message.eml".to_string())
+                } else {
+                    content_id.clone()
+                }
+            })
+            .unwrap_or_else(|| "attachment.bin".to_string());
         let bytes = part.decoded().into_owned();
         let size_bytes = bytes.len() as u64;
         attachments.push(ParsedAttachment {

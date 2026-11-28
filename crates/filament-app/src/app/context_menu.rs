@@ -33,6 +33,7 @@ pub(super) enum ContextTarget {
     },
     Attachment {
         message_id: String,
+        part_index: usize,
         filename: String,
     },
     Input(ActiveInput),
@@ -68,6 +69,7 @@ pub(super) enum ContextAction {
     ToggleHtml,
     OpenAttachment,
     SaveAttachment,
+    SaveAttachmentAs,
     Cut,
     Copy,
     Paste,
@@ -505,6 +507,7 @@ impl MailApp {
             ContextTarget::Attachment { .. } => {
                 m.item("Open", None, A::OpenAttachment);
                 m.item("Save to Downloads", None, A::SaveAttachment);
+                m.item("Save as…", None, A::SaveAttachmentAs);
             }
             ContextTarget::Input(input) => {
                 let input = *input;
@@ -719,16 +722,23 @@ impl MailApp {
                 }
             }
             A::ToggleHtml => self.toggle_prefer_html(cx),
-            A::OpenAttachment | A::SaveAttachment => {
+            A::OpenAttachment | A::SaveAttachment | A::SaveAttachmentAs => {
                 if let T::Attachment {
                     message_id,
+                    part_index,
                     filename,
-                } = &target
+                } = target
                 {
-                    if action == A::OpenAttachment {
-                        self.open_attachment(message_id, filename);
-                    } else {
-                        self.save_attachment(message_id, filename);
+                    match action {
+                        A::OpenAttachment => {
+                            self.open_attachment(&message_id, Some(part_index), &filename);
+                        }
+                        A::SaveAttachment => {
+                            self.save_attachment(&message_id, Some(part_index), &filename);
+                        }
+                        _ => {
+                            self.save_attachment_as(message_id, part_index, filename, cx);
+                        }
                     }
                 }
             }
@@ -781,7 +791,12 @@ impl MailApp {
         cx.notify();
     }
 
-    pub(super) fn save_attachment(&mut self, message_id: &str, filename: &str) {
+    pub(super) fn save_attachment(
+        &mut self,
+        message_id: &str,
+        part_index: Option<usize>,
+        filename: &str,
+    ) {
         if self.demo_mode {
             self.set_status(format!("Sample attachment: {filename} (connect an account to download)"));
             return;
@@ -790,13 +805,99 @@ impl MailApp {
             self.set_error("Mail database unavailable");
             return;
         };
-        match db.save_attachment_to_downloads(message_id, filename) {
+        match db.save_attachment_part_to_downloads(message_id, part_index, filename) {
             Ok(path) => self.set_status(format!("Saved attachment: {}", path.display())),
             Err(err) => self.set_error(format!("Attachment save failed: {err}")),
         }
     }
 
-    fn open_attachment(&mut self, message_id: &str, filename: &str) {
+    pub(super) fn save_all_attachments(
+        &mut self,
+        message_id: &str,
+        parts: &[(usize, String)],
+    ) {
+        if self.demo_mode {
+            self.set_status(format!(
+                "Sample attachments ({}) — connect an account to download",
+                parts.len()
+            ));
+            return;
+        }
+        let Some(db) = &self.db else {
+            self.set_error("Mail database unavailable");
+            return;
+        };
+        let refs: Vec<(usize, &str)> = parts.iter().map(|(i, f)| (*i, f.as_str())).collect();
+        match db.save_all_attachments_to_downloads(message_id, &refs) {
+            Ok(saved) => {
+                if let Some(dir) = saved.first().and_then(|p| p.parent()) {
+                    self.set_status(format!(
+                        "Saved {} attachments to {}",
+                        saved.len(),
+                        super::home_relative(dir)
+                    ));
+                } else {
+                    self.set_status(format!("Saved {} attachments", saved.len()));
+                }
+            }
+            Err(err) => self.set_error(format!("Could not save attachments: {err}")),
+        }
+    }
+
+    fn save_attachment_as(
+        &mut self,
+        message_id: String,
+        part_index: usize,
+        filename: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            self.set_status(format!("Sample attachment: {filename} (connect an account to download)"));
+            return;
+        }
+        let dir = mail_core::storage::download_dir();
+        let suggested = links::safe_file_name(&filename);
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(dest))) => {
+                let _ = this.update(cx, |app, cx| {
+                    let Some(db) = &app.db else {
+                        app.set_error("Mail database unavailable");
+                        cx.notify();
+                        return;
+                    };
+                    match db.save_attachment_part_to_path(
+                        &message_id,
+                        Some(part_index),
+                        &filename,
+                        &dest,
+                    ) {
+                        Ok(path) => app.set_status(format!(
+                            "Saved attachment: {}",
+                            super::home_relative(&path)
+                        )),
+                        Err(err) => app.set_error(format!("Attachment save failed: {err}")),
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.set_error(format!("Could not open save dialog: {err}"));
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    fn open_attachment(
+        &mut self,
+        message_id: &str,
+        part_index: Option<usize>,
+        filename: &str,
+    ) {
         if self.demo_mode {
             self.set_status(format!("Sample attachment: {filename} (connect an account to open it)"));
             return;
@@ -805,18 +906,42 @@ impl MailApp {
             self.set_error("Mail database unavailable");
             return;
         };
-        let bytes = match db.load_attachment_bytes(message_id, filename) {
-            Ok(Some((_mime, bytes))) => bytes,
-            Ok(None) => {
-                self.set_status(format!("{filename} is not stored locally yet"));
-                return;
+        let bytes = if let Some(idx) = part_index {
+            match db.load_attachment_by_index(message_id, idx) {
+                Ok(Some((_, _, bytes))) => bytes,
+                Ok(None) => match db.load_attachment_bytes(message_id, filename) {
+                    Ok(Some((_, bytes))) => bytes,
+                    Ok(None) => {
+                        self.set_status(format!("{filename} is not stored locally yet"));
+                        return;
+                    }
+                    Err(err) => {
+                        self.set_error(format!("Could not read {filename}: {err}"));
+                        return;
+                    }
+                },
+                Err(err) => {
+                    self.set_error(format!("Could not read {filename}: {err}"));
+                    return;
+                }
             }
-            Err(err) => {
-                self.set_error(format!("Could not read {filename}: {err}"));
-                return;
+        } else {
+            match db.load_attachment_bytes(message_id, filename) {
+                Ok(Some((_mime, bytes))) => bytes,
+                Ok(None) => {
+                    self.set_status(format!("{filename} is not stored locally yet"));
+                    return;
+                }
+                Err(err) => {
+                    self.set_error(format!("Could not read {filename}: {err}"));
+                    return;
+                }
             }
         };
-        let dir = links::attachment_cache_dir(message_id);
+        let mut dir = links::attachment_cache_dir(message_id);
+        if let Some(idx) = part_index {
+            dir = dir.join(idx.to_string());
+        }
         let path = dir.join(links::safe_file_name(filename));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&path, bytes))
@@ -825,6 +950,39 @@ impl MailApp {
             Ok(()) => self.set_status(format!("Opened {}", path.display())),
             Err(err) => self.set_error(format!("Could not open {filename}: {err}")),
         }
+    }
+
+    /// Writes each visible cached attachment of `msg` to the per-message cache
+    /// directory and returns the resulting file paths (for forwarding or editing
+    /// a saved draft).
+    pub(super) fn materialize_message_attachments(&self, msg: &Message) -> Vec<std::path::PathBuf> {
+        if self.demo_mode {
+            return Vec::new();
+        }
+        let Some(db) = &self.db else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for (part_index, att) in msg.visible_attachments_indexed() {
+            let bytes = match db.load_attachment_by_index(&msg.id, part_index) {
+                Ok(Some((_, _, bytes))) => bytes,
+                Ok(None) => match db.load_attachment_bytes(&msg.id, &att.filename) {
+                    Ok(Some((_, bytes))) => bytes,
+                    _ => continue,
+                },
+                Err(_) => continue,
+            };
+            let dir = links::attachment_cache_dir(&msg.id).join(part_index.to_string());
+            let path = dir.join(links::safe_file_name(&att.filename));
+            if std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, bytes))
+                .and_then(|()| restrict_to_owner(&path))
+                .is_ok()
+            {
+                paths.push(path);
+            }
+        }
+        paths
     }
 }
 

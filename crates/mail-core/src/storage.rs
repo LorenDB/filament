@@ -1,4 +1,4 @@
-use crate::mime::{ParsedEmail, normalize_msg_id};
+use crate::mime::{ParsedAttachment, ParsedEmail, normalize_msg_id};
 use crate::model::{
     Address, Attachment, BodyBlock, FolderRole, FolderSelection, MailboxInfo, Message, MessageCopy,
     Thread, copies_to_move, format_list_timestamp, format_message_timestamp,
@@ -472,6 +472,64 @@ impl MailDb {
         Ok(groups)
     }
 
+    /// Loads raw bytes for a specific attachment part of `message_id`.
+    /// When `part_index` is given, looks up that exact `attachment_parts.part_index`
+    /// first so duplicate filenames (or an attachment sharing a name with a `cid:`
+    /// inline image) resolve to the right part.
+    fn load_attachment_part_data(
+        &self,
+        message_id: &str,
+        part_index: Option<usize>,
+        filename: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        if let Some(idx) = part_index
+            && let Some(bytes) = self
+                .conn
+                .query_row(
+                    "SELECT data FROM attachment_parts WHERE message_id = ?1 AND part_index = ?2",
+                    params![message_id, idx as i64],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+        {
+            return Ok(bytes);
+        }
+        match self
+            .conn
+            .query_row(
+                "SELECT data FROM attachment_parts WHERE message_id = ?1 AND filename = ?2
+                 ORDER BY inline ASC, part_index ASC LIMIT 1",
+                params![message_id, filename],
+                |row| row.get(0),
+            )
+            .optional()?
+        {
+            Some(bytes) => Ok(bytes),
+            None => self
+                .load_attachment_bytes(message_id, filename)?
+                .map(|(_, bytes)| bytes)
+                .with_context(|| format!("attachment {filename} not found")),
+        }
+    }
+
+    /// Looks up one attachment part by its exact `part_index`, returning
+    /// `(filename, mime_type, bytes)`.
+    pub fn load_attachment_by_index(
+        &self,
+        message_id: &str,
+        part_index: usize,
+    ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT filename, mime_type, data FROM attachment_parts
+                 WHERE message_id = ?1 AND part_index = ?2",
+                params![message_id, part_index as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
     /// Writes an attachment into the user's download directory (XDG download
     /// dir, else `$HOME/Downloads`) without overwriting existing files: a
     /// clash becomes "name (1).ext", "name (2).ext", ...
@@ -480,26 +538,56 @@ impl MailDb {
         message_id: &str,
         filename: &str,
     ) -> anyhow::Result<PathBuf> {
-        let bytes: Vec<u8> = match self
-            .conn
-            .query_row(
-                "SELECT data FROM attachment_parts WHERE message_id = ?1 AND filename = ?2
-                 ORDER BY part_index LIMIT 1",
-                params![message_id, filename],
-                |row| row.get(0),
-            )
-            .optional()?
-        {
-            Some(bytes) => bytes,
-            None => self
-                .load_attachment_bytes(message_id, filename)?
-                .map(|(_, bytes)| bytes)
-                .with_context(|| format!("attachment {filename} not found"))?,
-        };
+        self.save_attachment_part_to_downloads(message_id, None, filename)
+    }
 
+    /// Like [`Self::save_attachment_to_downloads`], addressing a specific
+    /// `part_index` when known.
+    pub fn save_attachment_part_to_downloads(
+        &self,
+        message_id: &str,
+        part_index: Option<usize>,
+        filename: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let bytes = self.load_attachment_part_data(message_id, part_index, filename)?;
         let downloads = download_dir();
         std::fs::create_dir_all(&downloads)?;
         write_new_file(&downloads, &sanitize_filename(filename), &bytes)
+    }
+
+    /// Writes an attachment part directly to the user-chosen path `dest`.
+    pub fn save_attachment_part_to_path(
+        &self,
+        message_id: &str,
+        part_index: Option<usize>,
+        filename: &str,
+        dest: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        let bytes = self.load_attachment_part_data(message_id, part_index, filename)?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(dest, &bytes)?;
+        Ok(dest.to_path_buf())
+    }
+
+    /// Writes every `(part_index, filename)` of `message_id` into the user's
+    /// download directory without overwriting existing files.
+    pub fn save_all_attachments_to_downloads(
+        &self,
+        message_id: &str,
+        parts: &[(usize, &str)],
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let downloads = download_dir();
+        std::fs::create_dir_all(&downloads)?;
+        let mut saved = Vec::with_capacity(parts.len());
+        for &(part_index, filename) in parts {
+            let bytes = self.load_attachment_part_data(message_id, Some(part_index), filename)?;
+            saved.push(write_new_file(&downloads, &sanitize_filename(filename), &bytes)?);
+        }
+        Ok(saved)
     }
 
     /// Records a message we just sent so it shows up before the next sync.
@@ -516,7 +604,39 @@ impl MailDb {
         thread_key_override: Option<&str>,
         message_id: Option<&str>,
     ) -> anyhow::Result<String> {
+        self.record_local_sent_with_attachments(
+            account_id,
+            from,
+            to,
+            subject,
+            body_text,
+            thread_key_override,
+            message_id,
+            Vec::new(),
+        )
+    }
+
+    /// Like [`Self::record_local_sent`], also storing sent attachments in
+    /// `attachment_parts` so they appear and open immediately before the next sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_local_sent_with_attachments(
+        &mut self,
+        account_id: &str,
+        from: Address,
+        to: Vec<Address>,
+        subject: &str,
+        body_text: &str,
+        thread_key_override: Option<&str>,
+        message_id: Option<&str>,
+        attachments: Vec<ParsedAttachment>,
+    ) -> anyhow::Result<String> {
         let id = self.unique_local_id("local", account_id)?;
+        let snippet = local_message_snippet(body_text, &attachments);
+        let body_blocks = if body_text.trim().is_empty() && !attachments.is_empty() {
+            Vec::new()
+        } else {
+            crate::mime::text_to_body_blocks(body_text)
+        };
         let email = ParsedEmail {
             id: id.clone(),
             account_id: account_id.to_string(),
@@ -528,7 +648,7 @@ impl MailDb {
             references: Vec::new(),
             thread_key: format!("subj:{}", crate::mime::normalize_subject(subject)),
             subject: subject.to_string(),
-            snippet: first_line_snippet(body_text),
+            snippet,
             from,
             to,
             cc: Vec::new(),
@@ -537,10 +657,10 @@ impl MailDb {
             sort_epoch: now_epoch_secs(),
             unread: false,
             flagged: false,
-            body_blocks: crate::mime::text_to_body_blocks(body_text),
+            body_blocks,
             raw_html: None,
             has_remote_images: false,
-            attachments: Vec::new(),
+            attachments,
         };
         let tx = self.conn.transaction()?;
         let thread_key = match thread_key_override {
@@ -561,8 +681,36 @@ impl MailDb {
         subject: &str,
         body_text: &str,
     ) -> anyhow::Result<String> {
+        self.record_local_draft_with_attachments(
+            account_id,
+            from,
+            to,
+            cc,
+            subject,
+            body_text,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_local_draft_with_attachments(
+        &mut self,
+        account_id: &str,
+        from: Address,
+        to: Vec<Address>,
+        cc: Vec<Address>,
+        subject: &str,
+        body_text: &str,
+        attachments: Vec<ParsedAttachment>,
+    ) -> anyhow::Result<String> {
         let id = self.unique_local_id("draft", account_id)?;
         let unique_suffix = id.rsplit(':').next().unwrap_or(&id).to_string();
+        let snippet = local_message_snippet(body_text, &attachments);
+        let body_blocks = if body_text.trim().is_empty() && !attachments.is_empty() {
+            Vec::new()
+        } else {
+            crate::mime::text_to_body_blocks(body_text)
+        };
         let email = ParsedEmail {
             id: id.clone(),
             account_id: account_id.to_string(),
@@ -578,7 +726,7 @@ impl MailDb {
             } else {
                 subject.to_string()
             },
-            snippet: first_line_snippet(body_text),
+            snippet,
             from,
             to,
             cc,
@@ -587,10 +735,10 @@ impl MailDb {
             sort_epoch: now_epoch_secs(),
             unread: false,
             flagged: false,
-            body_blocks: crate::mime::text_to_body_blocks(body_text),
+            body_blocks,
             raw_html: None,
             has_remote_images: false,
-            attachments: Vec::new(),
+            attachments,
         };
         let tx = self.conn.transaction()?;
         write_message_row(&tx, &email, &email.thread_key)?;
@@ -1310,7 +1458,15 @@ fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str
     )?;
 
     let thread_id = format!("{}::{}", email.account_id, thread_key);
-    let body_text = flatten_blocks_for_fts(&email.body_blocks);
+    let mut body_text = flatten_blocks_for_fts(&email.body_blocks);
+    for att in &email.attachments {
+        if !att.meta.filename.is_empty() {
+            if !body_text.is_empty() {
+                body_text.push(' ');
+            }
+            body_text.push_str(&att.meta.filename);
+        }
+    }
     let sender = email.from.display_full();
     tx.execute(
         "DELETE FROM messages_fts WHERE msg_id = ?1",
@@ -1522,6 +1678,18 @@ fn first_line_snippet(body_text: &str) -> String {
         .chars()
         .take(160)
         .collect()
+}
+
+fn local_message_snippet(body_text: &str, attachments: &[ParsedAttachment]) -> String {
+    let line = first_line_snippet(body_text);
+    if !line.is_empty() {
+        return line;
+    }
+    match attachments {
+        [] => String::new(),
+        [one] => format!("Attached: {}", one.meta.filename),
+        many => format!("Attached {} files", many.len()),
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -2449,5 +2617,96 @@ PDF\r\n\
             resolve_download_dir(Some(OsString::from("dl")), Some(home.clone()), None),
             home.join("Downloads")
         );
+    }
+
+    #[test]
+    fn attachment_part_index_save_as_and_local_sent_draft_persistence() {
+        let tmp = TempDir::new("att-parts");
+        let mut db = tmp.db();
+        let raw = "Message-ID: <dup@example.com>\r\n\
+From: Alice <alice@example.com>\r\n\
+To: me@example.com\r\n\
+Subject: Two images\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"o\"\r\n\
+\r\n\
+--o\r\n\
+Content-Type: multipart/related; boundary=\"r\"\r\n\
+\r\n\
+--r\r\n\
+Content-Type: text/html\r\n\
+\r\n\
+<img src=\"cid:inline1\">\r\n\
+--r\r\n\
+Content-Type: image/png\r\n\
+Content-Disposition: inline; filename=\"image.png\"\r\n\
+Content-ID: <inline1>\r\n\
+\r\n\
+INLINE-DATA\r\n\
+--r--\r\n\
+--o\r\n\
+Content-Type: image/png\r\n\
+Content-Disposition: attachment; filename=\"image.png\"\r\n\
+\r\n\
+ATTACHED-DATA\r\n\
+--o--\r\n";
+        let parsed = parse_rfc822(raw.as_bytes(), ACC, FolderRole::Inbox, "INBOX", 10, false, false);
+        db.upsert_parsed_email(&parsed).unwrap();
+        let id = row(10);
+
+        // Part 1 is the non-inline attachment sharing the filename "image.png".
+        let (_, _, bytes) = db.load_attachment_by_index(&id, 1).unwrap().unwrap();
+        assert_eq!(bytes, b"ATTACHED-DATA");
+
+        // Save As writes the exact part to a chosen destination.
+        let dest = tmp.0.join("nested").join("chosen.png");
+        db.save_attachment_part_to_path(&id, Some(1), "image.png", &dest)
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ATTACHED-DATA");
+
+        // Local sent and local draft persist their attachments and index filenames in FTS.
+        let att = ParsedAttachment {
+            meta: Attachment {
+                filename: "quarterly-plan.xlsx".to_string(),
+                mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    .to_string(),
+                size_bytes: 5,
+                content_id: None,
+                inline: false,
+            },
+            bytes: b"XLSX!".to_vec(),
+        };
+        let me = Address::from_email("me@example.com");
+        let sent_id = db
+            .record_local_sent_with_attachments(
+                ACC,
+                me.clone(),
+                vec![Address::from_email("bob@example.com")],
+                "Numbers",
+                "",
+                None,
+                Some("sent-att@example.com"),
+                vec![att.clone()],
+            )
+            .unwrap();
+        let draft_id = db
+            .record_local_draft_with_attachments(
+                ACC,
+                me,
+                vec![Address::from_email("bob@example.com")],
+                Vec::new(),
+                "WIP",
+                "",
+                vec![att],
+            )
+            .unwrap();
+
+        let (_, _, sent_bytes) = db.load_attachment_by_index(&sent_id, 0).unwrap().unwrap();
+        assert_eq!(sent_bytes, b"XLSX!");
+        let (_, _, draft_bytes) = db.load_attachment_by_index(&draft_id, 0).unwrap().unwrap();
+        assert_eq!(draft_bytes, b"XLSX!");
+
+        let hits = db.search_fts_thread_ids("quarterly").unwrap();
+        assert!(hits.len() >= 2, "expected sent and draft hits, got {hits:?}");
     }
 }

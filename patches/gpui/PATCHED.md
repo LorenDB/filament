@@ -22,6 +22,16 @@ Changes from upstream:
   full rate on the first `presented` frame, focus, pointer enter, or configure.
   (KWin 6.8 does not send the xdg-shell `suspended` state for minimized
   windows, so that is not an option.)
+- `src/platform/linux/wayland/{client,clipboard}.rs`: file drag-and-drop now
+  calls `wl_data_offer.accept` inside `wl_data_device::Event::Enter` with that
+  event's serial (and only when `text/uri-list` was offered), instead of during
+  `wl_data_offer::Event::Offer` with a stale serial; compositors such as KWin
+  ignore `accept` with the wrong serial and refuse the drop. Also tracks the
+  active offer before the async pipe read completes and ignores `#` comment
+  lines in `text/uri-list`.
+- `src/window.rs`: `FileDropEvent::Exited` now calls `self.refresh()` when
+  clearing `cx.active_drag`, so `drag_over` highlights clear when files leave
+  the window without being dropped.
 - `src/taffy.rs`: two float literals typed as `f32`. Rust is phasing out the
   `f32` fallback they relied on (rust-lang/rust#154024); as a path dependency the
   crate's warnings are no longer hidden, and it would eventually stop compiling.

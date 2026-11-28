@@ -1926,11 +1926,31 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
                 if let Some(data_offer) = data_offer {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                        data_offer.accept(serial, None);
                         return;
                     };
 
+                    // Only accept offers that advertise a file URI list; the Wayland
+                    // protocol requires `accept` with the `Enter` serial (not earlier
+                    // during `wl_data_offer::Event::Offer`, when the serial is stale).
+                    let offers_files = state
+                        .data_offers
+                        .iter()
+                        .find(|wrapper| wrapper.inner.id() == data_offer.id())
+                        .is_none_or(|wrapper| wrapper.has_mime_type(FILE_LIST_MIME_TYPE));
+                    if !offers_files {
+                        data_offer.accept(serial, None);
+                        return;
+                    }
+
                     const ACTIONS: DndAction = DndAction::Copy;
+                    data_offer.accept(serial, Some(FILE_LIST_MIME_TYPE.to_string()));
                     data_offer.set_actions(ACTIONS, ACTIONS);
+
+                    let position = Point::new(x.into(), y.into());
+                    state.drag.data_offer = Some(data_offer.clone());
+                    state.drag.window = Some(drag_window.clone());
+                    state.drag.position = position;
 
                     let pipe = Pipe::new().unwrap();
                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
@@ -1960,27 +1980,36 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
 
                             let paths: SmallVec<[_; 2]> = file_list
                                 .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty() && !line.starts_with('#'))
                                 .filter_map(|path| Url::parse(path).log_err())
                                 .filter_map(|url| url.to_file_path().log_err())
                                 .collect();
-                            let position = Point::new(x.into(), y.into());
+
+                            let client = this.get_client();
+                            let mut state = client.borrow_mut();
+                            let still_active = state
+                                .drag
+                                .data_offer
+                                .as_ref()
+                                .is_some_and(|active| active.id() == data_offer.id());
+                            if !still_active {
+                                return;
+                            }
 
                             // Prevent dropping text from other programs.
                             if paths.is_empty() {
                                 data_offer.destroy();
+                                state.drag.data_offer = None;
+                                state.drag.window = None;
                                 return;
                             }
 
+                            let position = state.drag.position;
                             let input = PlatformInput::FileDrop(FileDropEvent::Entered {
                                 position,
                                 paths: crate::ExternalPaths(paths),
                             });
-
-                            let client = this.get_client();
-                            let mut state = client.borrow_mut();
-                            state.drag.data_offer = Some(data_offer);
-                            state.drag.window = Some(drag_window.clone());
-                            state.drag.position = position;
 
                             drop(state);
                             drag_window.handle_input(input);
@@ -2052,14 +2081,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
-                let mime_type = mime_type.clone();
-                data_offer.accept(serial, Some(mime_type));
-            }
-
-            // Clipboard
             if let Some(offer) = state
                 .data_offers
                 .iter_mut()
