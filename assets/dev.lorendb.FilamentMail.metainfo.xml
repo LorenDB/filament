@@ -29,6 +29,15 @@
     <p>Mail, the database, and settings stay inside the Flatpak sandbox. Account passwords are the exception: they are stored in the desktop keyring (Secret Service or KWallet).</p>
   </description>
   <releases>
+    <release version="0.1.1" date="2026-11-28">
+      <description>
+        <ul>
+          <li>Full attachment support: attach files to quick replies and composed mail, drag and drop onto quick reply and compose, open on click, Save As, Save All, and keep attachments when forwarding or saving drafts</li>
+          <li>Autoconfig fallback via MX records for hosted email domains</li>
+          <li>Wayland app_id matching the desktop entry and sharper small app icons</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-28">
       <description>
         <p>First release of Filament Mail.</p>
