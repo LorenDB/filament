@@ -45,7 +45,9 @@ Running the workflow manually (`workflow_dispatch`) builds and uploads `dev.lore
 
 ### One-time GitHub repository setup
 
-1. **Enable GitHub Pages:** In the repository **Settings → Pages**, set **Source** to **GitHub Actions**.
+1. **Enable GitHub Pages and allow release tags:**
+   - In **Settings → Pages**, set **Source** to **GitHub Actions**.
+   - In **Settings → Environments → `github-pages`**, under **Deployment branches and tags**, click **Add deployment branch or tag rule**, select **Tag**, and add `v*`. (By default GitHub only allows the default branch to deploy to `github-pages`.)
 2. **Create a dedicated GPG signing key** in an isolated temporary directory (so it doesn't touch your personal `~/.gnupg` keyring or config; passwordless is simplest for CI — if you set a passphrase, also add `FLATPAK_GPG_PASSPHRASE`):
 
    ```bash
