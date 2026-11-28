@@ -12,7 +12,7 @@ install -Dm644 "$root/assets/dev.lorendb.FilamentMail.metainfo.xml" \
     "$here/dev.lorendb.FilamentMail.metainfo.xml"
 install -Dm644 "$root/assets/icons/filamentmail.svg" \
     "$here/dev.lorendb.FilamentMail.svg"
-for size in 16 22 24 32; do
+for size in 16 22 24 32 48; do
     install -Dm644 "$root/assets/icons/filamentmail-$size.svg" \
         "$here/icons/${size}x${size}/dev.lorendb.FilamentMail.svg"
 done

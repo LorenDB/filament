@@ -38,6 +38,7 @@ modules:
       - install -Dm644 icons/22x22/dev.lorendb.FilamentMail.svg /app/share/icons/hicolor/22x22/apps/dev.lorendb.FilamentMail.svg
       - install -Dm644 icons/24x24/dev.lorendb.FilamentMail.svg /app/share/icons/hicolor/24x24/apps/dev.lorendb.FilamentMail.svg
       - install -Dm644 icons/32x32/dev.lorendb.FilamentMail.svg /app/share/icons/hicolor/32x32/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 icons/48x48/dev.lorendb.FilamentMail.svg /app/share/icons/hicolor/48x48/apps/dev.lorendb.FilamentMail.svg
       - install -Dm644 LICENSE /app/share/licenses/${FLATPAK_ID}/LICENSE
       - install -Dm644 licenses/xattr/LICENSE-MIT /app/share/licenses/${FLATPAK_ID}/xattr/LICENSE-MIT
       - install -Dm644 licenses/xattr/LICENSE-APACHE /app/share/licenses/${FLATPAK_ID}/xattr/LICENSE-APACHE
@@ -76,6 +77,9 @@ modules:
       - type: file
         path: icons/32x32/dev.lorendb.FilamentMail.svg
         dest: icons/32x32
+      - type: file
+        path: icons/48x48/dev.lorendb.FilamentMail.svg
+        dest: icons/48x48
       - type: file
         path: LICENSE
       - type: file

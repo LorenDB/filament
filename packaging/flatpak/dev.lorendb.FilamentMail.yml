@@ -46,6 +46,7 @@ modules:
       - install -Dm644 assets/icons/filamentmail-22.svg ${FLATPAK_DEST}/share/icons/hicolor/22x22/apps/dev.lorendb.FilamentMail.svg
       - install -Dm644 assets/icons/filamentmail-24.svg ${FLATPAK_DEST}/share/icons/hicolor/24x24/apps/dev.lorendb.FilamentMail.svg
       - install -Dm644 assets/icons/filamentmail-32.svg ${FLATPAK_DEST}/share/icons/hicolor/32x32/apps/dev.lorendb.FilamentMail.svg
+      - install -Dm644 assets/icons/filamentmail-48.svg ${FLATPAK_DEST}/share/icons/hicolor/48x48/apps/dev.lorendb.FilamentMail.svg
       - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/LICENSE
       - install -Dm644 patches/xattr/LICENSE-MIT ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-MIT
       - install -Dm644 patches/xattr/LICENSE-APACHE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-APACHE
