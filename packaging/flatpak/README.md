@@ -46,21 +46,22 @@ Running the workflow manually (`workflow_dispatch`) builds and uploads `dev.lore
 ### One-time GitHub repository setup
 
 1. **Enable GitHub Pages:** In the repository **Settings → Pages**, set **Source** to **GitHub Actions**.
-2. **Create a dedicated GPG signing key** (no passphrase is simplest for CI; if you set one, also add `FLATPAK_GPG_PASSPHRASE`):
+2. **Create a dedicated GPG signing key** in an isolated temporary directory (so it doesn't touch your personal `~/.gnupg` keyring or config; passwordless is simplest for CI — if you set a passphrase, also add `FLATPAK_GPG_PASSPHRASE`):
 
    ```bash
-   gpg --batch --passphrase '' --quick-generate-key \
+   tmp=$(mktemp -d) && chmod 700 "$tmp"
+   gpg --homedir "$tmp" --batch --passphrase '' --quick-generate-key \
      "Filament Mail Flatpak Signing Key <noreply@lorendb.dev>" rsa4096 sign never
+   gpg --homedir "$tmp" --armor --export-secret-keys "Filament Mail Flatpak Signing Key"
    ```
 
-3. **Export the private key** (replace `<FINGERPRINT>` with the fingerprint printed above):
+3. **Add the GitHub Actions secret:** In **Settings → Secrets and variables → Actions**, create a repository secret named `FLATPAK_GPG_PRIVATE_KEY` containing the entire `-----BEGIN PGP PRIVATE KEY BLOCK-----` … `-----END PGP PRIVATE KEY BLOCK-----` output. If your key has a passphrase, also add `FLATPAK_GPG_PASSPHRASE`.
+4. **Back up and clean up:** Save a backup copy of that private key (e.g., in a password manager — rotating keys later requires users to reinstall from a new `.flatpakref`), then remove the temporary directory:
 
    ```bash
-   gpg --armor --export-secret-keys <FINGERPRINT>
+   gpgconf --homedir "$tmp" --kill gpg-agent
+   rm -rf "$tmp"
    ```
-
-4. **Add the GitHub Actions secret:** In **Settings → Secrets and variables → Actions**, create a repository secret named `FLATPAK_GPG_PRIVATE_KEY` containing the entire `-----BEGIN PGP PRIVATE KEY BLOCK-----` … `-----END PGP PRIVATE KEY BLOCK-----` output. If your key has a passphrase, also add `FLATPAK_GPG_PASSPHRASE`.
-5. Keep a secure backup of the GPG private key. Rotating keys later requires users to reinstall from a new `.flatpakref`.
 
 ### Testing repo export locally
 
