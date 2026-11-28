@@ -169,6 +169,10 @@ const OLDER_BATCH: usize = 50;
 /// Typing pauses this long before the query goes to the server.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(450);
 
+/// The empty-state field shows a different animation after being out of view (a
+/// conversation or dialog open) for at least this long.
+const FIELD_CYCLE_AFTER: Duration = Duration::from_secs(60);
+
 /// What a server search ran for. Results only count while the search box,
 /// account, and folder still match.
 #[derive(Debug, Clone, PartialEq)]
@@ -898,6 +902,7 @@ impl MailApp {
             let mut bf =
                 BrailleField::new(theme_mode, BraillePattern::Drift, BrailleMask::Center, cx);
             bf.set_mode(braille_mode);
+            bf.cycle_patterns(FIELD_CYCLE_AFTER);
             bf.set_active(initial_field_active);
             bf
         });

@@ -96,11 +96,34 @@ pub fn braille_progress(ratio: f32, cells: usize) -> (String, String) {
     (filled, rest)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BraillePattern {
+    /// Slow interference of crossing sine waves.
     Drift,
+    /// Rings spreading from random points.
     Ripple,
+    /// Drift, frozen.
     Still,
+    /// Folded curtains of light hanging from a swaying hem, shimmering with fine rays.
+    Aurora,
+    /// Soft streaks falling down the dot columns at different speeds.
+    Rain,
+    /// Slow blobs that merge and split like a lava lamp.
+    Lava,
+    /// Sparse twinkling stars, with the odd shooting star.
+    Stars,
+}
+
+impl BraillePattern {
+    /// The animations [`BrailleField::cycle_patterns`] rotates through.
+    pub const ROTATION: [Self; 6] = [
+        Self::Drift,
+        Self::Ripple,
+        Self::Aurora,
+        Self::Rain,
+        Self::Lava,
+        Self::Stars,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +164,48 @@ impl BrailleMode {
             Self::Off => "Off",
         }
     }
+}
+
+/// Seconds between the rings the Ripple pattern starts on its own.
+const RIPPLE_INTERVAL: f32 = 2.6;
+
+/// When a cycling field may change pattern: only on coming back into view after being
+/// out of view for at least `after`, so the change itself is never seen.
+#[derive(Debug, Default)]
+struct PatternCycle {
+    /// `None` until [`BrailleField::cycle_patterns`] turns cycling on.
+    after: Option<Duration>,
+    hidden_since: Option<Instant>,
+}
+
+impl PatternCycle {
+    fn hide(&mut self, now: Instant) {
+        self.hidden_since.get_or_insert(now);
+    }
+
+    /// Returns whether the field should change pattern now that it is back in view.
+    fn show(&mut self, now: Instant) -> bool {
+        let hidden_since = self.hidden_since.take();
+        matches!(
+            (self.after, hidden_since),
+            (Some(after), Some(since)) if now.saturating_duration_since(since) >= after
+        )
+    }
+}
+
+/// The rotation pattern `roll` picks, never `current`.
+fn next_pattern(current: BraillePattern, roll: u64) -> BraillePattern {
+    let others: Vec<BraillePattern> = BraillePattern::ROTATION
+        .into_iter()
+        .filter(|&p| p != current)
+        .collect();
+    others[(roll % others.len() as u64) as usize]
+}
+
+/// A random number from the standard library's per-process random hash keys.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    RandomState::new().build_hasher().finish()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -444,6 +509,10 @@ struct GeoCache {
     col_sin1: Vec<f32>,
     col_sin3: Vec<f32>,
     col_cos3: Vec<f32>,
+    /// Per-column terms of the row-shaded patterns (see `RowShader`).
+    col_terms: Vec<[f32; COL_TERMS]>,
+    /// One row of row-shaded pattern values, before mask and density.
+    row_vals: Vec<f32>,
 }
 
 impl GeoCache {
@@ -509,6 +578,8 @@ impl GeoCache {
             col_sin1: vec![0.0; n_cols],
             col_sin3: vec![0.0; n_cols],
             col_cos3: vec![0.0; n_cols],
+            col_terms: vec![[0.0; COL_TERMS]; n_cols],
+            row_vals: vec![0.0; n_cols],
         }
     }
 }
@@ -553,6 +624,358 @@ fn glow_at(x: f32, y: f32, px_t: f32, py_t: f32, strength: f32) -> f32 {
     }
     let q = 1.0 - d2.sqrt() * (1.0 / FIELD_LENS);
     q * q * (3.0 - 2.0 * q) * strength
+}
+
+/// Per-column terms a row-shaded pattern keeps in `GeoCache::col_terms`.
+const COL_TERMS: usize = 6;
+
+/// Lit threshold for patterns drawn without dithering (Rain, Stars): dithering would break
+/// up their thin strokes and single dots, and this way a star fades through the lit
+/// levels instead of popping on at its dot's Bayer threshold.
+const FLAT_THRESH: f32 = 0.12;
+
+/// Integer hash (lowbias32) for the per-column and per-dot randomness of Rain and Stars.
+#[inline]
+fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Uniform `[0, 1)` from the top 24 bits of a hash.
+#[inline]
+fn unit(h: u32) -> f32 {
+    (h >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// Lava blobs: x angular speed, x phase, y angular speed, y phase, and radius as a
+/// fraction of the field's geometric-mean side. Incommensurate speeds keep the lamp
+/// from ever settling into a visible loop.
+const LAVA_BLOBS: [[f32; 5]; 7] = [
+    [0.050, 0.0, 0.110, 1.3, 0.110],
+    [0.037, 2.1, 0.083, 4.0, 0.085],
+    [0.061, 4.4, 0.127, 2.6, 0.070],
+    [0.029, 1.0, 0.071, 5.5, 0.120],
+    [0.043, 3.3, 0.097, 0.4, 0.078],
+    [0.055, 5.2, 0.061, 3.1, 0.095],
+    [0.033, 0.6, 0.139, 1.9, 0.062],
+];
+
+/// Seconds between shooting stars, and how long one lasts.
+const METEOR_PERIOD: f32 = 9.0;
+const METEOR_LIFE: f32 = 1.1;
+/// Half the width of a shooting star's stroke; wide enough to light a dot or two across
+/// at any angle.
+const METEOR_HALF_WIDTH: f32 = 5.0;
+
+/// A shooting star: head position, unit direction of travel, tail length, and a
+/// brightness that fades in and out over its flight.
+#[derive(Debug, Clone, Copy)]
+struct Meteor {
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    tail: f32,
+    fade: f32,
+}
+
+impl Meteor {
+    /// The shooting star in flight at time `t`, if any. Each `METEOR_PERIOD` slot gets
+    /// one, starting high in the field and falling at a random shallow angle.
+    fn at(t: f32, w: f32, h: f32) -> Option<Self> {
+        let slot = (t / METEOR_PERIOD).floor();
+        let age = t - slot * METEOR_PERIOD;
+        if !(0.0..METEOR_LIFE).contains(&age) {
+            return None;
+        }
+        let seed = hash32((slot as i64 as u32) ^ 0x5bd1_e995);
+        let start_x = w * (0.15 + 0.7 * unit(seed));
+        let start_y = h * (0.05 + 0.35 * unit(hash32(seed ^ 1)));
+        // 15 to 37 degrees below the horizontal, heading left or right.
+        let angle = 0.25 + 0.4 * unit(hash32(seed ^ 2));
+        let dir_x = angle.cos() * if seed & 1 == 0 { 1.0 } else { -1.0 };
+        let dir_y = angle.sin();
+        let travelled = age * 560.0;
+        Some(Self {
+            x: start_x + dir_x * travelled,
+            y: start_y + dir_y * travelled,
+            dx: dir_x,
+            dy: dir_y,
+            tail: travelled.min(170.0),
+            fade: (age * (std::f32::consts::PI / METEOR_LIFE)).sin(),
+        })
+    }
+
+    /// Vertical extent covered by the head and tail, padded by the stroke width.
+    fn rows(&self) -> (f32, f32) {
+        let tail_y = self.y - self.dy * self.tail;
+        (
+            self.y.min(tail_y) - METEOR_HALF_WIDTH,
+            self.y.max(tail_y) + METEOR_HALF_WIDTH,
+        )
+    }
+
+    #[inline]
+    fn value(&self, lx: f32, ly: f32) -> f32 {
+        let rx = lx - self.x;
+        let ry = ly - self.y;
+        let behind = -(rx * self.dx + ry * self.dy);
+        if behind < -3.0 || behind > self.tail {
+            return 0.0;
+        }
+        let across = (rx * self.dy - ry * self.dx).abs() * (1.0 / METEOR_HALF_WIDTH);
+        if across >= 1.0 {
+            return 0.0;
+        }
+        let q = 1.0 - behind.max(0.0) / self.tail.max(1.0);
+        1.6 * q * q * (1.0 - across * across) * self.fade
+    }
+}
+
+/// One frame of a pattern whose value is computed a row at a time: per-column terms
+/// once (`columns`), then each row from those (`row`). `FieldFrame::lit_dots_with_geo`
+/// then applies mask, density, pointer glow and thresholds, as it does for Drift.
+enum RowShader {
+    Aurora {
+        t: f32,
+        h: f32,
+    },
+    Rain {
+        t: f32,
+        h: f32,
+    },
+    Lava {
+        blobs: [(f32, f32, f32); LAVA_BLOBS.len()],
+    },
+    Stars {
+        t: f32,
+        meteor: Option<Meteor>,
+    },
+}
+
+impl RowShader {
+    fn new(pattern: BraillePattern, t: f32, w: f32, h: f32) -> Option<Self> {
+        Some(match pattern {
+            BraillePattern::Aurora => Self::Aurora { t, h },
+            BraillePattern::Rain => Self::Rain { t, h },
+            BraillePattern::Lava => {
+                let side = (w * h).sqrt();
+                Self::Lava {
+                    blobs: LAVA_BLOBS.map(|[wx, px, wy, py, rf]| {
+                        let r = side * rf;
+                        (
+                            w * (0.5 + 0.38 * (t * wx + px).sin()),
+                            h * (0.5 + 0.42 * (t * wy + py).sin()),
+                            r * r,
+                        )
+                    }),
+                }
+            }
+            BraillePattern::Stars => Self::Stars {
+                t,
+                meteor: Meteor::at(t, w, h),
+            },
+            BraillePattern::Drift | BraillePattern::Ripple | BraillePattern::Still => {
+                return None;
+            }
+        })
+    }
+
+    /// Whether values are Bayer-dithered (soft fields) or lit at a flat threshold
+    /// (thin strokes and points, which dithering would break up).
+    fn dithered(&self) -> bool {
+        matches!(self, Self::Aurora { .. } | Self::Lava { .. })
+    }
+
+    /// Fills the per-column terms for this frame.
+    fn columns(&self, col_lx: &[f32], terms: &mut [[f32; COL_TERMS]]) {
+        match *self {
+            Self::Aurora { t, h } => {
+                for (lx, out) in col_lx.iter().zip(terms.iter_mut()) {
+                    let lx = *lx;
+                    // Two curtain layers, split as sin(a + b) = sin a cos b + cos a sin b
+                    // so each dot only multiplies precomputed column and row terms.
+                    let (s1, c1) = (lx * 0.028 + t * 0.05).sin_cos();
+                    let (s2, c2) = (lx * 0.061 - t * 0.083).sin_cos();
+                    let shimmer = (lx * 0.13 + 0.9 * (lx * 0.031 + t * 0.21).sin()).sin();
+                    let rays = 0.55 + 0.225 * (1.0 + shimmer);
+                    let hem = h
+                        * (0.52
+                            + 0.1 * (lx * 0.0035 + t * 0.09).sin()
+                            + 0.04 * (lx * 0.009 - t * 0.16).sin());
+                    *out = [s1, c1, s2, c2, rays, hem];
+                }
+            }
+            Self::Rain { t, h } => {
+                for (gx, out) in terms.iter_mut().enumerate() {
+                    let seed = hash32((gx as u32).wrapping_mul(0x9e37_79b9) ^ 0x632b_e5ab);
+                    if unit(seed) >= 0.5 {
+                        *out = [0.0; COL_TERMS];
+                        continue;
+                    }
+                    // Nearer drops fall faster, with longer and brighter streaks.
+                    let near = unit(hash32(seed ^ 1));
+                    let speed = 45.0 + 135.0 * near;
+                    let tail = 70.0 + 170.0 * near;
+                    let bright = 0.6 + 0.55 * near;
+                    // The cycle is longer than the field, so one subtraction wraps a row.
+                    let period = h * (1.05 + 1.0 * unit(hash32(seed ^ 2))) + tail;
+                    let head = (t * speed + period * unit(hash32(seed ^ 3))).rem_euclid(period);
+                    *out = [head, period, tail, 1.0 / tail, bright, 0.0];
+                }
+            }
+            Self::Lava { .. } | Self::Stars { .. } => {}
+        }
+    }
+
+    /// Fills `row` with this row's values (zero where `mask` is zero). Returns whether
+    /// any value is non-zero.
+    fn row(
+        &self,
+        gy: usize,
+        ly: f32,
+        col_lx: &[f32],
+        terms: &[[f32; COL_TERMS]],
+        mask: &[f32],
+        row: &mut [f32],
+    ) -> bool {
+        let mut any = false;
+        match *self {
+            Self::Aurora { t, h } => {
+                let (sb1, cb1) = (2.2 * (ly * 0.009 + t * 0.19).sin()
+                    + 0.6 * (ly * 0.021 - t * 0.27).sin())
+                .sin_cos();
+                let (sb2, cb2) = (1.1 * (ly * 0.0071 - t * 0.23).sin()).sin_cos();
+                let inv_height = 1.0 / h.max(1.0);
+                for gx in 0..row.len() {
+                    let [sa1, ca1, sa2, ca2, rays, hem] = terms[gx];
+                    // Curtains hang from a bright hem and fade upwards; below the hem
+                    // they end within a few dots.
+                    let above = hem - ly;
+                    let env = if above < 0.0 {
+                        (1.0 + above * (1.0 / 14.0)).max(0.0) * 1.7
+                    } else {
+                        let k = (1.0 - above * inv_height).max(0.0);
+                        k * (1.0 + 0.7 / (1.0 + above * (1.0 / 20.0)))
+                    };
+                    row[gx] = if env > 0.0 && mask[gx] > 0.0 {
+                        let f1 = 0.5 + 0.5 * (sa1 * cb1 + ca1 * sb1);
+                        let f2 = 0.5 + 0.5 * (sa2 * cb2 + ca2 * sb2);
+                        any = true;
+                        (0.15 + 0.85 * f1 * f1 + 0.3 * f2 * f2) * rays * env * 1.2
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            Self::Rain { .. } => {
+                for gx in 0..row.len() {
+                    let [head, period, tail, inv_tail, bright, _] = terms[gx];
+                    row[gx] = if bright > 0.0 && mask[gx] > 0.0 {
+                        let mut behind = head - ly;
+                        if behind < 0.0 {
+                            behind += period;
+                        }
+                        if behind < tail {
+                            any = true;
+                            if behind < 3.0 {
+                                bright * 1.25
+                            } else {
+                                let q = 1.0 - behind * inv_tail;
+                                bright * q * (0.4 + 0.6 * q)
+                            }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            Self::Lava { ref blobs } => {
+                let dy2 = blobs.map(|(_, by, _)| (ly - by) * (ly - by) + 1.0);
+                for gx in 0..row.len() {
+                    row[gx] = if mask[gx] > 0.0 {
+                        let lx = col_lx[gx];
+                        let mut f = 0.0_f32;
+                        for (&(bx, _, r2), &dy2) in blobs.iter().zip(&dy2) {
+                            let dx = lx - bx;
+                            f += r2 / (dx * dx + dy2);
+                        }
+                        if f > 0.55 {
+                            // A soft rim around the iso-surface (f = 1), brightening
+                            // towards each blob's core.
+                            any = true;
+                            let edge = ((f - 0.55) * 2.5).min(1.0);
+                            edge * (0.68 + 0.42 * (1.0 - 1.0 / f).max(0.0))
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            Self::Stars { t, meteor } => {
+                let row_seed = (gy as u32).wrapping_mul(0x85eb_ca6b);
+                let cell_row_seed = ((gy / 4) as u32).wrapping_mul(0xc2b2_ae35) ^ 0x27d4_eb2f;
+                let meteor = meteor.filter(|m| {
+                    let (top, bottom) = m.rows();
+                    (top..=bottom).contains(&ly)
+                });
+                for gx in 0..row.len() {
+                    if mask[gx] <= 0.0 {
+                        row[gx] = 0.0;
+                        continue;
+                    }
+                    let mut v = 0.0_f32;
+                    // A few Braille cells hold a large star: a centre dot with arms to its
+                    // neighbours that only show near its peak.
+                    let cell = hash32(cell_row_seed ^ ((gx / 2) as u32).wrapping_mul(0x9e37_79b9));
+                    if cell & 63 == 0 {
+                        let dx = (gx & 1) as i32 - ((cell >> 6) & 1) as i32;
+                        let dy = (gy & 3) as i32 - 1 - ((cell >> 7) & 1) as i32;
+                        let reach = dx.abs() + dy.abs();
+                        if reach <= 1 {
+                            let b = twinkle(t, cell >> 8) * 1.3;
+                            v = if reach == 0 {
+                                b
+                            } else {
+                                (b * 0.75 - 0.3).max(0.0)
+                            };
+                        }
+                    }
+                    let seed = hash32(row_seed ^ (gx as u32).wrapping_mul(0x9e37_79b9));
+                    if seed & 1023 < 64 {
+                        let tier = seed >> 27;
+                        let peak = 0.55 + 0.5 * tier as f32 * (1.0 / 31.0);
+                        v = v.max(twinkle(t, seed >> 10) * peak);
+                    }
+                    if let Some(m) = &meteor {
+                        v = v.max(m.value(col_lx[gx], ly));
+                    }
+                    any |= v > 0.0;
+                    row[gx] = v;
+                }
+            }
+        }
+        any
+    }
+}
+
+/// A star's brightness in `[0, 1]` at `t`: a smooth rise and fall at a rate and phase
+/// taken from `seed`, every 2 to 8 seconds.
+#[inline]
+fn twinkle(t: f32, seed: u32) -> f32 {
+    let rate = 0.12 + 0.35 * (seed & 255) as f32 * (1.0 / 255.0);
+    let phase = ((seed >> 8) & 255) as f32 * (1.0 / 256.0);
+    let p = t * rate + phase;
+    let tri = 1.0 - (2.0 * (p - p.floor()) - 1.0).abs();
+    tri * tri * (3.0 - 2.0 * tri)
 }
 
 /// Everything the lit-dot pass reads, snapshotted at render time.
@@ -634,6 +1057,12 @@ impl FieldFrame {
                     sum += (-kk * kk).exp() * (-age * 0.5).exp();
                 }
                 sum * 1.2
+            }
+            BraillePattern::Aurora
+            | BraillePattern::Rain
+            | BraillePattern::Lava
+            | BraillePattern::Stars => {
+                unimplemented!("row-shaded patterns have no reference sampler")
             }
         }
     }
@@ -902,6 +1331,74 @@ impl FieldFrame {
                         }
 
                         if v > bayer_row[gx & 3] {
+                            out.push(LitDot {
+                                x: geo.col_x[gx],
+                                y,
+                                gx: gx as u32,
+                                gy: gy as u32,
+                                level: classify_level(v, sig),
+                            });
+                        }
+                    }
+                }
+            }
+            BraillePattern::Aurora
+            | BraillePattern::Rain
+            | BraillePattern::Lava
+            | BraillePattern::Stars => {
+                let Some(shader) = RowShader::new(self.pattern, self.t, w, h) else {
+                    return;
+                };
+                shader.columns(&geo.col_lx, &mut geo.col_terms);
+                let dithered = shader.dithered();
+                for gy in 0..n_rows {
+                    let ly = geo.row_ly[gy];
+                    let row_off = gy * n_cols;
+                    let mask_row = &geo.mask_val[row_off..row_off + n_cols];
+                    let row_glow_x = glow_box.and_then(|(min_x, max_x, min_y, max_y)| {
+                        (ly >= min_y && ly <= max_y).then_some((min_x, max_x))
+                    });
+                    let any = shader.row(
+                        gy,
+                        ly,
+                        &geo.col_lx,
+                        &geo.col_terms,
+                        mask_row,
+                        &mut geo.row_vals,
+                    );
+                    if !any && row_glow_x.is_none() {
+                        continue;
+                    }
+
+                    let bayer_base = (gy & 3) * 4;
+                    let bayer_row = [
+                        BAYER_THRESH[bayer_base],
+                        BAYER_THRESH[bayer_base + 1],
+                        BAYER_THRESH[bayer_base + 2],
+                        BAYER_THRESH[bayer_base + 3],
+                    ];
+                    let y = geo.row_y[gy];
+                    for gx in 0..n_cols {
+                        let mut v = geo.row_vals[gx] * mask_row[gx] * density_scale;
+                        let mut threshold = if dithered {
+                            bayer_row[gx & 3]
+                        } else {
+                            FLAT_THRESH
+                        };
+                        let mut sig = 0.0_f32;
+                        if let Some((min_x, max_x)) = row_glow_x {
+                            let lx = geo.col_lx[gx];
+                            if lx >= min_x && lx <= max_x {
+                                let l = self.pointer_glow(lx, ly);
+                                if l > v {
+                                    // The lens is always dithered, so it stays soft-edged.
+                                    v = l;
+                                    sig = l;
+                                    threshold = bayer_row[gx & 3];
+                                }
+                            }
+                        }
+                        if v > threshold {
                             out.push(LitDot {
                                 x: geo.col_x[gx],
                                 y,
@@ -1199,6 +1696,9 @@ impl FieldSlot {
 /// window actually draws it, so a hidden or minimized window (which the compositor stops
 /// drawing) costs no wakeups. A window that is visible but unfocused keeps animating.
 /// Static, Off, or inactive (covered by a dialog, or a conversation open) run no timers.
+///
+/// With [`BrailleField::cycle_patterns`], an animated field changes to another pattern
+/// of [`BraillePattern::ROTATION`], but only while it is out of view.
 pub struct BrailleField {
     pub theme_mode: ThemeMode,
     pub pattern: BraillePattern,
@@ -1215,6 +1715,7 @@ pub struct BrailleField {
     trail: Vec<(f32, f32, f32)>,
     ripples: Vec<Ripple>,
     last_auto_ripple: f32,
+    cycle: PatternCycle,
     /// Bumped whenever the lit pattern may have changed; keys the lit-block cache.
     generation: u64,
     last_frame_at: Option<Instant>,
@@ -1250,6 +1751,7 @@ impl BrailleField {
             trail: Vec::new(),
             ripples: Vec::new(),
             last_auto_ripple: 0.0,
+            cycle: PatternCycle::default(),
             generation: 0,
             last_frame_at: None,
             tick_pending: false,
@@ -1281,10 +1783,12 @@ impl BrailleField {
         if self.mode == mode {
             return false;
         }
+        let was_shown = self.shown();
         self.mode = mode;
         self.hovering = false;
         self.lens_intensity = 0.0;
         self.trail.clear();
+        self.visibility_changed(was_shown);
         self.invalidate();
         self.stop_ticking_if_idle();
         true
@@ -1296,12 +1800,14 @@ impl BrailleField {
         if self.active == active {
             return false;
         }
+        let was_shown = self.shown();
         self.active = active;
         if !active {
             self.hovering = false;
             self.lens_intensity = 0.0;
             self.trail.clear();
         }
+        self.visibility_changed(was_shown);
         self.invalidate();
         self.stop_ticking_if_idle();
         true
@@ -1323,6 +1829,48 @@ impl BrailleField {
                 });
             }
         }
+        self.invalidate();
+        self.stop_ticking_if_idle();
+    }
+
+    /// Rotates through [`BraillePattern::ROTATION`]: an animated field not yet on screen
+    /// starts on a random pattern, and moves to a different one when it comes back into
+    /// view after being out of view (inactive or Off) for at least `after`. It never
+    /// changes on screen, and a Static field keeps its pattern.
+    pub fn cycle_patterns(&mut self, after: Duration) {
+        self.cycle.after = Some(after);
+        if self.mode == BrailleMode::Animated && !self.shown() {
+            self.switch_pattern();
+        }
+    }
+
+    /// Whether the field is on screen (or would be, were the window visible).
+    fn shown(&self) -> bool {
+        self.active && self.mode != BrailleMode::Off
+    }
+
+    /// Records the field leaving or returning to view, and switches patterns if it was
+    /// away long enough.
+    fn visibility_changed(&mut self, was_shown: bool) {
+        let now = Instant::now();
+        let shown = self.shown();
+        if was_shown && !shown {
+            self.cycle.hide(now);
+        } else if !was_shown && shown && self.cycle.show(now) && self.mode == BrailleMode::Animated
+        {
+            self.switch_pattern();
+        }
+    }
+
+    /// Switches to a random rotation pattern other than the current one, at a random
+    /// point in its animation.
+    fn switch_pattern(&mut self) {
+        let roll = random_u64();
+        self.pattern = next_pattern(self.pattern, roll);
+        self.time = 12.0 + ((roll >> 32) % 600) as f32;
+        self.ripples.clear();
+        // Ripple starts its first ring on the next frame.
+        self.last_auto_ripple = self.time - RIPPLE_INTERVAL;
         self.invalidate();
         self.stop_ticking_if_idle();
     }
@@ -1415,7 +1963,7 @@ impl BrailleField {
         }
         if self.mode == BrailleMode::Animated
             && self.pattern == BraillePattern::Ripple
-            && self.time - self.last_auto_ripple > 2.6
+            && self.time - self.last_auto_ripple > RIPPLE_INTERVAL
         {
             self.last_auto_ripple = self.time;
             let b = self.slot.get().unwrap_or_default();
@@ -1786,6 +2334,153 @@ mod tests {
                 ((tw + 2 * TILE_PAD) * (th + 2 * TILE_PAD) * 4) / 1024,
             );
         }
+
+        // Every rotation pattern at 1920x1080: CPU per frame, and how many distinct block
+        // sprites a minute of animation needs (the cache holds `MAX_BLOCK_SPRITES`).
+        let (w, h, scale) = (1920.0_f32, 1080.0_f32, 1.0_f32);
+        let g = DeviceGeometry::for_scale(scale);
+        let (bw, bh) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        for pattern in BraillePattern::ROTATION {
+            let mut frame = frame_with_lens(w * 0.5, h * 0.5);
+            frame.pattern = pattern;
+            frame.mask = BrailleMask::Center;
+            frame.lens_intensity = 0.0;
+            let mut geo = None;
+            let mut dots = Vec::new();
+            let mut blocks = Vec::new();
+            let mut keys = std::collections::HashSet::new();
+            let (mut lit, mut sprites) = (0usize, 0usize);
+            let n = 60 * 12;
+            let mut elapsed = Duration::ZERO;
+            for i in 0..n {
+                frame.t = 40.0 + i as f32 * FRAME_SECS_IDLE;
+                frame.ripples = auto_ripples(frame.t, w, h);
+                let t0 = std::time::Instant::now();
+                frame.lit_dots_with_geo(w, h, scale, g, bw, bh, &mut geo, &mut dots);
+                group_into_blocks(&dots, g, &mut blocks);
+                elapsed += t0.elapsed();
+                keys.extend(blocks.iter().map(|b| b.key));
+                lit += dots.len();
+                sprites += blocks.len();
+            }
+            println!(
+                "{pattern:?}: {:.3} ms/frame, {} lit dots in {} sprites on average, {} distinct sprites in a minute",
+                elapsed.as_secs_f64() * 1000.0 / n as f64,
+                lit / n,
+                sprites / n,
+                keys.len(),
+            );
+        }
+    }
+
+    /// Ripples as `BrailleField::tick` spawns them for the Ripple pattern, up to `t`.
+    fn auto_ripples(t: f32, w: f32, h: f32) -> Vec<Ripple> {
+        let mut out = vec![Ripple {
+            x: w * 0.5,
+            y: h * 0.5,
+            start_t: 12.0,
+        }];
+        // `tick` starts a ring on the first frame past the interval.
+        let mut at = 12.0 + RIPPLE_INTERVAL + 0.01;
+        while at <= t {
+            out.push(Ripple {
+                x: w * (0.2 + 0.6 * ((at * 1.37).sin() * 0.5 + 0.5)),
+                y: h * (0.2 + 0.6 * ((at * 0.91).cos() * 0.5 + 0.5)),
+                start_t: at,
+            });
+            at += RIPPLE_INTERVAL + 0.01;
+        }
+        out.retain(|r| t - r.start_t < 7.0);
+        out
+    }
+
+    /// Renders frames of every rotation pattern as PNG contact sheets, to judge how they
+    /// look. Run with
+    /// `BRAILLE_PREVIEW_DIR=/some/dir cargo test -p filament-ui --release -- --ignored preview_patterns`.
+    #[test]
+    #[ignore]
+    fn preview_patterns() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("BRAILLE_PREVIEW_DIR").expect("set BRAILLE_PREVIEW_DIR"),
+        );
+        let theme_mode = match std::env::var("BRAILLE_PREVIEW_THEME").as_deref() {
+            Ok("light") => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        };
+        let theme = FilamentTheme::from_mode(theme_mode);
+        let scale: f32 = std::env::var("BRAILLE_PREVIEW_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0);
+        let (w, h) = (880.0_f32, 560.0_f32);
+        let start: f32 = std::env::var("BRAILLE_PREVIEW_T")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(40.0);
+        let step: f32 = std::env::var("BRAILLE_PREVIEW_STEP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.5);
+        let g = DeviceGeometry::for_scale(scale);
+        let (bw, bh) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        let blend = |c: Hsla, a: f32| {
+            let [br, bg_, bb] = rgb8(theme.bg);
+            let [r, gg, b] = rgb8(c);
+            let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * a).round() as u8;
+            image::Rgba([mix(br, r), mix(bg_, gg), mix(bb, b), 255])
+        };
+        let unlit = blend(theme.dot, ALPHA_UNLIT);
+        let levels = [
+            blend(theme.dot, ALPHA_LIT[0]),
+            blend(theme.dot, ALPHA_LIT[1]),
+            blend(theme.dot, ALPHA_LIT[2]),
+            blend(theme.sig, ALPHA_SIG[0]),
+            blend(theme.sig, ALPHA_SIG[1]),
+            blend(theme.sig, ALPHA_SIG[2]),
+        ];
+        let gap = 12u32;
+        for pattern in BraillePattern::ROTATION {
+            let mut sheet = RgbaImage::from_pixel(
+                bw * 2 + gap * 3,
+                bh * 2 + gap * 3,
+                image::Rgba([60, 60, 60, 255]),
+            );
+            for i in 0..4u32 {
+                let t = start + i as f32 * step;
+                let frame = FieldFrame {
+                    pattern,
+                    mask: BrailleMask::Center,
+                    density: 0.5,
+                    t,
+                    pointer: (-10_000.0, -10_000.0),
+                    lens_intensity: 0.0,
+                    trail: Vec::new(),
+                    ripples: auto_ripples(t, w, h),
+                };
+                let mut dots = Vec::new();
+                frame.lit_dots(w, h, scale, g, bw, bh, &mut dots);
+                let (ox, oy) = (gap + (i % 2) * (bw + gap), gap + (i / 2) * (bh + gap));
+                for y in 0..bh {
+                    for x in 0..bw {
+                        sheet.put_pixel(ox + x, oy + y, blend(theme.bg, 0.0));
+                    }
+                }
+                let mut put = |x0: u32, y0: u32, c: image::Rgba<u8>| {
+                    for y in y0..(y0 + g.dot).min(bh) {
+                        for x in x0..(x0 + g.dot).min(bw) {
+                            sheet.put_pixel(ox + x, oy + y, c);
+                        }
+                    }
+                };
+                g.for_each_dot(bw, bh, |_, _, x, y| put(x, y, unlit));
+                for d in &dots {
+                    put(d.x, d.y, levels[d.level as usize]);
+                }
+            }
+            let path = dir.join(format!("{pattern:?}.png").to_lowercase());
+            sheet.save(&path).expect("write preview");
+            println!("{}", path.display());
+        }
     }
 
     #[test]
@@ -1945,6 +2640,10 @@ mod tests {
                 (BraillePattern::Drift, 0.0),
                 (BraillePattern::Drift, 1.0),
                 (BraillePattern::Ripple, 0.7),
+                (BraillePattern::Aurora, 0.0),
+                (BraillePattern::Rain, 0.5),
+                (BraillePattern::Lava, 0.0),
+                (BraillePattern::Stars, 1.0),
             ] {
                 let mut frame = frame_with_lens(250.0, 160.0);
                 frame.pattern = pattern;
@@ -2012,6 +2711,108 @@ mod tests {
             }
         }
         assert_eq!(painted, 16 * g.dot * g.dot, "16 dots of dot x dot pixels");
+    }
+
+    #[test]
+    fn rotation_patterns_animate_inside_the_mask() {
+        let g = DeviceGeometry::for_scale(1.0);
+        let (w, h) = (900.0_f32, 600.0_f32);
+        let (bw, bh) = (900u32, 600u32);
+        for pattern in BraillePattern::ROTATION {
+            let mut frame = frame_with_lens(-10_000.0, -10_000.0);
+            frame.pattern = pattern;
+            frame.mask = BrailleMask::Center;
+            frame.lens_intensity = 0.0;
+            // Stars needs a moment with a shooting star in flight to cover its stroke.
+            frame.t = 45.4;
+            frame.ripples = auto_ripples(frame.t, w, h);
+            let mut geo = None;
+            let mut first = Vec::new();
+            frame.lit_dots_with_geo(w, h, 1.0, g, bw, bh, &mut geo, &mut first);
+            assert!(!first.is_empty(), "{pattern:?} lights nothing");
+
+            // Nothing lights where the Center mask is zero, around the empty-state text.
+            let half = g.dot as f32 * 0.5;
+            for d in &first {
+                let dx = (d.x as f32 + half - w * 0.5) / (w * 0.5);
+                let dy = (d.y as f32 + half - h * 0.5) / (h * 0.5);
+                assert!(
+                    (dx * dx + dy * dy).sqrt() > 0.31,
+                    "{pattern:?} lit a masked dot at ({}, {})",
+                    d.x,
+                    d.y
+                );
+                assert!(d.level <= 2, "{pattern:?} used the signal colour");
+            }
+
+            frame.t += 0.5;
+            frame.ripples = auto_ripples(frame.t, w, h);
+            let mut later = Vec::new();
+            frame.lit_dots_with_geo(w, h, 1.0, g, bw, bh, &mut geo, &mut later);
+            assert_ne!(first, later, "{pattern:?} is not animated");
+        }
+    }
+
+    #[test]
+    fn pointer_lens_shows_over_row_shaded_patterns() {
+        let g = DeviceGeometry::for_scale(1.0);
+        for pattern in [BraillePattern::Aurora, BraillePattern::Stars] {
+            let mut frame = frame_with_lens(150.0, 100.0);
+            frame.pattern = pattern;
+            frame.mask = BrailleMask::Center;
+            frame.t = 30.0;
+            let mut dots = Vec::new();
+            frame.lit_dots(300.0, 200.0, 1.0, g, 300, 200, &mut dots);
+            assert!(dots.iter().any(|d| d.level == 5), "{pattern:?}");
+            // The pattern is masked out at the centre, so the lens is all that lights there.
+            let centre = dots.iter().filter(|d| {
+                let dx = (d.x as f32 + 1.0 - 150.0) / 150.0;
+                let dy = (d.y as f32 + 1.0 - 100.0) / 100.0;
+                dx * dx + dy * dy < 0.3 * 0.3
+            });
+            assert!(centre.clone().count() > 20, "{pattern:?}");
+            assert!(centre.into_iter().all(|d| d.level >= 3), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn cycle_changes_pattern_only_after_long_enough_out_of_view() {
+        let t0 = Instant::now();
+        let after = Duration::from_secs(60);
+
+        let mut off = PatternCycle::default();
+        off.hide(t0);
+        assert!(!off.show(t0 + after * 2), "cycling was never turned on");
+
+        let mut cycle = PatternCycle {
+            after: Some(after),
+            hidden_since: None,
+        };
+        assert!(!cycle.show(t0), "never hidden");
+        cycle.hide(t0);
+        assert!(!cycle.show(t0 + after / 2), "back too soon");
+        cycle.hide(t0 + after);
+        assert!(cycle.show(t0 + after * 2), "away long enough");
+        assert!(!cycle.show(t0 + after * 3), "each absence counts once");
+
+        // Hiding again while already hidden keeps the first time it went away.
+        cycle.hide(t0);
+        cycle.hide(t0 + after / 2);
+        assert!(cycle.show(t0 + after));
+    }
+
+    #[test]
+    fn next_pattern_always_changes_and_reaches_every_other_pattern() {
+        for current in BraillePattern::ROTATION {
+            let reached: std::collections::HashSet<_> =
+                (0..64).map(|roll| next_pattern(current, roll)).collect();
+            assert!(!reached.contains(&current));
+            assert_eq!(reached.len(), BraillePattern::ROTATION.len() - 1);
+        }
+        let from_still: std::collections::HashSet<_> = (0..64)
+            .map(|roll| next_pattern(BraillePattern::Still, roll))
+            .collect();
+        assert_eq!(from_still.len(), BraillePattern::ROTATION.len());
     }
 
     #[test]
