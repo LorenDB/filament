@@ -72,16 +72,23 @@ impl AccountConfig {
         matches!(self.provider, ProviderKind::Gmail | ProviderKind::Outlook)
     }
 
-    pub fn purelymail_preset(id: impl Into<String>, email: impl Into<String>) -> Self {
+    /// Password IMAP/SMTP account. Hosts are placeholders until server lookup
+    /// or the account form fills them in.
+    pub fn imap_preset(id: impl Into<String>, email: impl Into<String>) -> Self {
         let email = email.into();
+        let label = email
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.trim().to_string())
+            .filter(|domain| !domain.is_empty())
+            .unwrap_or_else(|| "IMAP".to_string());
         Self {
             id: id.into(),
-            label: "Purelymail".to_string(),
+            label,
             email: email.clone(),
-            provider: ProviderKind::Purelymail,
-            imap_host: "imap.purelymail.com".to_string(),
+            provider: ProviderKind::Imap,
+            imap_host: String::new(),
             imap_port: 993,
-            smtp_host: "smtp.purelymail.com".to_string(),
+            smtp_host: String::new(),
             smtp_port: 465,
             auth: AuthConfig::Password { username: email },
             display_name: None,
@@ -348,7 +355,9 @@ mod tests {
 
     fn sample() -> AppConfig {
         let mut cfg = AppConfig::default();
-        let mut acc = AccountConfig::purelymail_preset("me", "me@example.com");
+        let mut acc = AccountConfig::imap_preset("me", "me@example.com");
+        acc.imap_host = "imap.example.com".to_string();
+        acc.smtp_host = "smtp.example.com".to_string();
         acc.display_name = Some("Ada Lovelace".to_string());
         cfg.accounts.push(acc);
         cfg
@@ -462,7 +471,7 @@ mod tests {
     fn display_name_defaults_and_formats() {
         let raw = r#"
             id = "a"
-            label = "Purelymail"
+            label = "example.com"
             email = "me@example.com"
             provider = "purelymail"
             imap_host = "imap.example.com"
@@ -472,6 +481,10 @@ mod tests {
             auth = { method = "password", username = "me@example.com" }
         "#;
         let mut acc: AccountConfig = toml::from_str(raw).unwrap();
+        assert_eq!(acc.provider, ProviderKind::Imap);
+        let saved = toml::to_string(&acc).unwrap();
+        assert!(saved.contains("provider = \"imap\""), "{saved}");
+        assert!(!saved.contains("purelymail"), "{saved}");
         assert_eq!(acc.display_name, None);
         assert_eq!(acc.from_display(), "me@example.com");
         acc.display_name = Some("   ".to_string());
@@ -489,7 +502,7 @@ mod tests {
         let outlook = AccountConfig::outlook_preset("o", "a@outlook.com", "ms-client");
         assert!(gmail.provider.oauth_only());
         assert!(outlook.provider.oauth_only());
-        assert!(!AccountConfig::purelymail_preset("p", "a@example.com").provider.oauth_only());
+        assert!(!AccountConfig::imap_preset("p", "a@example.com").provider.oauth_only());
         let raw = toml::to_string(&gmail).unwrap();
         assert!(raw.contains("o_auth2_pkce"), "{raw}");
         assert!(raw.contains("google-client"), "{raw}");

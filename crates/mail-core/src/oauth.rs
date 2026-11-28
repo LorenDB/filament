@@ -77,7 +77,7 @@ pub fn builtin_client_id(kind: ProviderKind) -> Option<&'static str> {
     match kind {
         ProviderKind::Gmail => Some(KMAIL_GOOGLE_CLIENT_ID),
         ProviderKind::Outlook => Some(KMAIL_MICROSOFT_CLIENT_ID),
-        ProviderKind::Purelymail => None,
+        ProviderKind::Imap => None,
     }
 }
 
@@ -171,8 +171,8 @@ fn oauth_client(cfg: &AccountConfig) -> anyhow::Result<OAuthClient<'_>> {
                 }
                 ProviderKind::Gmail => (configured, None, &GOOGLE),
                 ProviderKind::Outlook => (configured, None, &MICROSOFT),
-                ProviderKind::Purelymail => {
-                    anyhow::bail!("Purelymail uses a password, not OAuth2")
+                ProviderKind::Imap => {
+                    anyhow::bail!("IMAP accounts use a password, not OAuth2")
                 }
             };
             let configured_secret = client_secret
@@ -1089,7 +1089,7 @@ mod tests {
 
     #[test]
     fn password_provider_cannot_start_oauth() {
-        let cfg = AccountConfig::purelymail_preset("p", "a@example.com");
+        let cfg = AccountConfig::imap_preset("p", "a@example.com");
         let err = AuthSession::start(&cfg).unwrap_err();
         assert!(err.to_string().contains("password"), "{err:#}");
     }

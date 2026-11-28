@@ -40,7 +40,7 @@ pub enum SyncEvent {
 }
 
 /// Clean boundary between the UI/store and live protocol backends
-/// (Purelymail IMAP/SMTP, Gmail XOAUTH2, Outlook XOAUTH2 / Graph).
+/// (generic IMAP/SMTP, Gmail XOAUTH2, Outlook XOAUTH2).
 pub trait MailProvider: Send + Sync {
     fn account_id(&self) -> &str;
     fn sync_folder(&self, folder: FolderRole) -> anyhow::Result<Vec<Thread>>;

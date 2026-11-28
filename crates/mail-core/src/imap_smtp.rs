@@ -1607,7 +1607,7 @@ mod tests {
     }
 
     fn account(display_name: Option<&str>) -> AccountConfig {
-        let mut cfg = AccountConfig::purelymail_preset("me", "me@example.com");
+        let mut cfg = AccountConfig::imap_preset("me", "me@example.com");
         cfg.display_name = display_name.map(str::to_string);
         cfg
     }
@@ -1631,13 +1631,13 @@ mod tests {
     fn oauth_accounts_send_with_xoauth2_and_passwords_do_not() {
         let gmail = AccountConfig::gmail_preset("g", "a@gmail.com", "cid");
         let outlook = AccountConfig::outlook_preset("o", "a@outlook.com", "cid");
-        let purely = AccountConfig::purelymail_preset("p", "a@example.com");
+        let password = AccountConfig::imap_preset("p", "a@example.com");
         assert_eq!(
             smtp_auth_mechanisms(&gmail),
             Some(vec![Mechanism::Xoauth2])
         );
         assert_eq!(smtp_auth_mechanisms(&outlook), smtp_auth_mechanisms(&gmail));
-        assert_eq!(smtp_auth_mechanisms(&purely), None);
+        assert_eq!(smtp_auth_mechanisms(&password), None);
 
         let creds = Credentials::new("a@gmail.com".to_string(), "tok".to_string());
         let raw = Mechanism::Xoauth2.response(&creds, None).unwrap();

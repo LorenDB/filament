@@ -617,7 +617,7 @@ mod tests {
         let config_path = dir.join("config.toml");
         let mut cfg = AppConfig::default();
         cfg.accounts
-            .push(AccountConfig::purelymail_preset("acc", "me@example.com"));
+            .push(AccountConfig::imap_preset("acc", "me@example.com"));
         cfg.save_to(&config_path).unwrap();
         let server = Server {
             db_path,

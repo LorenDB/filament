@@ -4,7 +4,10 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    Purelymail,
+    /// Any password IMAP/SMTP server. `provider = "purelymail"` in an older
+    /// config.toml is this same variant.
+    #[serde(alias = "purelymail")]
+    Imap,
     Gmail,
     Outlook,
 }
@@ -12,7 +15,7 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Purelymail => "Purelymail",
+            Self::Imap => "IMAP",
             Self::Gmail => "Gmail",
             Self::Outlook => "Outlook",
         }
@@ -20,7 +23,7 @@ impl ProviderKind {
 
     pub fn short_tag(self) -> &'static str {
         match self {
-            Self::Purelymail => "purelymail",
+            Self::Imap => "imap",
             Self::Gmail => "gmail",
             Self::Outlook => "outlook",
         }
@@ -1481,7 +1484,7 @@ mod tests {
             id: "acc".to_string(),
             label: "Me".to_string(),
             email: ME.to_string(),
-            provider: ProviderKind::Purelymail,
+            provider: ProviderKind::Imap,
             status: AccountStatus::Connected,
         };
         MailStore::new(vec![account], vec![t])

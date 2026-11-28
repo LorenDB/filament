@@ -13,7 +13,7 @@ filamentmail/
     └── filament-mcp/   # Read-only MCP server over the local cache, for agents debugging the app
 ```
 
-- **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (Purelymail, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, customizable keyboard shortcuts, and dark/light theme switching.
+- **Phase 1 (Current):** Complete Filament GPUI shell with mock accounts (IMAP, Gmail, Outlook), 30fps `BrailleField` empty state with pointer glow, crop-mark corner bracket panels, virtualized thread list, instant search, quick reply & compose modal, `Ctrl+K` command palette, customizable keyboard shortcuts, and dark/light theme switching.
 - **Phase 2–3 (Next):** Wire `mail-core::MailProvider` to SQLite + FTS5 local cache, OS keyring (`keyring`), and `async-imap` + `lettre`. Gmail and Outlook sign in with OAuth2 in the browser (`XOAUTH2`; no mailbox password). Until Filament has its own OAuth clients, sign-in borrows the desktop client ids KMail publishes.
 - **Long-term:** In-app HTML email rendering via an offscreen pure-Rust HTML/CSS layout engine (e.g., Blitz) without embedding WebKit/Chromium.
 
@@ -156,11 +156,18 @@ The server opens the database read-only and never runs migrations, so it's safe 
 
 Credentials and OAuth2 refresh tokens will be stored in your OS keyring (Secret Service / KWallet), never in plaintext config files.
 
-### 1. Purelymail (IMAP + SMTP)
-Purelymail uses standard password / App Password authentication (no OAuth2):
-- **IMAP:** `imap.purelymail.com:993` (TLS)
-- **SMTP:** `smtp.purelymail.com:465` (TLS) or `587` (STARTTLS)
-- If 2FA is enabled on Purelymail, create an **App Password** in the Purelymail panel.
+### 1. IMAP / SMTP
+Any provider that accepts a password or app password (no OAuth2). Choose **IMAP / SMTP**, enter the address, and **Look up servers**. Filament checks the same places other clients do, and stops at the first answer that names both servers:
+
+1. `https://autoconfig.<domain>/mail/config-v1.1.xml`
+2. `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`
+3. Thunderbird's ISP database, `https://autoconfig.thunderbird.net/v1.1/<domain>`
+4. DNS SRV (`_imaps` / `_imap`, `_submissions` / `_submission`)
+5. A guess: `imap.<domain>:993` and `smtp.<domain>:465`
+
+The address is included on the first two requests, because a provider's own file can return per-account settings. The ISP database is asked with the domain only.
+
+Those hosts stay editable. Add `:port` when the port is not the one shown (993 is implicit TLS, anything else is STARTTLS; SMTP uses 465 for implicit TLS). If the provider has 2FA, use an app password. An older config with `provider = "purelymail"` still loads as this account type.
 
 ### 2. Personal Gmail (OAuth2 only)
 Gmail does not use a mailbox password. Filament temporarily borrows the installed-app client KMail publishes in libkgapi (`554041944266.apps.googleusercontent.com`, with the secret from the same source). The sign-in matches that client: loopback on `http://127.0.0.1:<port>` (no trailing slash), the `https://mail.google.com/` and userinfo email scopes, and no PKCE. Choose **Gmail (OAuth2)**, leave the client ID blank, and approve access in the browser. Turn on IMAP in Gmail settings. Paste your own desktop client ID only if you do not want the borrowed one.
@@ -173,15 +180,15 @@ Example `~/.config/filamentmail/config.toml`:
 theme = "dark"
 
 [[accounts]]
-id = "purelymail"
-label = "Purelymail"
-email = "you@yourdomain.com"
-provider = "purelymail"
-imap_host = "imap.purelymail.com"
+id = "you-example-com"
+label = "example.com"
+email = "you@example.com"
+provider = "imap"
+imap_host = "imap.example.com"
 imap_port = 993
-smtp_host = "smtp.purelymail.com"
+smtp_host = "smtp.example.com"
 smtp_port = 465
-auth = { method = "password", username = "you@yourdomain.com" }
+auth = { method = "password", username = "you@example.com" }
 
 [[accounts]]
 id = "gmail"

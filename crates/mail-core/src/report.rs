@@ -1123,7 +1123,7 @@ mod tests {
         let mut t = temp_db();
         let rich = insert_raw(&mut t.db, "INBOX", 7, RICH);
         let root = scratch("bundle");
-        let cfg = AccountConfig::purelymail_preset("acc", "me@example.com");
+        let cfg = AccountConfig::imap_preset("acc", "me@example.com");
         let ro = MailDb::open_read_only(&t.dir.join("mail.db")).unwrap();
 
         let dir = write_report(&ro, &rich, Some(&cfg), Ok(RICH.as_bytes()), &root).unwrap();

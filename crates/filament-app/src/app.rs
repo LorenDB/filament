@@ -25,6 +25,7 @@ use gpui::{
     uniform_list,
 };
 use futures::StreamExt;
+use mail_core::autoconfig;
 use mail_core::imap_smtp::{SentMessage, SyncReport};
 use mail_core::imap_worker::group_by_mailbox;
 use mail_core::{
@@ -475,6 +476,16 @@ pub struct MailApp {
     add_oauth_url: Option<String>,
     add_imap_host: TextBuffer,
     add_smtp_host: TextBuffer,
+    add_imap_port: u16,
+    add_smtp_port: u16,
+    /// Set when the address in the form was already looked up, so leaving the
+    /// email field again doesn't replace servers the user then edited.
+    add_looked_up_email: Option<String>,
+    add_lookup_note: Option<String>,
+    add_lookup_running: bool,
+    /// Bumped whenever a lookup starts or the preset changes, so a late
+    /// result can't fill the form for a different address.
+    add_lookup_gen: u64,
     add_display_name: TextBuffer,
     add_connecting: bool,
     add_error: Option<String>,
@@ -647,6 +658,38 @@ fn pinned_reader_header(handle: &ScrollHandle, spans: &[ReaderSpan]) -> Option<(
     chosen
 }
 
+/// `host` or `host:port`. An unparsable suffix keeps the whole string and
+/// the port already chosen for this field.
+fn split_host_port(text: &str, default_port: u16) -> Option<(String, u16)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some((host, port)) = text.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port.parse::<u16>()
+        && port > 0
+    {
+        return Some((host.to_string(), port));
+    }
+    Some((text.to_string(), default_port))
+}
+
+fn host_field_label(kind: &str, text: &str, default_port: u16, imap: bool) -> String {
+    let port = split_host_port(text, default_port)
+        .map(|(_, port)| port)
+        .unwrap_or(default_port);
+    let mode = if imap {
+        if port == 993 { "TLS" } else { "STARTTLS" }
+    } else if port == 465 {
+        "TLS"
+    } else {
+        "STARTTLS"
+    };
+    format!("{kind} host ({port} {mode})")
+}
+
 impl MailApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, demo_mode: bool) -> Self {
         let focus_handle = cx.focus_handle();
@@ -668,7 +711,7 @@ impl MailApp {
         } else if show_onboarding {
             (
                 MailStore::new(Vec::new(), Vec::new()),
-                "Welcome · connect Purelymail or Gmail".to_string(),
+                "Welcome · connect an account".to_string(),
             )
         } else {
             let accounts = build_accounts_from_config(&config);
@@ -726,7 +769,7 @@ impl MailApp {
             .accounts
             .first()
             .map(|a| a.id.clone())
-            .unwrap_or_else(|| "purelymail".to_string());
+            .unwrap_or_else(|| "mail".to_string());
 
         let theme_mode = if config.theme.eq_ignore_ascii_case("light") {
             ThemeMode::Light
@@ -792,13 +835,19 @@ impl MailApp {
             compose_error: None,
             pending_permanent_delete: None,
             add_account_open: false,
-            add_preset: ProviderKind::Purelymail,
+            add_preset: ProviderKind::Imap,
             add_email: TextBuffer::new(),
             add_password: TextBuffer::new(),
             add_client_id: TextBuffer::new(),
             add_oauth_url: None,
-            add_imap_host: TextBuffer::from_text("imap.purelymail.com"),
-            add_smtp_host: TextBuffer::from_text("smtp.purelymail.com"),
+            add_imap_host: TextBuffer::new(),
+            add_smtp_host: TextBuffer::new(),
+            add_imap_port: 993,
+            add_smtp_port: 465,
+            add_looked_up_email: None,
+            add_lookup_note: None,
+            add_lookup_running: false,
+            add_lookup_gen: 0,
             add_display_name: TextBuffer::new(),
             add_connecting: false,
             add_error: None,
@@ -3428,7 +3477,7 @@ impl MailApp {
         self.add_connecting = false;
         self.add_error = None;
         self.add_oauth_url = None;
-        self.apply_add_preset(ProviderKind::Purelymail);
+        self.apply_add_preset(ProviderKind::Imap);
         self.active_input = ActiveInput::AddEmail;
         cx.notify();
     }
@@ -3447,18 +3496,28 @@ impl MailApp {
     fn apply_add_preset(&mut self, preset: ProviderKind) {
         self.add_preset = preset;
         self.add_error = None;
+        self.add_lookup_gen = self.add_lookup_gen.wrapping_add(1);
+        self.add_lookup_running = false;
+        self.add_looked_up_email = None;
+        self.add_lookup_note = None;
         match preset {
-            ProviderKind::Purelymail => {
-                self.add_imap_host.set_text("imap.purelymail.com");
-                self.add_smtp_host.set_text("smtp.purelymail.com");
+            ProviderKind::Imap => {
+                self.add_imap_host.clear();
+                self.add_smtp_host.clear();
+                self.add_imap_port = 993;
+                self.add_smtp_port = 465;
             }
             ProviderKind::Gmail => {
                 self.add_imap_host.set_text("imap.gmail.com");
                 self.add_smtp_host.set_text("smtp.gmail.com");
+                self.add_imap_port = 993;
+                self.add_smtp_port = 465;
             }
             ProviderKind::Outlook => {
                 self.add_imap_host.set_text("outlook.office365.com");
                 self.add_smtp_host.set_text("smtp-mail.outlook.com");
+                self.add_imap_port = 993;
+                self.add_smtp_port = 587;
             }
         }
         if preset.oauth_only() && self.active_input == ActiveInput::AddPassword {
@@ -3466,6 +3525,82 @@ impl MailApp {
         } else if !preset.oauth_only() && self.active_input == ActiveInput::AddClientId {
             self.active_input = ActiveInput::AddPassword;
         }
+    }
+
+    /// Looks the address up once. A second pass through the email field
+    /// leaves servers the user has since edited.
+    fn maybe_lookup_add_servers(&mut self, cx: &mut Context<Self>) {
+        if self.add_preset.oauth_only() || self.add_lookup_running {
+            return;
+        }
+        let email = self.add_email.as_str().trim().to_string();
+        if autoconfig::email_domain(&email).is_none() {
+            return;
+        }
+        if self.add_looked_up_email.as_deref() == Some(email.as_str())
+            && !self.add_imap_host.as_str().trim().is_empty()
+            && !self.add_smtp_host.as_str().trim().is_empty()
+        {
+            return;
+        }
+        self.lookup_add_servers(cx);
+    }
+
+    fn lookup_add_servers(&mut self, cx: &mut Context<Self>) {
+        if self.add_preset.oauth_only() {
+            return;
+        }
+        let email = self.add_email.as_str().trim().to_string();
+        if autoconfig::email_domain(&email).is_none() {
+            self.add_lookup_note = Some("Enter a full email address to look up its servers.".to_string());
+            self.add_lookup_running = false;
+            cx.notify();
+            return;
+        }
+        self.add_lookup_gen = self.add_lookup_gen.wrapping_add(1);
+        let generation = self.add_lookup_gen;
+        self.add_lookup_running = true;
+        self.add_lookup_note = Some("Looking up servers…".to_string());
+        self.add_error = None;
+        cx.notify();
+
+        let looked_up = email.clone();
+        let job = run_blocking("autoconfig", move || autoconfig::discover_servers(&email));
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.add_lookup_gen != generation {
+                    return;
+                }
+                app.add_lookup_running = false;
+                // The field changed while the lookup was in flight. Drop the
+                // result so it can't mark the new address as already resolved.
+                if app.add_email.as_str().trim() != looked_up {
+                    if app.add_lookup_note.as_deref() == Some("Looking up servers…") {
+                        app.add_lookup_note = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(Some(found)) => {
+                        app.add_imap_host.set_text(found.imap_host.clone());
+                        app.add_smtp_host.set_text(found.smtp_host.clone());
+                        app.add_imap_port = found.imap_port;
+                        app.add_smtp_port = found.smtp_port;
+                        app.add_looked_up_email = Some(looked_up);
+                        app.add_lookup_note = Some(found.summary());
+                    }
+                    Ok(None) => {
+                        app.add_lookup_note =
+                            Some("Enter a full email address to look up its servers.".to_string());
+                    }
+                    Err(err) => app.add_lookup_note = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn next_add_input(&self, current: ActiveInput) -> ActiveInput {
@@ -3491,21 +3626,25 @@ impl MailApp {
         let email = self.add_email.as_str().trim().to_string();
         let password = self.add_password.as_str().to_string();
         let mut client_id = self.add_client_id.as_str().trim().to_string();
-        let imap_host = self.add_imap_host.as_str().trim().to_string();
-        let smtp_host = self.add_smtp_host.as_str().trim().to_string();
+        let imap = split_host_port(self.add_imap_host.as_str(), self.add_imap_port);
+        let smtp = split_host_port(self.add_smtp_host.as_str(), self.add_smtp_port);
         let display_name = self.add_display_name.as_str().trim().to_string();
         let oauth = self.add_preset.oauth_only();
 
-        if email.is_empty() || imap_host.is_empty() || smtp_host.is_empty() || (!oauth && password.is_empty())
-        {
+        if email.is_empty() || imap.is_none() || smtp.is_none() || (!oauth && password.is_empty()) {
             self.add_error = Some(if oauth {
                 "Fill in email, IMAP host, and SMTP host.".to_string()
+            } else if self.add_preset == ProviderKind::Imap && (imap.is_none() || smtp.is_none()) {
+                "Enter the email address, then look up servers or type the IMAP and SMTP hosts."
+                    .to_string()
             } else {
                 "Fill in email, password/app-password, IMAP host, and SMTP host.".to_string()
             });
             cx.notify();
             return;
         }
+        let (imap_host, imap_port) = imap.unwrap();
+        let (smtp_host, smtp_port) = smtp.unwrap();
         if oauth && client_id.is_empty() {
             client_id = oauth::builtin_client_id(self.add_preset)
                 .unwrap_or("")
@@ -3523,14 +3662,16 @@ impl MailApp {
             })
             .collect::<String>();
         let mut cfg = match self.add_preset {
-            ProviderKind::Purelymail => AccountConfig::purelymail_preset(base_id, email.clone()),
+            ProviderKind::Imap => AccountConfig::imap_preset(base_id, email.clone()),
             ProviderKind::Gmail => AccountConfig::gmail_preset(base_id, email.clone(), client_id),
             ProviderKind::Outlook => {
                 AccountConfig::outlook_preset(base_id, email.clone(), client_id)
             }
         };
         cfg.imap_host = imap_host;
+        cfg.imap_port = imap_port;
         cfg.smtp_host = smtp_host;
+        cfg.smtp_port = smtp_port;
         cfg.display_name = (!display_name.is_empty()).then_some(display_name);
 
         let oauth_session = if oauth {
@@ -4283,7 +4424,11 @@ impl MailApp {
             }
 
             if key == "tab" && (self.add_account_open || self.show_onboarding) {
+                let leaving_email = self.active_input == ActiveInput::AddEmail;
                 self.active_input = self.next_add_input(self.active_input);
+                if leaving_email {
+                    self.maybe_lookup_add_servers(cx);
+                }
                 cx.notify();
                 return;
             }
@@ -4332,6 +4477,7 @@ impl MailApp {
                             self.submit_add_account(cx);
                         } else {
                             self.active_input = self.next_add_input(ActiveInput::AddEmail);
+                            self.maybe_lookup_add_servers(cx);
                             cx.notify();
                         }
                     }
@@ -6944,7 +7090,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let presets = [
-            (ProviderKind::Purelymail, "Purelymail"),
+            (ProviderKind::Imap, "IMAP / SMTP"),
             (ProviderKind::Gmail, "Gmail (OAuth2)"),
             (ProviderKind::Outlook, "Outlook (OAuth2)"),
         ];
@@ -7041,7 +7187,7 @@ impl MailApp {
             ));
         }
 
-        body.child(
+        body = body.child(
             div()
                 .flex()
                 .flex_col()
@@ -7182,10 +7328,14 @@ impl MailApp {
                         .flex_col()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .text_color(theme.mute)
-                                .text_size(px(13.0))
-                                .child("IMAP host (993 TLS)"),
+                            div().text_color(theme.mute).text_size(px(13.0)).child(
+                                host_field_label(
+                                    "IMAP",
+                                    self.add_imap_host.as_str(),
+                                    self.add_imap_port,
+                                    true,
+                                ),
+                            ),
                         )
                         .child(
                             div()
@@ -7203,7 +7353,7 @@ impl MailApp {
                                     cx.notify();
                                 }))
                                 .child(self.add_imap_host.render_content(
-                                    "imap.purelymail.com",
+                                    "imap.example.com",
                                     imap_active,
                                     false,
                                     false,
@@ -7220,14 +7370,14 @@ impl MailApp {
                         .flex_col()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .text_color(theme.mute)
-                                .text_size(px(13.0))
-                                .child(if self.add_preset == ProviderKind::Outlook {
-                                    "SMTP host (587 STARTTLS)"
-                                } else {
-                                    "SMTP host (465 TLS)"
-                                }),
+                            div().text_color(theme.mute).text_size(px(13.0)).child(
+                                host_field_label(
+                                    "SMTP",
+                                    self.add_smtp_host.as_str(),
+                                    self.add_smtp_port,
+                                    false,
+                                ),
+                            ),
                         )
                         .child(
                             div()
@@ -7245,7 +7395,7 @@ impl MailApp {
                                     cx.notify();
                                 }))
                                 .child(self.add_smtp_host.render_content(
-                                    "smtp.purelymail.com",
+                                    "smtp.example.com",
                                     smtp_active,
                                     false,
                                     false,
@@ -7255,7 +7405,42 @@ impl MailApp {
                                 )),
                         ),
                 ),
-        )
+        );
+        if !oauth {
+            let lookup_label = if self.add_lookup_running {
+                "Looking up…"
+            } else {
+                "Look up servers"
+            };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    fl_button(
+                        SharedString::from(format!("{id_prefix}-lookup")),
+                        lookup_label,
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.lookup_add_servers(cx))),
+                );
+            if let Some(note) = &self.add_lookup_note {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.mute)
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .child(note.clone()),
+                );
+            }
+            body = body.child(row);
+        }
+        body
     }
 
     fn render_onboarding(
@@ -8248,7 +8433,7 @@ impl MailApp {
                     col = col.child(fl_notice(
                         NoticeKind::Info,
                         "Sample inbox",
-                        "You are viewing sample mail from --demo. Add your Purelymail or Gmail account to sync real mail.",
+                        "You are viewing sample mail from --demo. Add an account to sync real mail.",
                         None,
                         theme,
                     ));
@@ -8257,7 +8442,7 @@ impl MailApp {
                     col = col.child(fl_notice(
                         NoticeKind::Info,
                         "No accounts configured",
-                        "Add your Purelymail or Gmail account to sync mail.",
+                        "Add an IMAP, Gmail, or Outlook account to sync mail.",
                         None,
                         theme,
                     ));

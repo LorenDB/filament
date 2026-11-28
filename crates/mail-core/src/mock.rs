@@ -6,10 +6,10 @@ use crate::model::{
 pub fn seed_store() -> MailStore {
     let accounts = vec![
         Account {
-            id: "purelymail".to_string(),
-            label: "Purelymail".to_string(),
+            id: "mail".to_string(),
+            label: "Mail".to_string(),
             email: "jordan@northwind.example".to_string(),
-            provider: ProviderKind::Purelymail,
+            provider: ProviderKind::Imap,
             status: AccountStatus::Connected,
         },
         Account {
@@ -33,7 +33,7 @@ pub fn seed_store() -> MailStore {
     let threads = vec![
         Thread {
             id: "thr-1".to_string(),
-            account_id: "purelymail".to_string(),
+            account_id: "mail".to_string(),
             folder: FolderRole::Inbox,
             imap_mailbox: None,
             subject: "Re: Q4 planning notes".to_string(),
@@ -201,7 +201,7 @@ pub fn seed_store() -> MailStore {
         },
         Thread {
             id: "thr-4".to_string(),
-            account_id: "purelymail".to_string(),
+            account_id: "mail".to_string(),
             folder: FolderRole::Inbox,
             imap_mailbox: None,
             subject: "New sign-in to your mailbox".to_string(),
@@ -308,7 +308,7 @@ pub fn seed_store() -> MailStore {
         },
         Thread {
             id: "thr-7".to_string(),
-            account_id: "purelymail".to_string(),
+            account_id: "mail".to_string(),
             folder: FolderRole::Sent,
             imap_mailbox: None,
             subject: "Visitor guide draft".to_string(),

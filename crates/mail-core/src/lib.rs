@@ -1,3 +1,4 @@
+pub mod autoconfig;
 pub mod config;
 pub mod imap_smtp;
 pub mod imap_worker;
