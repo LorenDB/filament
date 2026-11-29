@@ -40,6 +40,10 @@ pub(super) enum ContextTarget {
     Input(ActiveInput),
     /// The Forward button in the reading pane's action bar.
     ForwardButton,
+    /// The ⋯ button of a message (or of the open conversation's latest one).
+    MessageMenu(String),
+    /// The list header's filter button.
+    FilterMenu,
     /// The app menu (☰) in the title bar.
     AppMenu,
     HtmlBody {
@@ -80,6 +84,15 @@ pub(super) enum ContextAction {
     OpenLink,
     CopyLink,
     ExportBugReport,
+    ViewSource,
+    ToggleOriginalColors,
+    FilterAll,
+    FilterUnread,
+    FilterFlagged,
+    NewFolder,
+    NewSubfolder,
+    RenameFolder,
+    DeleteFolder,
     OpenSettings,
     OpenKeyboardShortcuts,
     OpenAbout,
@@ -167,6 +180,18 @@ fn build_app_menu(
 impl ActiveInput {
     pub(super) fn is_multiline(self) -> bool {
         matches!(self, ActiveInput::QuickReply | ActiveInput::ComposeBody)
+    }
+
+    /// One of the composer's fields.
+    pub(super) fn is_compose(self) -> bool {
+        matches!(
+            self,
+            ActiveInput::ComposeTo
+                | ActiveInput::ComposeCc
+                | ActiveInput::ComposeBcc
+                | ActiveInput::ComposeSubject
+                | ActiveInput::ComposeBody
+        )
     }
 
     pub(super) fn is_masked(self) -> bool {
@@ -466,6 +491,12 @@ impl MailApp {
                     A::MarkFolderRead,
                     self.folder_unread_count(sel) > 0,
                 );
+                if matches!(sel, FolderSelection::Custom { .. }) {
+                    m.separator();
+                    m.item("New sub-folder…", None, A::NewSubfolder);
+                    m.item("Rename…", None, A::RenameFolder);
+                    m.danger("Delete…", None, A::DeleteFolder);
+                }
                 m.separator();
                 m.item_enabled("Sync now", self.hint(Cmd::Sync), A::SyncNow, !self.is_syncing);
                 m.separator();
@@ -475,6 +506,7 @@ impl MailApp {
                 m.item("Open", None, A::OpenAccount);
                 if let Some(acc) = account.as_deref().and_then(|a| self.store.account_by_id(a)) {
                     m.item(format!("Compose from {}", acc.label), None, A::ComposeFromAccount);
+                    m.item("New folder…", None, A::NewFolder);
                 }
                 m.item_enabled("Sync now", self.hint(Cmd::Sync), A::SyncNow, !self.is_syncing);
                 m.separator();
@@ -524,6 +556,45 @@ impl MailApp {
                 m.separator();
                 self.message_items(&mut m, message_id);
             }
+            ContextTarget::MessageMenu(message_id) => {
+                let msg = self.find_message(message_id);
+                let html_shown = self.config.prefer_html && msg.is_some_and(|m| m.raw_html.is_some());
+                let has_html = msg.is_some_and(|m| m.raw_html.is_some());
+                m.item_enabled("Copy text", None, A::CopyMessageText, msg.is_some());
+                m.item("View source", None, A::ViewSource);
+                m.separator();
+                m.item_enabled(
+                    if self.html_original_colors.contains(message_id) {
+                        "Adapt colours to theme"
+                    } else {
+                        "Original colours"
+                    },
+                    None,
+                    A::ToggleOriginalColors,
+                    html_shown && self.theme_mode == filament_ui::ThemeMode::Dark,
+                );
+                m.item_enabled(
+                    if self.config.prefer_html {
+                        "Plain text"
+                    } else {
+                        "Show HTML"
+                    },
+                    self.hint(Cmd::ToggleHtml),
+                    A::ToggleHtml,
+                    has_html,
+                );
+                m.separator();
+                m.item(
+                    "Export for bug report",
+                    self.hint(Cmd::ExportBugReport),
+                    A::ExportBugReport,
+                );
+            }
+            ContextTarget::FilterMenu => {
+                m.item("All conversations", self.hint(Cmd::FilterAll), A::FilterAll);
+                m.item("Unread only", self.hint(Cmd::FilterUnread), A::FilterUnread);
+                m.item("Flagged only", self.hint(Cmd::FilterFlagged), A::FilterFlagged);
+            }
             ContextTarget::ForwardButton => {
                 m.item("Forward", self.hint(Cmd::Forward), A::Forward);
                 m.item("Forward as attachment", self.hint(Cmd::ForwardAsAttachment), A::ForwardAsAttachment);
@@ -568,6 +639,7 @@ impl MailApp {
             A::CopyMessageText,
             self.find_message(message_id).is_some(),
         );
+        m.item("View source", None, A::ViewSource);
         m.separator();
         m.item("Reply", self.hint(Cmd::Reply), A::Reply);
         m.item("Forward", self.hint(Cmd::Forward), A::Forward);
@@ -670,8 +742,56 @@ impl MailApp {
                 self.open_forward_as_attachment(message_id, cx);
             }
             A::ExportBugReport => {
-                if let T::Message { message_id, .. } | T::HtmlBody { message_id, .. } = target {
+                if let T::Message { message_id, .. }
+                | T::HtmlBody { message_id, .. }
+                | T::MessageMenu(message_id) = target
+                {
                     self.export_bug_report(Some(message_id), cx);
+                }
+            }
+            A::ViewSource => {
+                if let T::Message { message_id, .. }
+                | T::HtmlBody { message_id, .. }
+                | T::MessageMenu(message_id) = target
+                {
+                    self.open_source_view(message_id, cx);
+                }
+            }
+            A::ToggleOriginalColors => {
+                if let T::MessageMenu(message_id) = target {
+                    self.toggle_original_colors(message_id, cx);
+                }
+            }
+            A::FilterAll => self.set_filter(mail_core::FilterMode::All, cx),
+            A::FilterUnread => self.set_filter(mail_core::FilterMode::Unread, cx),
+            A::FilterFlagged => self.set_filter(mail_core::FilterMode::Flagged, cx),
+            A::NewFolder => {
+                if let T::Account(Some(account)) = target {
+                    self.open_folder_dialog(
+                        super::FolderDialogKind::Create { parent: None },
+                        account,
+                        cx,
+                    );
+                }
+            }
+            A::NewSubfolder | A::RenameFolder | A::DeleteFolder => {
+                if let T::Folder(FolderSelection::Custom {
+                    account_id,
+                    mailbox_name,
+                }) = target
+                {
+                    let kind = match action {
+                        A::NewSubfolder => super::FolderDialogKind::Create {
+                            parent: Some(mailbox_name),
+                        },
+                        A::RenameFolder => super::FolderDialogKind::Rename {
+                            mailbox: mailbox_name,
+                        },
+                        _ => super::FolderDialogKind::Delete {
+                            mailbox: mailbox_name,
+                        },
+                    };
+                    self.open_folder_dialog(kind, account_id, cx);
                 }
             }
             A::Archive | A::ToggleFlag | A::ToggleRead | A::Delete => {
@@ -737,9 +857,9 @@ impl MailApp {
             }
             A::CopyMessageText => {
                 let id = match &target {
-                    T::Message { message_id, .. } | T::HtmlBody { message_id, .. } => {
-                        Some(message_id.as_str())
-                    }
+                    T::Message { message_id, .. }
+                    | T::HtmlBody { message_id, .. }
+                    | T::MessageMenu(message_id) => Some(message_id.as_str()),
                     _ => None,
                 };
                 if let Some(msg) = id.and_then(|id| self.find_message(id)) {

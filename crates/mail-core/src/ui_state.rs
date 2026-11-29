@@ -66,21 +66,7 @@ impl WindowState {
     /// Writes through a temp file and a rename, so a crash mid-write leaves the
     /// previous state in place.
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        let dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let raw = toml::to_string(self)?;
-        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(".tmp-{}", std::process::id()));
-        let tmp = path.with_file_name(tmp_name);
-        let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(raw.as_bytes()));
-        if let Err(err) = written.and_then(|()| std::fs::rename(&tmp, path)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("writing {}", path.display()));
-        }
-        Ok(())
+        write_atomic(path, &toml::to_string(self)?)
     }
 
     /// Rejects non-finite sizes and raises tiny ones to the minimum.
@@ -93,6 +79,78 @@ impl WindowState {
             height: self.height.max(MIN_WINDOW_HEIGHT),
             maximized: self.maximized,
         })
+    }
+}
+
+/// Writes `contents` to `path` through a temp file and a rename.
+fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(contents.as_bytes()));
+    if let Err(err) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Widths of the folder rail and thread list, and whether the rail is collapsed.
+/// A width of `None` means "use the layout's default for the window width".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PaneState {
+    #[serde(default)]
+    pub rail_width: Option<f32>,
+    #[serde(default)]
+    pub list_width: Option<f32>,
+    #[serde(default)]
+    pub rail_collapsed: bool,
+}
+
+impl PaneState {
+    /// `$XDG_STATE_HOME/filamentmail/panes.toml`, else
+    /// `~/.local/state/filamentmail/panes.toml`.
+    pub fn path() -> PathBuf {
+        state_dir().map_or_else(
+            || PathBuf::from("filamentmail-panes.toml"),
+            |dir| dir.join("panes.toml"),
+        )
+    }
+
+    /// The saved state, or the default when there is none or it cannot be read.
+    pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| toml::from_str::<Self>(&raw).ok())
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        write_atomic(path, &toml::to_string(self)?)
+    }
+
+    /// Drops widths that are not finite or are absurdly small.
+    fn sanitized(self) -> Self {
+        let ok = |w: Option<f32>| w.filter(|w| w.is_finite() && *w >= 80.0);
+        Self {
+            rail_width: ok(self.rail_width),
+            list_width: ok(self.list_width),
+            rail_collapsed: self.rail_collapsed,
+        }
     }
 }
 
@@ -154,6 +212,33 @@ mod tests {
 
         std::fs::write(&path, "width = nan\nheight = 800.0\n").unwrap();
         assert_eq!(WindowState::load_from(&path), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn pane_state_round_trips_and_drops_bad_widths() {
+        let dir = scratch_dir();
+        let path = dir.join("panes.toml");
+        assert_eq!(PaneState::load_from(&path), PaneState::default());
+
+        let state = PaneState {
+            rail_width: Some(260.0),
+            list_width: Some(410.0),
+            rail_collapsed: true,
+        };
+        state.save_to(&path).unwrap();
+        assert_eq!(PaneState::load_from(&path), state);
+
+        std::fs::write(&path, "rail_width = nan\nlist_width = 5.0\nrail_collapsed = true\n").unwrap();
+        assert_eq!(
+            PaneState::load_from(&path),
+            PaneState {
+                rail_width: None,
+                list_width: None,
+                rail_collapsed: true,
+            }
+        );
+        std::fs::write(&path, "rail_width = \"wide\"").unwrap();
+        assert_eq!(PaneState::load_from(&path), PaneState::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

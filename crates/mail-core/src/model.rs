@@ -823,6 +823,27 @@ pub fn format_message_timestamp(epoch: i64, now: &jiff::Zoned) -> String {
     }
 }
 
+/// [`format_full_date`] in the current time zone.
+pub fn full_date_now(epoch: i64) -> String {
+    format_full_date(epoch, &jiff::Zoned::now())
+}
+
+/// The unabbreviated date and time, for a hover or a details view:
+/// "Friday, November 27, 2026 at 14:03".
+pub fn format_full_date(epoch: i64, now: &jiff::Zoned) -> String {
+    let Some((t, _)) = local_time(epoch, now) else {
+        return String::new();
+    };
+    format!(
+        "{}, {} {}, {} at {}",
+        t.strftime("%A"),
+        t.strftime("%B"),
+        t.day(),
+        t.year(),
+        t.strftime("%H:%M")
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterMode {
     All,
@@ -1051,6 +1072,20 @@ impl MailStore {
         }
         thread.unread = unread;
         Some(unread)
+    }
+
+    /// Sets the read and flagged state of every message of a thread.
+    pub fn set_thread_flags(&mut self, thread_id: &str, unread: bool, flagged: bool) -> bool {
+        let Some(thread) = self.thread_mut(thread_id) else {
+            return false;
+        };
+        for m in &mut thread.messages {
+            m.unread = unread;
+            m.flagged = flagged;
+        }
+        thread.unread = unread;
+        thread.flagged = flagged;
+        true
     }
 
     /// Marks every message of these threads read. Returns how many threads
@@ -1737,6 +1772,18 @@ mod tests {
         let parsed: Vec<Attachment> = serde_json::from_str(old).unwrap();
         assert_eq!(parsed[0].content_id, None);
         assert!(!parsed[0].inline);
+    }
+
+    #[test]
+    fn full_date_spells_out_the_day_and_month() {
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        let now = at(&tz, 2026, 11, 28, 9, 0);
+        let epoch = at(&tz, 2026, 11, 27, 14, 3).timestamp().as_second();
+        assert_eq!(
+            format_full_date(epoch, &now),
+            "Friday, November 27, 2026 at 14:03"
+        );
+        assert_eq!(format_full_date(i64::MAX, &now), "");
     }
 
     fn at(tz: &jiff::tz::TimeZone, y: i16, mo: i8, d: i8, h: i8, mi: i8) -> jiff::Zoned {

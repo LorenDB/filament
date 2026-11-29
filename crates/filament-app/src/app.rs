@@ -1,7 +1,10 @@
 mod context_menu;
+mod folders;
 mod links;
 mod mobile;
+mod panes;
 mod shortcuts;
+mod source;
 
 use mobile::{
     MOBILE_BREAKPOINT_WIDTH, SafeInsets, UiTransition, responsive_modal_width, sync_soft_keyboard,
@@ -21,7 +24,7 @@ use filament_ui::{
     MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, NoticeKind, RADIUS_LG, RADIUS_MD, RADIUS_SM,
     SCROLLBAR_SIZE, SPINNER_FRAME_COUNT, SelectableText, StatusKind, TextBuffer, ThemeMode,
     ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent, clamped_scroll_offset,
-    fl_button, fl_button_with_icon, fl_button_with_leading, fl_chip, fl_divider_h, fl_icon,
+    fl_button, fl_button_with_icon, fl_chip, fl_divider_h, fl_icon,
     fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped,
     fl_icon_button_untipped_hover, fl_kbd, fl_notice, fl_panel, fl_scrollbar, fl_spinner,
     fl_square_button, fl_status_square, fl_tooltip, fl_yscroll, fl_yscroll_max,
@@ -42,7 +45,7 @@ use mail_core::imap_worker::group_by_mailbox;
 use mail_core::{
     Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, EventSink,
     FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, InboxWatcher, MailDb,
-    MailStore, MailboxInfo, Message, ProviderKind, SendDraft, WindowState, WorkerEvent,
+    MailStore, MailboxInfo, Message, PaneState, ProviderKind, SendDraft, WindowState, WorkerEvent,
     human_size_bytes, imap_smtp, markdown_to_simple_html, mock, oauth, secrets,
 };
 use std::cell::{Cell, RefCell};
@@ -74,6 +77,7 @@ enum ActiveInput {
     AddImapHost,
     AddSmtpHost,
     SettingsDisplayName,
+    FolderName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +153,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
         command: Command::ZoomReset,
     },
     PaletteCommand {
+        label: "Show / hide folder list",
+        command: Command::ToggleSidebar,
+    },
+    PaletteCommand {
         label: "Toggle Rich HTML / Plain reader",
         command: Command::ToggleHtml,
     },
@@ -186,8 +194,6 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
 ];
 
-/// Fits the spinner and "Syncing" at the 13px label size, with room for font differences.
-const SYNC_BUTTON_MIN_WIDTH: f32 = 108.0;
 /// A quiet full sync (every folder) runs this often; INBOX changes arrive
 /// sooner through the per-account IDLE watchers.
 const FULL_SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -273,11 +279,6 @@ enum ListFooter {
     SearchDone,
 }
 
-/// Left-rail status line: two 15px lines plus padding, so wrapping toasts never resize
-/// the rail.
-const RAIL_STATUS_LINES: usize = 2;
-const RAIL_STATUS_LINE_HEIGHT: f32 = 18.0;
-
 /// Close-button hover and pressed fills: the red window managers use.
 const CLOSE_HOVER_BG: u32 = 0xe81123;
 const CLOSE_PRESSED_BG: u32 = 0xf1707a;
@@ -303,23 +304,136 @@ fn dialog_body_max(viewport_h: Pixels, chrome: f32, min: f32) -> Pixels {
     (viewport_h - dialog_top(viewport_h) - px(chrome + 24.0)).max(px(min))
 }
 
-/// How the rail footer shows a message and how long it stays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StatusLevel {
-    /// Confirmations and progress. They clear themselves after a few seconds.
-    Info,
-    /// Something failed or needs the person. Stays until dismissed or replaced.
-    Error,
-}
-
-/// How long an info message stays in the rail footer. Progress ("Syncing…")
-/// stays longer, since its result usually replaces it.
-fn status_ttl(text: &str) -> Duration {
-    if text.ends_with('…') {
+/// How long a confirmation toast stays. Progress ("Syncing…") stays longer, since its
+/// result usually replaces it; a toast with Undo stays long enough to reach for it.
+fn toast_ttl(text: &str, undo: bool) -> Duration {
+    if undo {
+        UNDO_WINDOW
+    } else if text.ends_with('…') {
         Duration::from_secs(30)
     } else {
         Duration::from_secs(6)
     }
+}
+
+/// How long Undo is offered after an action. Archive and delete wait this long
+/// before the server hears about them, so undoing only has to restore the cache.
+const UNDO_WINDOW: Duration = Duration::from_secs(8);
+/// Toasts shown at once; the oldest goes when another arrives.
+const MAX_TOASTS: usize = 3;
+
+/// Where a failure is shown: a banner at the top of the pane it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorScope {
+    /// The whole window (settings that could not be loaded).
+    App,
+    /// The thread list: sync, search and folder problems.
+    List,
+    /// The reading pane: sending a reply, attachments, exports.
+    Reader,
+    /// The composer.
+    Compose,
+    /// A modal dialog is open; the message floats above it.
+    Dialog,
+}
+
+#[derive(Clone, Debug)]
+struct PaneError {
+    scope: ErrorScope,
+    text: String,
+}
+
+/// What clicking Undo does.
+enum UndoAction {
+    /// Archive or delete: the cache is put back and the held server move dropped.
+    Move {
+        thread_id: String,
+        rows: Vec<mail_core::RowState>,
+        /// The server commands, sent when the window passes.
+        held: Vec<(String, ImapCommand)>,
+        /// The conversation as it was, for the sample inbox (which has no cache).
+        snapshot: Option<Box<mail_core::Thread>>,
+    },
+    /// Flag or read state: set back to what it was.
+    Flags {
+        thread_id: String,
+        unread: bool,
+        flagged: bool,
+    },
+}
+
+struct Toast {
+    id: u64,
+    text: String,
+    set_at: Instant,
+    ttl: Duration,
+    undo: Option<UndoAction>,
+    /// An expiry timer is already running for it.
+    scheduled: bool,
+}
+
+impl Toast {
+    fn new(id: u64, text: String, undo: Option<UndoAction>) -> Self {
+        Self {
+            id,
+            ttl: toast_ttl(&text, undo.is_some()),
+            text,
+            set_at: Instant::now(),
+            undo,
+            scheduled: false,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.set_at.elapsed() >= self.ttl
+    }
+}
+
+/// The dividers between panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Rail,
+    List,
+}
+
+/// A divider being dragged: the pane to its left, the pointer's x and the pane's
+/// width when the drag started.
+#[derive(Clone, Copy, Debug)]
+struct PaneDrag {
+    pane: Pane,
+    start_x: f32,
+    start_width: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderDialogKind {
+    /// A new folder inside `parent` (a mailbox name), or at the top level.
+    Create { parent: Option<String> },
+    Rename { mailbox: String },
+    Delete { mailbox: String },
+}
+
+/// The create / rename / delete folder dialog.
+#[derive(Clone, Debug)]
+struct FolderDialog {
+    kind: FolderDialogKind,
+    account_id: String,
+    error: Option<String>,
+}
+
+enum SourceState {
+    Loading,
+    Loaded(Entity<SelectableText>),
+    Failed(String),
+}
+
+/// "View source" for one message.
+struct SourceView {
+    message_id: String,
+    subject: String,
+    state: SourceState,
+    /// The whole source, for Copy (the view shows a truncated head).
+    text: String,
 }
 
 /// A composer field a send error points at.
@@ -493,9 +607,21 @@ fn total_attachment_bytes(paths: &[PathBuf]) -> u64 {
         .sum()
 }
 
-/// "1 thread", "6 threads".
-fn thread_count_label(count: usize) -> String {
-    format!("{count} thread{}", if count == 1 { "" } else { "s" })
+/// How long ago mail was last synced, for the Sync button's tooltip:
+/// "Last synced 3 minutes ago".
+fn last_synced_label(synced: Option<std::time::SystemTime>) -> String {
+    let Some(at) = synced else {
+        return "Not synced yet".to_string();
+    };
+    let secs = at.elapsed().map_or(0, |d| d.as_secs());
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let age = match secs {
+        0..=44 => return "Last synced just now".to_string(),
+        45..=3599 => plural((secs + 30) / 60, "minute"),
+        3600..=86_399 => plural(secs / 3600, "hour"),
+        _ => plural(secs / 86_400, "day"),
+    };
+    format!("Last synced {age} ago")
 }
 
 /// `path` with the home directory shown as `~`, for status messages.
@@ -655,17 +781,35 @@ pub struct MailApp {
     settings_tab: SettingsTab,
     about_open: bool,
     allow_remote_images_once: bool,
-    /// The rail footer's message. Set it with `set_status` or `set_error`.
-    status_toast: String,
-    status_level: StatusLevel,
-    status_set_at: Instant,
-    /// Bumped by every new message, so an expiry timer can tell it is stale.
-    status_gen: u64,
-    /// The generation an expiry repaint is already scheduled for.
-    status_expiry_scheduled: u64,
-    /// The error arrived while a dialog was open, so it also floats above the
-    /// dialog instead of hiding under its scrim.
-    status_over_dialog: bool,
+    /// Confirmations and progress, stacked near the bottom of the window. Add one
+    /// with `set_status` or `set_status_undo`.
+    toasts: Vec<Toast>,
+    next_toast_id: u64,
+    /// Failures, at most one per scope, shown as banners (`set_error`).
+    errors: Vec<PaneError>,
+    /// When the last sync finished, for the Sync button's tooltip.
+    last_synced: Option<std::time::SystemTime>,
+    /// Saved widths of the rail and list, and whether the rail is collapsed.
+    pane_state: PaneState,
+    /// A divider between panes is being dragged.
+    pane_drag: Option<PaneDrag>,
+    pane_save_pending: bool,
+    /// Create / rename / delete folder dialog.
+    folder_dialog: Option<FolderDialog>,
+    folder_name: TextBuffer,
+    /// A folder operation is running on the server.
+    folder_busy: bool,
+    /// Folders (account, mailbox) whose sub-folders are hidden in the rail.
+    collapsed_folders: HashSet<(String, String)>,
+    /// The rail's Folders section is collapsed.
+    folders_collapsed: bool,
+    /// "View source" for one message.
+    source_view: Option<SourceView>,
+    source_scroll: ScrollHandle,
+    /// Messages whose header shows every recipient and the full date.
+    expanded_headers: HashSet<String>,
+    /// The last frame used the single-pane phone layout.
+    mobile_layout: bool,
     is_syncing: bool,
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
@@ -896,15 +1040,15 @@ impl MailApp {
         // First run asks for an account. The sample inbox is only `--demo`.
         let show_onboarding = config.accounts.is_empty() && !demo_mode;
 
-        let (store, status_toast) = if demo_mode {
+        let (store, launch_toast) = if demo_mode {
             (
                 mock::seed_store(),
-                "Sample inbox · open Settings anytime to connect an account".to_string(),
+                Some("Sample inbox · open Settings anytime to connect an account".to_string()),
             )
         } else if show_onboarding {
             (
                 MailStore::new(Vec::new(), Vec::new()),
-                "Welcome · connect an account".to_string(),
+                Some("Welcome · connect an account".to_string()),
             )
         } else {
             let accounts = build_accounts_from_config(&config);
@@ -916,31 +1060,22 @@ impl MailApp {
                 .as_ref()
                 .and_then(|d| d.load_threads().ok())
                 .unwrap_or_default();
-            let toast = format!(
-                "Loaded {} thread(s) · syncing {} account(s)…",
-                threads.len(),
-                accounts.len()
-            );
             let mut st = MailStore::new(accounts, threads);
             st.mailboxes = mailboxes;
-            (st, toast)
+            (st, None)
         };
         let (keymap, keymap_problems) = Keymap::from_config(&config);
-        let status_level = if config_error.is_some() || !keymap_problems.is_empty() {
-            StatusLevel::Error
-        } else {
-            StatusLevel::Info
-        };
-        let status_toast = match &config_error {
-            Some(err) => format!(
+        let launch_error = match &config_error {
+            Some(err) => Some(format!(
                 "Settings could not be loaded ({err}). Running with defaults; changes will NOT be saved until the file is fixed."
-            ),
-            None if !keymap_problems.is_empty() => format!(
+            )),
+            None if !keymap_problems.is_empty() => Some(format!(
                 "Some shortcuts in config.toml were ignored: {}",
                 keymap_problems.join("; ")
-            ),
-            None => status_toast,
+            )),
+            None => None,
         };
+        let launch_toast = launch_toast.filter(|_| launch_error.is_none());
 
         let (worker_tx, mut worker_rx) = futures::channel::mpsc::unbounded::<WorkerEvent>();
         let worker_events: EventSink = Arc::new(move |event| {
@@ -1054,15 +1189,31 @@ impl MailApp {
             settings_tab: SettingsTab::Accounts,
             about_open: false,
             allow_remote_images_once: false,
-            status_toast,
-            status_level,
-            status_set_at: Instant::now(),
-            status_gen: 0,
-            // Nothing scheduled yet, so the first render schedules the launch message's
-            // expiry. (Equal to `status_gen`, it never expired until something else
-            // repainted the window.)
-            status_expiry_scheduled: u64::MAX,
-            status_over_dialog: false,
+            toasts: launch_toast
+                .map(|text| Toast::new(0, text, None))
+                .into_iter()
+                .collect(),
+            next_toast_id: 1,
+            errors: launch_error
+                .map(|text| PaneError {
+                    scope: ErrorScope::App,
+                    text,
+                })
+                .into_iter()
+                .collect(),
+            last_synced: None,
+            pane_state: PaneState::load(),
+            pane_drag: None,
+            pane_save_pending: false,
+            folder_dialog: None,
+            folder_name: TextBuffer::new(),
+            folder_busy: false,
+            collapsed_folders: HashSet::new(),
+            folders_collapsed: false,
+            source_view: None,
+            source_scroll: ScrollHandle::new(),
+            expanded_headers: HashSet::new(),
+            mobile_layout: false,
             is_syncing: false,
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
@@ -1719,6 +1870,8 @@ impl MailApp {
     fn select_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
         let was_none = self.selected_thread_id.is_none();
         if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
+            // A failure from the last conversation does not follow to the next.
+            self.errors.retain(|e| e.scope != ErrorScope::Reader);
             self.stash_quick_reply();
             self.restore_quick_reply(&thread_id);
             if self.active_input == ActiveInput::QuickReply {
@@ -2397,6 +2550,9 @@ impl MailApp {
     }
 
     fn start_sync(&mut self, scope: SyncScope, visible: bool, cx: &mut Context<Self>) {
+        // The server must hear about held archives and deletes first, or the sync
+        // would bring those conversations back.
+        self.flush_held_moves();
         self.sync_running = true;
         let accounts: Vec<AccountConfig> = match &scope {
             SyncScope::All => self.config.accounts.clone(),
@@ -2493,6 +2649,9 @@ impl MailApp {
         self.sync_running = false;
         match result {
             Ok((statuses, report, first_err)) => {
+                if first_err.is_none() {
+                    self.last_synced = Some(std::time::SystemTime::now());
+                }
                 for (acc_id, status) in statuses {
                     if let Some(acc) = self.store.accounts.iter_mut().find(|a| a.id == acc_id) {
                         acc.status = status;
@@ -2526,12 +2685,11 @@ impl MailApp {
                             self.set_error(format!("Sync finished with error: {err} · {summary}"))
                         }
                         None => {
-                            let msg = format!(
-                                "Synced · {summary} · {} thread(s), {} folder(s)",
-                                self.store.threads.len(),
-                                self.store.mailboxes.iter().filter(|m| m.role.is_none()).count()
-                            );
-                            self.set_status(msg);
+                            self.set_status(if changed {
+                                format!("Synced · {summary}")
+                            } else {
+                                "Up to date".to_string()
+                            });
                         }
                     }
                 } else if report.fetched > 0 {
@@ -2895,15 +3053,81 @@ impl MailApp {
 
     fn archive_selected(&mut self, cx: &mut Context<Self>) {
         let source = self.folder_selection.clone();
-        if let Some(id) = self.selected_thread_id.clone()
-            && self.store.archive_thread(&id, &source)
-        {
-            if !self.demo_mode {
-                self.persist_and_push_move(&id, &source, FolderRole::Archive, false);
-            }
-            self.set_status("Archived conversation");
+        let Some(id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let undo = self.begin_undoable_move(&id);
+        if self.store.archive_thread(&id, &source) {
+            let undo = self.hold_move(undo, &id, &source, FolderRole::Archive);
+            self.finish_move_status("Archived conversation", undo);
             self.ensure_valid_selection(cx);
             cx.notify();
+        }
+    }
+
+    /// What `hold_move` needs from before a move: the cached rows (or, in the sample
+    /// inbox, the conversation itself).
+    fn begin_undoable_move(
+        &self,
+        thread_id: &str,
+    ) -> (Vec<mail_core::RowState>, Option<mail_core::Thread>) {
+        if self.demo_mode {
+            let snapshot = self.store.threads.iter().find(|t| t.id == thread_id).cloned();
+            return (Vec::new(), snapshot);
+        }
+        let rows = self
+            .db
+            .as_ref()
+            .and_then(|db| db.thread_row_states(thread_id).ok())
+            .unwrap_or_default();
+        (rows, None)
+    }
+
+    /// Writes a move to the cache now and keeps the server commands back until the
+    /// Undo window passes. `None` when there is nothing to undo.
+    fn hold_move(
+        &self,
+        before: (Vec<mail_core::RowState>, Option<mail_core::Thread>),
+        thread_id: &str,
+        source: &FolderSelection,
+        target: FolderRole,
+    ) -> Option<UndoAction> {
+        let (rows, snapshot) = before;
+        if self.demo_mode {
+            return snapshot.map(|snapshot| UndoAction::Move {
+                thread_id: thread_id.to_string(),
+                rows,
+                held: Vec::new(),
+                snapshot: Some(Box::new(snapshot)),
+            });
+        }
+        let db = self.db.as_ref()?;
+        let refs = db.move_thread_folder(thread_id, source, target, false).ok()?;
+        let held = group_by_mailbox(refs)
+            .into_iter()
+            .map(|((account_id, mailbox), uids)| {
+                (
+                    account_id,
+                    ImapCommand::Move {
+                        mailbox,
+                        uids,
+                        target,
+                    },
+                )
+            })
+            .collect();
+        Some(UndoAction::Move {
+            thread_id: thread_id.to_string(),
+            rows,
+            held,
+            snapshot: None,
+        })
+    }
+
+    fn finish_move_status(&mut self, text: &str, undo: Option<UndoAction>) {
+        match undo {
+            Some(undo) => self.set_status_undo(text, undo),
+            None => self.set_status(text),
         }
     }
 
@@ -2939,15 +3163,17 @@ impl MailApp {
 
     fn delete_thread_now(&mut self, id: &str, source: &FolderSelection, cx: &mut Context<Self>) {
         let was_trash = *source == FolderSelection::Role(FolderRole::Trash);
+        let before = (!was_trash).then(|| self.begin_undoable_move(id));
         if self.store.delete_thread(id, source) {
-            if !self.demo_mode {
-                self.persist_and_push_move(id, source, FolderRole::Trash, was_trash);
-            }
-            self.set_status(if was_trash {
-                "Deleted conversation permanently".to_string()
+            if was_trash {
+                if !self.demo_mode {
+                    self.persist_and_push_move(id, source, FolderRole::Trash, true);
+                }
+                self.set_status("Deleted conversation permanently");
             } else {
-                "Moved conversation to Trash".to_string()
-            });
+                let undo = before.and_then(|b| self.hold_move(b, id, source, FolderRole::Trash));
+                self.finish_move_status("Moved conversation to Trash", undo);
+            }
             self.ensure_valid_selection(cx);
             cx.notify();
         }
@@ -3037,9 +3263,16 @@ impl MailApp {
     }
 
     fn toggle_flag_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_thread_id.clone()
-            && let Some(flagged) = self.store.toggle_flagged(&id)
-        {
+        let Some(id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let was_unread = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.unread);
+        if let Some(flagged) = self.store.toggle_flagged(&id) {
             if !self.demo_mode {
                 let unread = self
                     .store
@@ -3050,20 +3283,31 @@ impl MailApp {
                     .unwrap_or(false);
                 self.persist_and_push_flags(&id, unread, flagged, cx);
             }
-            self.set_status(if flagged {
-                "Flagged conversation".to_string()
-            } else {
-                "Cleared flag".to_string()
-            });
+            let text = if flagged { "Flagged conversation" } else { "Cleared flag" };
+            self.set_status_undo(
+                text,
+                UndoAction::Flags {
+                    thread_id: id.clone(),
+                    unread: was_unread,
+                    flagged: !flagged,
+                },
+            );
             self.ensure_valid_selection(cx);
             cx.notify();
         }
     }
 
     fn toggle_unread_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_thread_id.clone()
-            && let Some(unread) = self.store.toggle_unread(&id)
-        {
+        let Some(id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let was_flagged = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.flagged);
+        if let Some(unread) = self.store.toggle_unread(&id) {
             if !self.demo_mode {
                 let flagged = self
                     .store
@@ -3074,11 +3318,14 @@ impl MailApp {
                     .unwrap_or(false);
                 self.persist_and_push_flags(&id, unread, flagged, cx);
             }
-            self.set_status(if unread {
-                "Marked unread".to_string()
-            } else {
-                "Marked read".to_string()
-            });
+            self.set_status_undo(
+                if unread { "Marked unread" } else { "Marked read" },
+                UndoAction::Flags {
+                    thread_id: id.clone(),
+                    unread: !unread,
+                    flagged: was_flagged,
+                },
+            );
             cx.notify();
         }
     }
@@ -3092,7 +3339,7 @@ impl MailApp {
             return;
         }
         if let Err(err) = validate_attachment_paths(&self.quick_reply_attachments) {
-            self.set_error(format!("Reply NOT sent: {err}"));
+            self.set_error_in(ErrorScope::Reader, format!("Reply NOT sent: {err}"));
             cx.notify();
             return;
         }
@@ -3180,7 +3427,7 @@ impl MailApp {
             self.quick_reply_draft.set_text(body);
             self.quick_reply_attachments = attachments;
             self.focus_quick_reply(cx);
-            self.set_error("Reply NOT sent: no recipient or account found for this conversation");
+            self.set_error_in(ErrorScope::Reader, "Reply NOT sent: no recipient or account found for this conversation");
         }
     }
 
@@ -3205,7 +3452,7 @@ impl MailApp {
             summarize_added_attachments(added, duplicates, skipped, first_name)
         {
             if is_err {
-                self.set_error(msg);
+                self.set_error_in(ErrorScope::Reader, msg);
             } else {
                 self.set_status(msg);
             }
@@ -3232,7 +3479,7 @@ impl MailApp {
             summarize_added_attachments(added, duplicates, skipped, first_name)
         {
             if is_err {
-                self.set_error(msg);
+                self.set_error_in(ErrorScope::Compose, msg);
             } else {
                 self.set_status(msg);
             }
@@ -3255,7 +3502,7 @@ impl MailApp {
             }
             Ok(Err(err)) => {
                 let _ = this.update(cx, |app, cx| {
-                    app.set_error(format!("Could not open file picker: {err}"));
+                    app.set_error_in(ErrorScope::Reader, format!("Could not open file picker: {err}"));
                     cx.notify();
                 });
             }
@@ -3341,7 +3588,8 @@ impl MailApp {
     /// closes and this returns true; an edited one stays open, asks whether to
     /// discard, and this returns false.
     fn yield_compose(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.compose_open {
+        // The full-page composer stays where it is under another dialog.
+        if !self.compose_open || !self.mobile_layout {
             return true;
         }
         if self.compose_dirty() {
@@ -3559,7 +3807,7 @@ impl MailApp {
             return;
         }
         let (Some(mailbox), Some(uid)) = (msg.imap_mailbox.clone(), msg.imap_uid) else {
-            self.set_error("This message is not on the server yet");
+            self.set_error_in(ErrorScope::Reader, "This message is not on the server yet");
             cx.notify();
             return;
         };
@@ -3614,7 +3862,7 @@ impl MailApp {
                     app.set_status("Original message attached");
                 }
                 Err(err) => {
-                    app.set_error(format!("Could not fetch the message to forward: {err}"));
+                    app.set_error_in(ErrorScope::Reader, format!("Could not fetch the message to forward: {err}"));
                     cx.notify();
                 }
             });
@@ -3683,13 +3931,13 @@ impl MailApp {
                         let shown = home_relative(&dir);
                         match fetch_error {
                             None => app.set_status(format!("Bug report saved, path copied: {shown}")),
-                            Some(err) => app.set_error(format!(
+                            Some(err) => app.set_error_in(ErrorScope::Reader, format!(
                                 "Saved the cached copy without the original source ({err}). \
                                  Path copied: {shown}"
                             )),
                         }
                     }
-                    Err(err) => app.set_error(format!("Could not export the message: {err}")),
+                    Err(err) => app.set_error_in(ErrorScope::Reader, format!("Could not export the message: {err}")),
                 }
                 cx.notify();
             });
@@ -3712,7 +3960,7 @@ impl MailApp {
             }
             Ok(Err(err)) => {
                 let _ = this.update(cx, |app, cx| {
-                    app.set_error(format!("Could not open file picker: {err}"));
+                    app.set_error_in(ErrorScope::Compose, format!("Could not open file picker: {err}"));
                     cx.notify();
                 });
             }
@@ -3992,6 +4240,10 @@ impl MailApp {
         let sent = match result {
             Ok(sent) => sent,
             Err(err) => {
+                let scope = match &origin {
+                    SendOrigin::Compose(_) => ErrorScope::List,
+                    SendOrigin::QuickReply { .. } => ErrorScope::Reader,
+                };
                 let msg = match origin {
                     SendOrigin::Compose(snap) => {
                         let composer_busy = self.compose_open
@@ -4041,7 +4293,7 @@ impl MailApp {
                         }
                     }
                 };
-                self.set_error(msg);
+                self.set_error_in(scope, msg);
                 cx.notify();
                 return;
             }
@@ -4622,7 +4874,15 @@ impl MailApp {
             cx.notify();
             return;
         }
-        if self.compose_open {
+        if self.folder_dialog.is_some() {
+            self.close_folder_dialog(cx);
+            return;
+        }
+        if self.source_view.is_some() {
+            self.close_source_view(cx);
+            return;
+        }
+        if self.compose_open && self.mobile_layout {
             self.request_close_compose(cx);
             return;
         }
@@ -4635,80 +4895,189 @@ impl MailApp {
         cx.notify();
     }
 
-    /// Shows a confirmation or progress message in the rail footer. It clears
-    /// itself after a few seconds.
+    /// Shows a confirmation or progress message as a toast. It clears itself after a
+    /// few seconds. A message that repeats the newest toast replaces it.
     fn set_status(&mut self, text: impl Into<String>) {
-        self.status_toast = text.into();
-        self.status_level = StatusLevel::Info;
-        self.status_set_at = Instant::now();
-        self.status_gen += 1;
-        self.status_over_dialog = false;
+        self.push_toast(text.into(), None);
     }
 
-    /// Shows a failure in the rail footer until it is dismissed or replaced. One
-    /// that arrives while a dialog is open also floats above the dialog.
+    /// A toast with an Undo button for `undo`.
+    fn set_status_undo(&mut self, text: impl Into<String>, undo: UndoAction) {
+        self.push_toast(text.into(), Some(undo));
+    }
+
+    fn push_toast(&mut self, text: String, undo: Option<UndoAction>) {
+        // A progress message ("Syncing…") followed by its result is the common case:
+        // the result takes its place instead of stacking under it.
+        if undo.is_none()
+            && let Some(last) = self.toasts.last()
+            && last.undo.is_none()
+            && (last.text == text || last.text.ends_with('…'))
+        {
+            self.toasts.pop();
+        }
+        while self.toasts.len() >= MAX_TOASTS {
+            let oldest = self.toasts.remove(0);
+            self.finish_undo(oldest.undo);
+        }
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(Toast::new(id, text, undo));
+    }
+
+    /// Shows a failure as a banner at the top of the pane it belongs to, until it is
+    /// dismissed or replaced. With a dialog open it floats above the dialog instead.
     fn set_error(&mut self, text: impl Into<String>) {
-        self.status_toast = text.into();
-        #[cfg(target_os = "android")]
-        log::warn!("UI error: {}", self.status_toast);
-        self.status_level = StatusLevel::Error;
-        self.status_set_at = Instant::now();
-        self.status_gen += 1;
-        self.status_over_dialog = self.dialog_open();
+        self.set_error_in(ErrorScope::List, text);
     }
 
-    fn dismiss_status(&mut self, cx: &mut Context<Self>) {
-        self.status_toast.clear();
-        self.status_level = StatusLevel::Info;
-        self.status_gen += 1;
-        self.status_over_dialog = false;
+    fn set_error_in(&mut self, scope: ErrorScope, text: impl Into<String>) {
+        let text = text.into();
+        #[cfg(target_os = "android")]
+        log::warn!("UI error: {text}");
+        let scope = if self.dialog_open() {
+            ErrorScope::Dialog
+        } else {
+            scope
+        };
+        self.errors.retain(|e| e.scope != scope);
+        self.errors.push(PaneError { scope, text });
+    }
+
+    fn error_in(&self, scope: ErrorScope) -> Option<&str> {
+        self.errors
+            .iter()
+            .find(|e| e.scope == scope)
+            .map(|e| e.text.as_str())
+    }
+
+    fn dismiss_error(&mut self, scope: ErrorScope, cx: &mut Context<Self>) {
+        self.errors.retain(|e| e.scope != scope);
         cx.notify();
     }
 
-    /// The rail footer's message, unless it is an info message that has expired.
-    fn visible_status(&self) -> Option<&str> {
-        if self.status_toast.is_empty() {
-            return None;
+    /// Sends a held server move; a flag change was already sent.
+    fn finish_undo(&mut self, undo: Option<UndoAction>) {
+        if let Some(UndoAction::Move { held, .. }) = undo {
+            for (account_id, cmd) in held {
+                self.submit_imap(&account_id, cmd);
+            }
         }
-        let expired = self.status_level == StatusLevel::Info
-            && self.status_set_at.elapsed() >= status_ttl(&self.status_toast);
-        (!expired).then_some(self.status_toast.as_str())
     }
 
-    /// Repaints once when the current info message expires, so it disappears
-    /// without waiting for some other change.
-    fn schedule_status_expiry(&mut self, cx: &mut Context<Self>) {
-        if self.status_level != StatusLevel::Info
-            || self.status_toast.is_empty()
-            || self.status_expiry_scheduled == self.status_gen
-        {
+    /// Sends every held server move now (before a sync, so the server agrees with the
+    /// cache, and before the window closes). Those toasts lose their Undo.
+    fn flush_held_moves(&mut self) {
+        let mut cmds = Vec::new();
+        for toast in &mut self.toasts {
+            if let Some(UndoAction::Move { held, .. }) = &mut toast.undo {
+                cmds.append(held);
+                toast.undo = None;
+            }
+        }
+        for (account_id, cmd) in cmds {
+            self.submit_imap(&account_id, cmd);
+        }
+    }
+
+    /// Drops toasts whose time is up, sending any held move with them.
+    fn expire_toasts(&mut self) {
+        let mut i = 0;
+        while i < self.toasts.len() {
+            if self.toasts[i].expired() {
+                let toast = self.toasts.remove(i);
+                self.finish_undo(toast.undo);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.toasts.iter().position(|t| t.id == id) {
+            let toast = self.toasts.remove(pos);
+            self.finish_undo(toast.undo);
+            cx.notify();
+        }
+    }
+
+    /// Runs the Undo of toast `id`.
+    fn undo_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.toasts.iter().position(|t| t.id == id) else {
             return;
+        };
+        let toast = self.toasts.remove(pos);
+        match toast.undo {
+            Some(UndoAction::Move {
+                thread_id,
+                rows,
+                snapshot,
+                ..
+            }) => {
+                if let Some(snapshot) = snapshot {
+                    if let Some(slot) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+                        *slot = *snapshot;
+                    }
+                    self.select_thread(thread_id, cx);
+                    self.set_status("Undone");
+                } else if let Some(db) = &self.db
+                    && let Err(err) = db.restore_row_states(&rows)
+                {
+                    self.set_error(format!("Could not undo: {err:#}"));
+                } else {
+                    self.reload_store_from_db(cx);
+                    self.select_thread(thread_id, cx);
+                    self.set_status("Undone");
+                }
+            }
+            Some(UndoAction::Flags {
+                thread_id,
+                unread,
+                flagged,
+            }) => {
+                self.store.set_thread_flags(&thread_id, unread, flagged);
+                if !self.demo_mode {
+                    self.persist_and_push_flags(&thread_id, unread, flagged, cx);
+                }
+                self.set_status("Undone");
+            }
+            None => {}
         }
-        self.status_expiry_scheduled = self.status_gen;
-        let remaining = status_ttl(&self.status_toast).saturating_sub(self.status_set_at.elapsed());
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(remaining).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        cx.notify();
     }
 
-    /// An error that arrived while the open dialog was up, shown above the dialog.
-    /// Compose and Add account show their own errors inline instead.
+    /// Starts a timer for every toast that has none, so each disappears (and releases
+    /// its held move) without waiting for some other repaint.
+    fn schedule_toast_expiry(&mut self, cx: &mut Context<Self>) {
+        for toast in &mut self.toasts {
+            if toast.scheduled {
+                continue;
+            }
+            toast.scheduled = true;
+            let remaining = toast.ttl.saturating_sub(toast.set_at.elapsed());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(remaining).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.expire_toasts();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// An error that arrived while a dialog was open, shown above the dialog.
+    /// Add account shows its own errors inline instead.
     fn render_dialog_error(
         &self,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.dialog_open()
-            || !self.status_over_dialog
-            || self.status_level != StatusLevel::Error
-        {
+        if !self.dialog_open() {
             return None;
         }
-        let shown_inline = (self.compose_open && self.compose_error.is_some())
-            || (self.add_account_open && self.add_error.is_some());
-        if shown_inline || self.status_toast.is_empty() {
+        let text = self.error_in(ErrorScope::Dialog)?.to_string();
+        if self.add_account_open && self.add_error.is_some() {
             return None;
         }
         Some(
@@ -4738,7 +5107,7 @@ impl MailApp {
                         .items_start()
                         .gap(px(12.0))
                         // Clamped to three lines; hovering shows all of it.
-                        .tooltip(fl_tooltip(self.status_toast.clone(), None, theme))
+                        .tooltip(fl_tooltip(text.clone(), None, theme))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -4757,7 +5126,7 @@ impl MailApp {
                                 .line_height(theme.sz(18.0))
                                 .line_clamp(3)
                                 .text_ellipsis()
-                                .child(self.status_toast.clone()),
+                                .child(text),
                         )
                         .child(
                             fl_button(
@@ -4768,20 +5137,154 @@ impl MailApp {
                                 theme,
                             )
                             .h(px(26.0))
-                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_status(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_error(ErrorScope::Dialog, cx)
+                            })),
                         ),
                 )
                 .into_any_element(),
         )
     }
 
+    /// A failure banner for `scope`, to sit at the top of that pane.
+    fn render_error_banner(
+        &self,
+        scope: ErrorScope,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let text = self.error_in(scope)?.to_string();
+        let id = format!("error-banner-{scope:?}");
+        Some(
+            div()
+                .id(SharedString::from(id.clone()))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(theme.danger.opacity(0.1))
+                .border_b_1()
+                .border_color(theme.danger.opacity(0.5))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                // Clamped to three lines; hovering shows all of it.
+                .tooltip(fl_tooltip(text.clone(), None, theme))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .mt(px(5.0))
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bg(theme.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.ink)
+                        .text_size(theme.sz(12.5))
+                        .line_height(theme.sz(18.0))
+                        .line_clamp(3)
+                        .text_ellipsis()
+                        .child(text),
+                )
+                .child(
+                    fl_icon_button(
+                        SharedString::from(format!("btn-{id}-dismiss")),
+                        Icon::Close,
+                        "Dismiss",
+                        None,
+                        ButtonVariant::Ghost,
+                        None,
+                        theme,
+                    )
+                    .w(theme.sp(22.0))
+                    .h(theme.sp(22.0))
+                    .on_click(cx.listener(move |this, _, _, cx| this.dismiss_error(scope, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The stack of toasts near the bottom of the window.
+    fn render_toasts(&self, theme: &FilamentTheme, mobile: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.toasts.is_empty() {
+            return None;
+        }
+        let mut stack = div()
+            .id("toast-stack")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(if mobile { 76.0 } else { 20.0 }))
+            .px(px(16.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0));
+        for toast in &self.toasts {
+            let id = toast.id;
+            let mut card = div()
+                .id(SharedString::from(format!("toast-{id}")))
+                .occlude()
+                .max_w(px(520.0))
+                .pl(px(14.0))
+                .pr(px(if toast.undo.is_some() { 6.0 } else { 14.0 }))
+                .py(px(8.0))
+                .bg(theme.surf2)
+                .border_1()
+                .border_color(theme.line2)
+                .rounded(px(RADIUS_MD))
+                .shadow_md()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_color(theme.ink)
+                        .text_size(theme.sz(13.0))
+                        .line_height(theme.sz(18.0))
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .child(toast.text.clone()),
+                );
+            if toast.undo.is_none() {
+                card = card
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.dismiss_toast(id, cx)));
+            }
+            if toast.undo.is_some() {
+                card = card.child(
+                    fl_button(
+                        SharedString::from(format!("btn-toast-undo-{id}")),
+                        "Undo",
+                        None,
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .h(theme.sp(26.0))
+                    .text_color(theme.sig)
+                    .on_click(cx.listener(move |this, _, _, cx| this.undo_toast(id, cx))),
+                );
+            }
+            stack = stack.child(card);
+        }
+        Some(stack.into_any_element())
+    }
+
     fn dialog_open(&self) -> bool {
         self.palette_open
-            || self.compose_open
             || self.add_account_open
             || self.settings_open
             || self.about_open
             || self.pending_permanent_delete.is_some()
+            || self.folder_dialog.is_some()
+            || self.source_view.is_some()
     }
 
     fn set_filter(&mut self, mode: FilterMode, cx: &mut Context<Self>) {
@@ -4847,7 +5350,9 @@ impl MailApp {
             Command::ZoomIn => self.adjust_zoom(ZOOM_STEP_PERCENT as i16, cx),
             Command::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             Command::ZoomReset => self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx),
+            Command::ToggleSidebar => self.toggle_sidebar(cx),
             Command::Quit => {
+                self.flush_held_moves();
                 self.save_window_state();
                 cx.quit();
             }
@@ -4901,7 +5406,7 @@ impl MailApp {
         if !keys.contains(&binding) {
             keys.push(binding.clone());
         }
-        self.set_status(match moved_from {
+        let mut message = match moved_from {
             Some(owner) => format!(
                 "{} now runs {} (removed from {})",
                 binding.display(),
@@ -4909,11 +5414,11 @@ impl MailApp {
                 owner.label()
             ),
             None => format!("{} now runs {}", binding.display(), command.label()),
-        });
+        };
         if !self.keymap.is_active(&binding) {
-            self.status_toast
-                .push_str(" · single-key shortcuts are off, so it will not fire until they are on");
+            message.push_str(" · single-key shortcuts are off, so it will not fire until they are on");
         }
+        self.set_status(message);
         self.set_shortcut_keys(command, keys, cx);
     }
 
@@ -4938,6 +5443,7 @@ impl MailApp {
             ActiveInput::AddImapHost => Some(&self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&self.settings_name_buffer),
+            ActiveInput::FolderName => Some(&self.folder_name),
             ActiveInput::None => None,
         }
     }
@@ -4959,6 +5465,7 @@ impl MailApp {
             ActiveInput::AddImapHost => Some(&mut self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&mut self.settings_name_buffer),
+            ActiveInput::FolderName => Some(&mut self.folder_name),
             ActiveInput::None => None,
         }
     }
@@ -5039,6 +5546,9 @@ impl MailApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drag_pane(ev, cx) {
+            return;
+        }
         let Some(input) = self.text_drag else {
             return;
         };
@@ -5066,6 +5576,7 @@ impl MailApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_pane_drag(cx);
         self.finish_text_drag(cx);
     }
 
@@ -5187,6 +5698,7 @@ impl MailApp {
             && key == "c"
             && self.active_input == ActiveInput::None
             && !self.dialog_open()
+            && !self.compose_open
             && !self.show_onboarding
         {
             let html_sel = self
@@ -5226,6 +5738,10 @@ impl MailApp {
                 return;
             } else if self.dialog_open() {
                 self.close_dialogs(cx);
+                cx.stop_propagation();
+                return;
+            } else if self.compose_open && self.active_input.is_compose() {
+                self.request_close_compose(cx);
                 cx.stop_propagation();
                 return;
             } else if self.mobile_search_open {
@@ -5387,6 +5903,7 @@ impl MailApp {
                         }
                     }
                     ActiveInput::SettingsDisplayName => self.save_settings_display_name(cx),
+                    ActiveInput::FolderName => self.submit_folder_dialog(cx),
                     ActiveInput::Palette | ActiveInput::None => {}
                 },
                 InputKeyOutcome::Ignored => {}
@@ -5394,8 +5911,8 @@ impl MailApp {
             return;
         }
 
-        // Everything below acts on the mail list, which dialogs cover.
-        if self.show_onboarding || self.dialog_open() {
+        // Everything below acts on the mail list, which dialogs cover; the composer covers the reader.
+        if self.show_onboarding || self.dialog_open() || self.compose_open {
             return;
         }
         if let Some(command) = self.keymap.lookup(ks, Scope::List, false) {
@@ -5490,6 +6007,7 @@ impl MailApp {
             .hover(move |s| s.bg(close_hover_bg))
             .active(move |s| s.bg(close_pressed_bg))
             .on_click(cx.listener(|this, _, window, cx| {
+                this.flush_held_moves();
                 this.save_window_state_now(window);
                 this.window_focused = false;
                 window.remove_window();
@@ -5543,7 +6061,6 @@ impl MailApp {
     fn render_top_bar(
         &self,
         theme: &FilamentTheme,
-        visible_count: usize,
         compact: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -5565,53 +6082,6 @@ impl MailApp {
             None => format!("Unified / {folder_label}"),
         };
 
-        let mut segmented = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .bg(theme.bg)
-            .border_1()
-            .border_color(theme.line)
-            .rounded(px(RADIUS_SM));
-
-        for mode in FilterMode::ALL {
-            let active = self.filter_mode == mode;
-            let bg = if active {
-                theme.surf2
-            } else {
-                gpui::transparent_black()
-            };
-            let fg = if active { theme.ink } else { theme.mute };
-            segmented = segmented.child(
-                div()
-                    .id(SharedString::from(format!("seg-{}", mode.label())))
-                    .h(theme.sp(24.0))
-                    .px(px(10.0))
-                    .rounded(px(RADIUS_SM - 1.0))
-                    .flex()
-                    .items_center()
-                    .bg(bg)
-                    .when(!active, |d| d.hover(|s| s.bg(theme.hover).text_color(theme.ink)))
-                    .text_color(fg)
-                    .text_size(theme.sz(12.5))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter_mode = mode;
-                        this.ensure_valid_selection(cx);
-                        cx.notify();
-                    }))
-                    .child(mode.label()),
-            );
-        }
-
         // The spinner is its own fixed box in the Braille font so the label never shifts
         // vertically, and the button keeps one width for "Sync" and "Syncing".
         let sync_leading = if self.is_syncing {
@@ -5619,25 +6089,14 @@ impl MailApp {
         } else {
             fl_icon(Icon::Sync, ICON_SIZE, theme.mute)
         };
-        let sync_button = if compact {
-            fl_square_button("btn-sync", sync_leading, ButtonVariant::Ghost, theme)
+        let sync_tip = if self.is_syncing {
+            "Syncing mail…".to_string()
         } else {
-            fl_button_with_leading(
-                "btn-sync",
-                Some(sync_leading),
-                if self.is_syncing { "Syncing" } else { "Sync" },
-                None,
-                ButtonVariant::Ghost,
-                theme,
-            )
-            .min_w(px(SYNC_BUTTON_MIN_WIDTH))
-        }
-        .tooltip(fl_tooltip(
-            if self.is_syncing { "Syncing mail" } else { "Sync mail" },
-            self.hint(Command::Sync),
-            theme,
-        ))
-        .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx)));
+            format!("Sync mail · {}", last_synced_label(self.last_synced))
+        };
+        let sync_button = fl_square_button("btn-sync", sync_leading, ButtonVariant::Ghost, theme)
+            .tooltip(fl_tooltip(sync_tip, self.hint(Command::Sync), theme))
+            .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx)));
 
         let mut right_cluster = div()
             .h_full()
@@ -5666,7 +6125,6 @@ impl MailApp {
                 menu_btn = menu_btn.bg(theme.selected);
             }
             right_cluster = right_cluster
-                .child(segmented)
                 .child(sync_button)
                 .child(
                     if compact {
@@ -5734,8 +6192,9 @@ impl MailApp {
                 right_cluster.child(self.render_window_controls(theme, is_maximized, cx));
         }
 
+        let sidebar_hidden = self.pane_state.rail_collapsed;
         let mut left_cluster = div()
-            .pl(px(16.0))
+            .pl(px(12.0))
             .pr(px(12.0))
             .flex_1()
             .min_w_0()
@@ -5744,6 +6203,22 @@ impl MailApp {
             .flex_row()
             .items_center()
             .gap(px(12.0))
+            .when(!self.show_onboarding, |d| {
+                d.child(
+                    fl_icon_button(
+                        "btn-sidebar",
+                        Icon::Sidebar,
+                        if sidebar_hidden { "Show folders" } else { "Hide folders" },
+                        self.hint(Command::ToggleSidebar),
+                        ButtonVariant::Ghost,
+                        Some(if sidebar_hidden { theme.mute } else { theme.ink }),
+                        theme,
+                    )
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -5764,8 +6239,7 @@ impl MailApp {
                         .text_color(theme.mute)
                         .text_size(theme.sz(13.0))
                         .child(scope_label),
-                )
-                .child(fl_chip(thread_count_label(visible_count), false, theme).flex_shrink_0());
+                );
         }
 
         div()
@@ -6257,11 +6731,9 @@ impl MailApp {
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let status = self.visible_status().map(str::to_string);
-        let status_is_error = status.is_some() && self.status_level == StatusLevel::Error;
         let hover_bg = theme.hover;
         let mut folder_list = div().flex().flex_col();
-        for role in FolderRole::SIDEBAR_ROLES {
+        for role in self.rail_roles() {
             let active = self.folder_selection == FolderSelection::Role(role);
             let unread = self
                 .store
@@ -6467,25 +6939,10 @@ impl MailApp {
             );
         }
 
-        // User folders only. Special-use mailboxes (Spam, Junk, Starred, …)
-        // have a role and sit in the mailbox list above. Exchange's sync-issue
-        // tree is not mail and stays hidden.
-        let custom_mbs: Vec<&MailboxInfo> = self
-            .store
-            .mailboxes
-            .iter()
-            .filter(|m| {
-                (m.role.is_none() || m.role == Some(FolderRole::Custom))
-                    && !FolderRole::is_hidden_mailbox(&m.name, m.delimiter.as_deref())
-                    && self
-                        .active_account
-                        .as_deref()
-                        .is_none_or(|a| a == m.account_id)
-            })
-            .collect();
-
+        let rows = self.custom_folder_rows();
         let mut custom_list = div().flex().flex_col();
-        for (idx, mb) in custom_mbs.iter().enumerate() {
+        for (idx, row) in rows.iter().enumerate() {
+            let mb = &row.mailbox;
             let acc_id = mb.account_id.clone();
             let mb_name = mb.name.clone();
             let active = matches!(
@@ -6494,11 +6951,11 @@ impl MailApp {
                 if *account_id == mb.account_id && *mailbox_name == mb.name
             );
             let unread = self.store.custom_folder_unread_count(&mb.account_id, &mb.name);
-            let indent = (mb.depth().min(3) as f32) * 10.0;
+            let indent = (row.depth.min(4) as f32) * 12.0;
             let leaf = mb.leaf_name();
             // The same label on two accounts (unified view) would otherwise
             // be two identical rows.
-            let ambiguous = custom_mbs.iter().filter(|other| other.leaf_name() == leaf).count() > 1;
+            let ambiguous = rows.iter().filter(|other| other.mailbox.leaf_name() == leaf).count() > 1;
             let row_label = if ambiguous {
                 let tag = self
                     .store
@@ -6516,6 +6973,40 @@ impl MailApp {
                 format!("{leaf} · {tag}")
             } else {
                 leaf.to_string()
+            };
+
+            // A fixed-width slot keeps labels aligned whether or not a row has a chevron.
+            let chevron: AnyElement = if row.has_children {
+                let (toggle_acc, toggle_name) = (mb.account_id.clone(), mb.name.clone());
+                div()
+                    .id(SharedString::from(format!("custom-mb-toggle-{idx}")))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(fl_tooltip(
+                        if row.collapsed { "Show sub-folders" } else { "Hide sub-folders" },
+                        None,
+                        theme,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_folder_collapsed(toggle_acc.clone(), toggle_name.clone(), cx);
+                    }))
+                    .child(fl_icon(
+                        if row.collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
+                        theme.sf(12.0),
+                        theme.mute,
+                    ))
+                    .into_any_element()
+            } else {
+                div().w(px(18.0)).flex_shrink_0().into_any_element()
             };
 
             custom_list = custom_list.child(
@@ -6552,21 +7043,23 @@ impl MailApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(11.0))
-                            .child(div().w(px(3.0)).h_full().bg(if active {
+                            .gap(px(4.0))
+                            .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(if active {
                                 theme.sig
                             } else {
                                 gpui::transparent_black()
                             }))
+                            .child(div().w(px(7.0 + indent)).flex_shrink_0())
+                            .child(chevron)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .pl(px(indent))
                                     .text_color(if active { theme.ink } else { theme.mute })
                                     .text_size(theme.sz(12.5))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .child(row_label),
                             ),
                     )
@@ -6635,19 +7128,65 @@ impl MailApp {
             )
             .child(account_list);
 
-        if !custom_mbs.is_empty() {
-            rail_scroll = rail_scroll
-                .child(
-                    div()
-                        .px(px(14.0))
-                        .pt(px(16.0))
-                        .pb(px(4.0))
-                        .text_color(theme.mute)
-                        .text_size(theme.sz(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("Folders"),
-                )
-                .child(custom_list);
+        if !self.store.accounts.is_empty() && !self.show_onboarding {
+            let folders_collapsed = self.folders_collapsed;
+            rail_scroll = rail_scroll.child(
+                div()
+                    .id("rail-folders-header")
+                    .pl(px(8.0))
+                    .pr(px(14.0))
+                    .pt(px(16.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("btn-folders-toggle")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .px(px(4.0))
+                            .rounded(px(RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.folders_collapsed = !this.folders_collapsed;
+                                cx.notify();
+                            }))
+                            .child(fl_icon(
+                                if folders_collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
+                                theme.sf(12.0),
+                                theme.mute,
+                            ))
+                            .child(
+                                div()
+                                    .text_color(theme.mute)
+                                    .text_size(theme.sz(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Folders"),
+                            ),
+                    )
+                    .child(
+                        fl_icon_button(
+                            "btn-new-folder",
+                            Icon::Plus,
+                            "New folder",
+                            None,
+                            ButtonVariant::Ghost,
+                            None,
+                            theme,
+                        )
+                        .w(theme.sp(22.0))
+                        .h(theme.sp(22.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_new_folder_dialog(cx))),
+                    ),
+            );
+            if !folders_collapsed {
+                rail_scroll = rail_scroll.child(custom_list);
+            }
         }
 
         div()
@@ -6680,65 +7219,6 @@ impl MailApp {
             // Overlay bar: no reserved gutter, so a selected row's fill reaches the
             // rail's edge. Rows keep 14px of right padding, wider than the bar.
             .child(fl_yscroll_overlay(&self.rail_scroll, theme, "rail-sb", rail_scroll).flex_1())
-            .child(
-                // Fixed height, clamped to two lines: a long toast truncates instead of
-                // growing the footer and pushing the rail around.
-                div()
-                    .id("rail-status")
-                    .flex_shrink_0()
-                    .h(theme.sp(RAIL_STATUS_LINES as f32 * RAIL_STATUS_LINE_HEIGHT + 21.0))
-                    .p(px(10.0))
-                    .border_t_1()
-                    .border_color(theme.line.opacity(0.6))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.0))
-                    // The footer clamps to two lines; hovering shows all of it.
-                    .when_some(status.clone(), |d, text| d.tooltip(fl_tooltip(text, None, theme)))
-                    .when(status_is_error, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .mt(theme.sp((RAIL_STATUS_LINE_HEIGHT - 8.0) / 2.0))
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded_full()
-                                .bg(theme.danger),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(if status_is_error {
-                                theme.danger
-                            } else {
-                                theme.mute
-                            })
-                            .text_size(theme.sz(12.5))
-                            .line_height(theme.sz(RAIL_STATUS_LINE_HEIGHT))
-                            .line_clamp(RAIL_STATUS_LINES)
-                            .text_ellipsis()
-                            .children(status),
-                    )
-                    .when(status_is_error, |d| {
-                        d.child(
-                            fl_icon_button(
-                                "btn-status-dismiss",
-                                Icon::Close,
-                                "Dismiss",
-                                None,
-                                ButtonVariant::Ghost,
-                                None,
-                                theme,
-                            )
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_status(cx))),
-                        )
-                    }),
-            )
     }
 
     fn render_thread_list(
@@ -6756,16 +7236,52 @@ impl MailApp {
             theme.line
         };
 
+        let filter_active = self.filter_mode != FilterMode::All;
+        let filter_menu_open = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| *m.target() == ContextTarget::FilterMenu);
+        let filter_button = div()
+            .id("btn-filter")
+            .h(theme.sp(34.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(RADIUS_SM))
+            .border_1()
+            .border_color(if filter_active { theme.sig } else { theme.line })
+            .bg(if filter_menu_open { theme.selected } else { theme.surf })
+            .text_color(if filter_active { theme.ink } else { theme.mute })
+            .text_size(theme.sz(12.5))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .when(!filter_menu_open, |b| {
+                b.tooltip(fl_tooltip("Filter conversations", None, theme))
+            })
+            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                this.open_context_menu(ev.position(), ContextTarget::FilterMenu, cx);
+            }))
+            .child(self.filter_mode.label())
+            .child(fl_icon(Icon::ChevronDown, theme.sf(12.0), theme.mute));
+
         let search_bar = div()
             .w_full()
             .px(px(12.0))
             .pt(px(10.0))
             .pb(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
             .child(
                 div()
                     .id("search-box")
                     .h(theme.sp(34.0))
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .px(px(10.0))
                     .bg(theme.surf)
                     .border_1()
@@ -6801,12 +7317,27 @@ impl MailApp {
                     )
                     .when(!self.search_query.is_empty(), |bar| {
                         bar.child(
-                            fl_button("btn-clear-search", "Clear", None, ButtonVariant::Ghost, theme)
-                                .h(theme.sp(24.0))
-                                .on_click(cx.listener(|this, _, _, cx| this.clear_search(cx))),
+                            fl_icon_button(
+                                "btn-clear-search",
+                                Icon::Close,
+                                "Clear search",
+                                None,
+                                ButtonVariant::Ghost,
+                                None,
+                                theme,
+                            )
+                            .w(theme.sp(22.0))
+                            .h(theme.sp(22.0))
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_search(cx)
+                            })),
                         )
                     }),
-            );
+            )
+            .child(filter_button);
 
         let empty_footer = if visible.is_empty() {
             self.list_footer()
@@ -7154,6 +7685,12 @@ impl MailApp {
                                 })
                                 .context_menu(ContextTarget::Thread(thread_id.clone()), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.compose_open && !this.mobile_layout {
+                                        // The editor holds the reading pane.
+                                        this.set_status("Send, save or close your message to read other mail");
+                                        cx.notify();
+                                        return;
+                                    }
                                     this.select_thread(thread_id.clone(), cx);
                                 }))
                                 .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(
@@ -7209,7 +7746,8 @@ impl MailApp {
                 .h_full()
                 .border_r_1()
                 .border_color(theme.line)
-                .child(search_bar);
+                .child(search_bar)
+                .children(self.render_error_banner(ErrorScope::List, theme, cx));
         }
         container.child(list_body)
     }
@@ -7302,23 +7840,203 @@ impl MailApp {
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let to_line = msg
-            .to
-            .iter()
-            .map(|a| a.display_full())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let copy_payload = Self::plain_text_of_message(msg);
-        let copy_id = SharedString::from(format!("copy-msg-{}{id_suffix}", msg.id));
+        let join = |list: &[Address]| {
+            list.iter()
+                .map(|a| a.display_full())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let to_line = join(&msg.to);
+        let cc_line = join(&msg.cc);
+        // The pinned copy of a header only repeats the sender; its details stay with
+        // the message it belongs to.
+        let pinned = !id_suffix.is_empty();
+        let expanded = !pinned && self.expanded_headers.contains(&msg.id);
+        let full_date = mail_core::full_date_now(msg.sort_epoch);
+        let menu_target = ContextTarget::MessageMenu(msg.id.clone());
+        let menu_open = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| *m.target() == menu_target);
+
+        let mut summary = if to_line.is_empty() {
+            "to undisclosed recipients".to_string()
+        } else {
+            format!("to {to_line}")
+        };
+        if !cc_line.is_empty() {
+            summary.push_str(&format!(" · cc {cc_line}"));
+        }
+        let toggle_id = msg.id.clone();
+        let summary_row = div()
+            .id(SharedString::from(format!("hdr-summary-{}{id_suffix}", msg.id)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .min_w_0()
+            .when(!pinned, |d| {
+                d.cursor_pointer()
+                    .rounded(px(RADIUS_SM))
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(fl_tooltip(
+                        if expanded { "Hide details" } else { "Show details" },
+                        None,
+                        theme,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_headers.remove(&toggle_id) {
+                            this.expanded_headers.insert(toggle_id.clone());
+                        }
+                        cx.notify();
+                    }))
+            })
+            .when(!pinned, |d| {
+                d.child(fl_icon(
+                    if expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                    theme.sf(12.0),
+                    theme.mute,
+                ))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_color(theme.mute)
+                    .text_size(theme.sz(12.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(summary),
+            );
+
+        let detail_row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(48.0))
+                        .flex_shrink_0()
+                        .text_color(theme.mute)
+                        .text_size(theme.sz(12.0))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.ink)
+                        .text_size(theme.sz(12.0))
+                        .line_height(theme.sz(17.0))
+                        .child(value),
+                )
+        };
+
+        let mut details = None;
+        if expanded {
+            let mut col = div()
+                .ml(px(16.0))
+                .mt(px(4.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(RADIUS_SM))
+                .bg(theme.surf)
+                .border_1()
+                .border_color(theme.line.opacity(0.6))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(detail_row("From", msg.from.display_full()));
+            if !to_line.is_empty() {
+                col = col.child(detail_row("To", to_line.clone()));
+            }
+            if !cc_line.is_empty() {
+                col = col.child(detail_row("Cc", cc_line.clone()));
+            }
+            if !msg.reply_to.is_empty() && join(&msg.reply_to) != msg.from.display_full() {
+                col = col.child(detail_row("Reply-to", join(&msg.reply_to)));
+            }
+            if !full_date.is_empty() {
+                col = col.child(detail_row("Date", full_date.clone()));
+            }
+            details = Some(col);
+        }
+
+        let mut actions = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0));
+        if msg.folder == FolderRole::Drafts {
+            let msg_id = msg.id.clone();
+            actions = actions.child(
+                fl_button(
+                    SharedString::from(format!("edit-draft-{}{id_suffix}", msg.id)),
+                    "Edit draft",
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .h(theme.sp(22.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_draft_in_compose(msg_id.clone(), cx);
+                })),
+            );
+        }
+        if collapsible {
+            let msg_id = msg.id.clone();
+            actions = actions.child(
+                fl_button(
+                    SharedString::from(format!("collapse-msg-{}{id_suffix}", msg.id)),
+                    "Collapse",
+                    None,
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .h(theme.sp(22.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_message_collapsed(msg_id.clone(), cx);
+                })),
+            );
+        }
+        actions = actions
+            .child(
+                div()
+                    .id(SharedString::from(format!("hdr-date-{}{id_suffix}", msg.id)))
+                    .text_color(theme.mute)
+                    .text_size(theme.sz(12.0))
+                    .whitespace_nowrap()
+                    .when(!full_date.is_empty(), |d| {
+                        d.tooltip(fl_tooltip(full_date.clone(), None, theme))
+                    })
+                    .child(msg.timestamp.clone()),
+            )
+            .child(
+                fl_icon_button_untipped(
+                    SharedString::from(format!("hdr-more-{}{id_suffix}", msg.id)),
+                    Icon::More,
+                    ButtonVariant::Ghost,
+                    Some(theme.mute),
+                    theme,
+                )
+                .w(theme.sp(24.0))
+                .h(theme.sp(24.0))
+                .when(menu_open, |b| b.bg(theme.selected))
+                .when(!menu_open, |b| b.tooltip(fl_tooltip("More actions", None, theme)))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    this.open_context_menu(ev.position(), menu_target.clone(), cx);
+                })),
+            );
 
         div()
             .pt(px(16.0))
             .pb(px(4.0))
             .flex()
-            .flex_row()
-            .items_baseline()
-            .justify_between()
-            .gap(px(12.0))
+            .flex_col()
             .context_menu(
                 ContextTarget::Message {
                     message_id: msg.id.clone(),
@@ -7329,87 +8047,26 @@ impl MailApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .min_w_0()
-                    .flex_1()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .text_color(theme.ink)
                             .text_size(theme.sz(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(msg.from.display_full()),
                     )
-                    .child(
-                        div()
-                            .text_color(theme.mute)
-                            .text_size(theme.sz(12.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(format!("to {to_line}")),
-                    ),
+                    .child(actions),
             )
-            .child({
-                let mut actions = div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0));
-                if msg.folder == FolderRole::Drafts {
-                    let msg_id = msg.id.clone();
-                    actions = actions.child(
-                        fl_button(
-                            SharedString::from(format!("edit-draft-{}{id_suffix}", msg.id)),
-                            "Edit draft",
-                            None,
-                            ButtonVariant::Secondary,
-                            theme,
-                        )
-                        .h(theme.sp(22.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_draft_in_compose(msg_id.clone(), cx);
-                        })),
-                    );
-                }
-                if collapsible {
-                    let msg_id = msg.id.clone();
-                    actions = actions.child(
-                        fl_button(
-                            SharedString::from(format!("collapse-msg-{}{id_suffix}", msg.id)),
-                            "Collapse",
-                            None,
-                            ButtonVariant::Ghost,
-                            theme,
-                        )
-                        .h(theme.sp(22.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_message_collapsed(msg_id.clone(), cx);
-                        })),
-                    );
-                }
-                actions
-                    .child(
-                        fl_button(copy_id, "Copy", None, ButtonVariant::Ghost, theme)
-                            .h(theme.sp(22.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                                this.set_status("Copied message text");
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme.mute)
-                            .text_size(theme.sz(12.0))
-                            .whitespace_nowrap()
-                            .child(msg.timestamp.clone()),
-                    )
-            })
+            .child(summary_row)
+            .children(details)
     }
 
     fn render_message_body(
@@ -7421,35 +8078,13 @@ impl MailApp {
         let body_el: AnyElement = if self.config.prefer_html && msg.raw_html.is_some() {
             let key = self.html_view_key(msg);
             if let Some(view) = self.html_views.get(&key) {
-                let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
-                if key.dark {
-                    let msg_id = msg.id.clone();
-                    let original = !key.adapted;
-                    col = col.child(
-                        div().flex().flex_row().justify_end().child(
-                            fl_button(
-                                SharedString::from(format!("html-colors-{}", msg.id)),
-                                if original {
-                                    "Original colors: on"
-                                } else {
-                                    "Original colors"
-                                },
-                                None,
-                                if original {
-                                    ButtonVariant::Secondary
-                                } else {
-                                    ButtonVariant::Ghost
-                                },
-                                theme,
-                            )
-                            .h(px(22.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_original_colors(msg_id.clone(), cx);
-                            })),
-                        ),
-                    );
-                }
-                col.child(view.clone()).into_any_element()
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(view.clone())
+                    .into_any_element()
             } else {
                 div()
                     .text_color(theme.mute)
@@ -7709,56 +8344,79 @@ impl MailApp {
             .map(|a| format!("{} · {}", a.label, a.email))
             .unwrap_or_else(|| thread.account_id.clone());
 
+        let latest_message_id = thread.messages.last().map(|m| m.id.clone());
+        let menu_open_on = |target: &ContextTarget| {
+            self.context_menu
+                .as_ref()
+                .is_some_and(|m| m.target() == target)
+        };
+        let forward_menu_open = menu_open_on(&ContextTarget::ForwardButton);
+        let more_menu_open = latest_message_id
+            .as_ref()
+            .is_some_and(|id| menu_open_on(&ContextTarget::MessageMenu(id.clone())));
+
+        // Labelled replies first, then the quiet icon group, then the overflow menu.
         let mut action_bar = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(
-                fl_icon_button(
+                fl_button_with_icon(
                     "act-reply",
                     Icon::Reply,
                     "Reply",
-                    self.hint(Command::Reply),
-                    ButtonVariant::Primary,
                     None,
+                    ButtonVariant::Primary,
                     theme,
                 )
+                .tooltip(fl_tooltip("Reply", self.hint(Command::Reply), theme))
                 .on_click(cx.listener(|this, _, _, cx| this.focus_quick_reply(cx))),
             )
             .child(
-                fl_icon_button(
+                fl_button_with_icon(
                     "act-reply-all",
                     Icon::ReplyAll,
-                    "Reply All",
-                    self.hint(Command::ReplyAll),
-                    ButtonVariant::Ghost,
+                    "Reply all",
                     None,
+                    ButtonVariant::Secondary,
                     theme,
                 )
+                .tooltip(fl_tooltip("Reply to everyone", self.hint(Command::ReplyAll), theme))
                 .on_click(cx.listener(|this, _, _, cx| this.open_reply_all_compose(cx))),
             )
-            .child({
+            .child(
                 // No tooltip while its menu is open: it would sit on top of the menu.
-                let menu_open = self
-                    .context_menu
-                    .as_ref()
-                    .is_some_and(|m| *m.target() == ContextTarget::ForwardButton);
-                fl_icon_button_untipped(
+                fl_button_with_icon(
                     "act-fwd",
                     Icon::Forward,
-                    ButtonVariant::Ghost,
+                    "Forward",
                     None,
+                    ButtonVariant::Secondary,
                     theme,
                 )
-                .when(!menu_open, |b| b.tooltip(fl_tooltip("Forward", self.hint(Command::Forward), theme)))
+                .when(!forward_menu_open, |b| {
+                    b.tooltip(fl_tooltip(
+                        "Forward · right-click for more",
+                        self.hint(Command::Forward),
+                        theme,
+                    ))
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.open_forward_compose(cx)))
-                .context_menu(ContextTarget::ForwardButton, cx)
-            });
+                .context_menu(ContextTarget::ForwardButton, cx),
+            );
 
         if !mobile {
             action_bar = action_bar
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(theme.sp(20.0))
+                        .mx(px(4.0))
+                        .flex_shrink_0()
+                        .bg(theme.line),
+                )
                 .child(
                     fl_icon_button(
                         "act-archive",
@@ -7769,8 +8427,26 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .ml(px(6.0))
                     .on_click(cx.listener(|this, _, _, cx| this.act_and_advance(cx, Self::archive_selected))),
+                )
+                .child(
+                    fl_icon_button_hover(
+                        "act-delete",
+                        Icon::Trash,
+                        if self.folder_selection == FolderSelection::Role(FolderRole::Trash) {
+                            "Delete permanently"
+                        } else {
+                            "Move to Trash"
+                        },
+                        self.hint(Command::Delete),
+                        ButtonVariant::Ghost,
+                        Some(theme.mute),
+                        theme.danger,
+                        Some(theme.danger.opacity(0.12)),
+                        None,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.act_and_advance(cx, Self::delete_selected))),
                 )
                 .child(
                     fl_icon_button(
@@ -7812,51 +8488,15 @@ impl MailApp {
                 );
         }
 
-        if thread.has_html() {
-            action_bar = action_bar
-                .child(
-                    fl_icon_button(
-                        "act-toggle-html",
-                        if self.config.prefer_html {
-                            Icon::Code
-                        } else {
-                            Icon::PlainText
-                        },
-                        if self.config.prefer_html {
-                            "View: HTML (switch to plain)"
-                        } else {
-                            "View: Plain (switch to HTML)"
-                        },
-                        self.hint(Command::ToggleHtml),
-                        ButtonVariant::Ghost,
-                        None,
-                        theme,
-                    )
-                    .ml(px(6.0))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_prefer_html(cx))),
-                );
-        }
-
-        if !mobile {
+        if let Some(message_id) = latest_message_id {
+            let target = ContextTarget::MessageMenu(message_id);
             action_bar = action_bar.child(
-                fl_icon_button_hover(
-                    "act-delete",
-                    Icon::Trash,
-                    if self.folder_selection == FolderSelection::Role(FolderRole::Trash) {
-                        "Delete permanently"
-                    } else {
-                        "Move to Trash"
-                    },
-                    self.hint(Command::Delete),
-                    ButtonVariant::Ghost,
-                    Some(theme.mute),
-                    theme.danger,
-                    Some(theme.danger.opacity(0.12)),
-                    None,
-                    theme,
-                )
-                .ml(px(6.0))
-                .on_click(cx.listener(|this, _, _, cx| this.act_and_advance(cx, Self::delete_selected))),
+                fl_icon_button_untipped("act-more", Icon::More, ButtonVariant::Ghost, None, theme)
+                    .when(more_menu_open, |b| b.bg(theme.selected))
+                    .when(!more_menu_open, |b| b.tooltip(fl_tooltip("More actions", None, theme)))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        this.open_context_menu(ev.position(), target.clone(), cx);
+                    })),
             );
         }
 
@@ -8254,6 +8894,7 @@ impl MailApp {
             .bg(theme.bg)
             .flex()
             .flex_col()
+            .children(self.render_error_banner(ErrorScope::Reader, theme, cx))
             .child(
                 div()
                     .flex_shrink_0()
@@ -8947,11 +9588,14 @@ impl MailApp {
         col.into_any_element()
     }
 
+    /// The composer. `page` is the desktop layout: an editor that takes over the reading
+    /// pane (beside the rail and list) until the message is sent, saved or closed. Otherwise it is the modal dialog the phone layout uses.
     fn render_compose_modal(
         &self,
         theme: &FilamentTheme,
         viewport_w: f32,
         viewport_h: Pixels,
+        page: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut account_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
@@ -9007,13 +9651,17 @@ impl MailApp {
                 fl_notice(NoticeKind::Error, "Message not sent", e.message.clone(), None, theme)
             });
 
+        // On the page the body takes the height the header, fields and toolbar leave.
+        let body_h = (viewport_h - px(TITLEBAR_HEIGHT + 400.0)).max(px(280.0));
         let mut fields_col = div()
             .id("compose-fields")
-            .p(px(20.0))
+            .when(page, |d| d.w_full().max_w(px(940.0)).mx_auto().px(px(28.0)).py(px(20.0)))
+            .when(!page, |d| d.p(px(20.0)))
             .flex()
             .flex_col()
             .gap(px(12.0))
             .children(send_error)
+            .children(self.render_error_banner(ErrorScope::Compose, theme, cx))
             .child(
                 div()
                     .flex()
@@ -9315,12 +9963,12 @@ impl MailApp {
                 &self.compose_body_scroll,
                 theme,
                 "compose-body-sb",
-                px(260.0),
+                if page { body_h } else { px(260.0) },
                 div()
                     .id("compose-body-field")
                     .w_full()
                     .min_w_0()
-                    .min_h(theme.sp(160.0))
+                    .min_h(if page { body_h } else { theme.sp(160.0) })
                     .p(px(12.0))
                     .bg(theme.bg)
                     .border_1()
@@ -9360,9 +10008,16 @@ impl MailApp {
 
         let drop_sig = theme.sig;
         let drop_bg = theme.surf2;
+        let title = if page && !self.compose_subject.is_empty() {
+            self.compose_subject.as_str().trim().to_string()
+        } else {
+            "New message".to_string()
+        };
         let panel = fl_panel(theme, false, true)
             .id("compose-modal-panel")
-            .w(responsive_modal_width(viewport_w, 680.0))
+            .occlude()
+            .when(page, |p| p.w_full().flex_1().min_h_0().rounded_none().border_0())
+            .when(!page, |p| p.w(responsive_modal_width(viewport_w, 680.0)))
             .flex()
             .flex_col()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -9384,31 +10039,51 @@ impl MailApp {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_color(theme.ink)
                             .text_size(theme.sz(16.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("New message"),
+                            .child(title),
                     )
                     .child(
-                        fl_icon_button(
-                            "btn-compose-close",
-                            Icon::Close,
-                            "Close",
-                            Some("Esc".into()),
-                            ButtonVariant::Ghost,
-                            None,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.close_dialogs(cx))),
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                fl_icon_button(
+                                    "btn-compose-close",
+                                    Icon::Close,
+                                    "Close",
+                                    Some("Esc".into()),
+                                    ButtonVariant::Ghost,
+                                    None,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.request_close_compose(cx))),
+                            ),
                     ),
             )
-            .child(fl_yscroll_max(
-                &self.compose_fields_scroll,
-                theme,
-                "compose-fields-sb",
-                dialog_body_max(viewport_h, 112.0, 200.0),
-                fields_col,
-            ))
+            .child(
+                fl_yscroll_max(
+                    &self.compose_fields_scroll,
+                    theme,
+                    "compose-fields-sb",
+                    if page {
+                        viewport_h
+                    } else {
+                        dialog_body_max(viewport_h, 112.0, 200.0)
+                    },
+                    fields_col,
+                )
+                .when(page, |d| d.flex_1().min_h_0()),
+            )
             .child({
                 let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
                 if self.compose_discard_prompt {
@@ -10696,14 +11371,20 @@ impl Render for MailApp {
         let viewport_w = f32::from(viewport_size.width) - insets.left - insets.right;
         let viewport_h = (viewport_size.height - px(insets.top + insets.effective_bottom()))
             .max(px(200.0));
-        let layout = PaneLayout::for_width_scaled(viewport_w, theme.scale);
+        let layout = panes::resolve_layout(
+            PaneLayout::for_width_scaled(viewport_w, theme.scale),
+            &self.pane_state,
+            viewport_w,
+            theme.scale,
+        );
+        self.mobile_layout = layout.mobile;
         let decorations = window.window_decorations();
         let resize_inset = RESIZE_INSET;
 
         let top_bar: AnyElement = if layout.mobile {
             self.render_mobile_top_bar(&theme, visible.len(), cx)
         } else {
-            self.render_top_bar(&theme, visible.len(), layout.compact_top_bar, window, cx)
+            self.render_top_bar(&theme, layout.compact_top_bar, window, cx)
                 .into_any_element()
         };
 
@@ -10749,16 +11430,53 @@ impl Render for MailApp {
                     .into_any_element()
             }
         } else {
-            div()
+            let rail_visible = layout.rail_w > 0.0;
+            let mut row = div()
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .relative()
                 .flex()
-                .flex_row()
-                .child(self.render_left_rail(&theme, layout.rail_w, cx))
-                .child(self.render_thread_list(&theme, visible.clone(), layout.list_w, false, cx))
-                .child(self.render_reading_pane(&theme, false, cx))
-                .into_any_element()
+                .flex_row();
+            if rail_visible {
+                row = row.child(self.render_left_rail(&theme, layout.rail_w, cx));
+            }
+            row = row
+                .child(self.render_thread_list(&theme, visible.clone(), layout.list_w, false, cx));
+            // Composing takes over the reading pane, where the message or the empty
+            // state would be; the rail and list stay beside it.
+            row = if self.compose_open {
+                row.child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(theme.bg)
+                        .child(self.render_compose_modal(&theme, viewport_w, viewport_h, true, cx)),
+                )
+            } else {
+                row.child(self.render_reading_pane(&theme, false, cx))
+            };
+            // The dividers come last so they paint over the panes' borders.
+            if rail_visible {
+                row = row.child(self.render_pane_divider(
+                    Pane::Rail,
+                    layout.rail_w,
+                    layout.rail_w,
+                    &theme,
+                    cx,
+                ));
+            }
+            row = row.child(self.render_pane_divider(
+                Pane::List,
+                layout.rail_w + layout.list_w,
+                layout.list_w,
+                &theme,
+                cx,
+            ));
+            row.into_any_element()
         };
 
         let mut app_frame = div()
@@ -10787,6 +11505,7 @@ impl Render for MailApp {
                     .flex()
                     .flex_col()
                     .child(top_bar)
+                    .children(self.render_error_banner(ErrorScope::App, &theme, cx))
                     .child(body_area)
                     .when(layout.mobile && self.mobile_drawer_visible() && !self.show_onboarding, |d| {
                         d.child(self.render_mobile_drawer(&theme, viewport_w, cx))
@@ -10810,11 +11529,23 @@ impl Render for MailApp {
                 true,
                 self.render_command_palette(&theme, viewport_w, viewport_h, cx),
             ))
-        } else if self.compose_open {
+        } else if self.compose_open && layout.mobile {
             Some((
                 "compose",
                 false,
-                self.render_compose_modal(&theme, viewport_w, viewport_h, cx),
+                self.render_compose_modal(&theme, viewport_w, viewport_h, false, cx),
+            ))
+        } else if self.folder_dialog.is_some() {
+            Some((
+                "folder",
+                false,
+                self.render_folder_dialog(&theme, viewport_w, cx),
+            ))
+        } else if self.source_view.is_some() {
+            Some((
+                "source",
+                false,
+                self.render_source_view(&theme, viewport_w, viewport_h, cx),
             ))
         } else if self.add_account_open {
             Some((
@@ -10859,7 +11590,11 @@ impl Render for MailApp {
             .w(px(0.0))
             .h(px(0.0)),
         );
-        self.schedule_status_expiry(cx);
+        self.expire_toasts();
+        self.schedule_toast_expiry(cx);
+        if let Some(toasts) = self.render_toasts(&theme, layout.mobile, cx) {
+            app_frame = app_frame.child(toasts);
+        }
 
         match decorations {
             Decorations::Server => app_frame.on_mouse_move(cx.listener(Self::on_text_drag_move)),
@@ -11010,10 +11745,15 @@ mod ui_tests {
     }
 
     #[test]
-    fn thread_count_is_singular_for_one() {
-        assert_eq!(thread_count_label(1), "1 thread");
-        assert_eq!(thread_count_label(0), "0 threads");
-        assert_eq!(thread_count_label(6), "6 threads");
+    fn last_synced_reads_as_a_relative_age() {
+        use std::time::{Duration, SystemTime};
+        let ago = |secs: u64| Some(SystemTime::now() - Duration::from_secs(secs));
+        assert_eq!(last_synced_label(None), "Not synced yet");
+        assert_eq!(last_synced_label(ago(5)), "Last synced just now");
+        assert_eq!(last_synced_label(ago(60)), "Last synced 1 minute ago");
+        assert_eq!(last_synced_label(ago(5 * 60)), "Last synced 5 minutes ago");
+        assert_eq!(last_synced_label(ago(3 * 3600 + 20)), "Last synced 3 hours ago");
+        assert_eq!(last_synced_label(ago(2 * 86_400)), "Last synced 2 days ago");
     }
 
     #[test]

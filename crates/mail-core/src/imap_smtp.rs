@@ -537,6 +537,65 @@ pub fn discover_mailboxes(
     Ok(out)
 }
 
+/// Checks a folder name typed by the user and returns it trimmed. The name
+/// is one level of the hierarchy, so it cannot hold the server's delimiter.
+pub fn validate_folder_name(raw: &str, delimiter: Option<&str>) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Folder names cannot be empty".to_string());
+    }
+    if name.chars().any(|c| c.is_control() || matches!(c, '*' | '%' | '\\')) {
+        return Err("Folder names cannot contain * % \\ or control characters".to_string());
+    }
+    let delim = delimiter.filter(|d| !d.is_empty()).unwrap_or("/");
+    if name.contains(delim) {
+        return Err(format!("Folder names cannot contain \"{delim}\""));
+    }
+    if name == "." || name == ".." {
+        return Err("That is not a valid folder name".to_string());
+    }
+    Ok(name.to_string())
+}
+
+/// The server path of folder `leaf` inside `parent` (`None` for the top level).
+pub fn join_mailbox_path(parent: Option<&str>, leaf: &str, delimiter: Option<&str>) -> String {
+    let delim = delimiter.filter(|d| !d.is_empty()).unwrap_or("/");
+    match parent {
+        Some(parent) if !parent.is_empty() => format!("{parent}{delim}{leaf}"),
+        _ => leaf.to_string(),
+    }
+}
+
+/// CREATEs `mailbox` on the account's server.
+pub fn create_mailbox(cfg: &AccountConfig, secret: &str, mailbox: &str) -> anyhow::Result<()> {
+    let mut session = connect_imap(cfg, secret)?;
+    let result = session
+        .create(mailbox)
+        .with_context(|| format!("creating {mailbox}"));
+    let _ = session.logout();
+    result
+}
+
+/// RENAMEs `from` to `to` (the server renames its sub-mailboxes with it).
+pub fn rename_mailbox(cfg: &AccountConfig, secret: &str, from: &str, to: &str) -> anyhow::Result<()> {
+    let mut session = connect_imap(cfg, secret)?;
+    let result = session
+        .rename(from, to)
+        .with_context(|| format!("renaming {from} to {to}"));
+    let _ = session.logout();
+    result
+}
+
+/// DELETEs `mailbox` and the messages in it from the server.
+pub fn delete_mailbox(cfg: &AccountConfig, secret: &str, mailbox: &str) -> anyhow::Result<()> {
+    let mut session = connect_imap(cfg, secret)?;
+    let result = session
+        .delete(mailbox)
+        .with_context(|| format!("deleting {mailbox}"));
+    let _ = session.logout();
+    result
+}
+
 pub fn resolve_imap_mailbox(
     session: &mut Session<Connection>,
     role: FolderRole,
@@ -1780,6 +1839,26 @@ pub fn send_smtp(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn folder_names_are_one_level_and_printable() {
+        assert_eq!(validate_folder_name("  Receipts ", Some("/")).as_deref(), Ok("Receipts"));
+        assert!(validate_folder_name("   ", Some("/")).is_err());
+        assert!(validate_folder_name("a/b", Some("/")).is_err());
+        assert!(validate_folder_name("a.b", Some(".")).is_err());
+        assert_eq!(validate_folder_name("a/b", Some(".")).as_deref(), Ok("a/b"));
+        assert!(validate_folder_name("a*", None).is_err());
+        assert!(validate_folder_name("..", None).is_err());
+        assert!(validate_folder_name("bad\nname", None).is_err());
+    }
+
+    #[test]
+    fn folder_paths_join_with_the_server_delimiter() {
+        assert_eq!(join_mailbox_path(None, "Work", Some(".")), "Work");
+        assert_eq!(join_mailbox_path(Some("Work"), "Alpha", Some(".")), "Work.Alpha");
+        assert_eq!(join_mailbox_path(Some("Work"), "Alpha", None), "Work/Alpha");
+        assert_eq!(join_mailbox_path(Some(""), "Alpha", Some("/")), "Alpha");
+    }
     use super::*;
 
     #[test]

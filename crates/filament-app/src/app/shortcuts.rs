@@ -45,11 +45,12 @@ pub(super) enum Command {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ToggleSidebar,
     Quit,
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 27] = [
+    pub(super) const ALL: [Self; 28] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -57,6 +58,7 @@ impl Command {
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
+        Self::ToggleSidebar,
         Self::NextThread,
         Self::PreviousThread,
         Self::Reply,
@@ -108,6 +110,7 @@ impl Command {
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ZoomReset => "zoom_reset",
+            Self::ToggleSidebar => "toggle_sidebar",
             Self::Quit => "quit",
         }
     }
@@ -141,6 +144,7 @@ impl Command {
             Self::ZoomIn => "Increase text size",
             Self::ZoomOut => "Decrease text size",
             Self::ZoomReset => "Reset text size",
+            Self::ToggleSidebar => "Show / hide the folder list",
             Self::Quit => "Quit Filament Mail",
         }
     }
@@ -154,6 +158,7 @@ impl Command {
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::ZoomReset
+            | Self::ToggleSidebar
             | Self::Quit => Scope::Global,
             _ => Scope::List,
         }
@@ -188,6 +193,7 @@ impl Command {
             Self::ZoomIn => &["ctrl-=", "ctrl-+", "ctrl-shift-+"],
             Self::ZoomOut => &["ctrl--"],
             Self::ZoomReset => &["ctrl-0"],
+            Self::ToggleSidebar => &["ctrl-b"],
             Self::Quit => &["ctrl-q"],
         }
     }

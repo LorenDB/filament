@@ -19,11 +19,11 @@ pub use mime::{ParsedAttachment, is_synthetic_plain_html, markdown_to_simple_htm
 pub use model::{
     Account, AccountStatus, Address, Attachment, BodyBlock, FilterMode, Folder, FolderRole,
     FolderSelection, MailStore, MailboxInfo, Message, MessageCopy, ProviderKind, Thread,
-    format_list_timestamp, format_message_timestamp, human_size_bytes,
+    format_full_date, format_list_timestamp, full_date_now, format_message_timestamp, human_size_bytes,
 };
 pub use imap_worker::{EventSink, ImapCommand, ImapWorker, WorkerEvent};
 pub use inbox_watch::InboxWatcher;
 pub use provider::{MailProvider, SendDraft, SyncEvent};
-pub use storage::MailDb;
+pub use storage::{MailDb, RowState};
 pub use sync_state::{MailboxSyncState, ServerFlags, UidValidityCheck};
-pub use ui_state::WindowState;
+pub use ui_state::{PaneState, WindowState};

@@ -31,6 +31,14 @@ pub enum Icon {
     Menu,
     ArrowLeft,
     Search,
+    /// Window with a left pane, to show or hide the folder rail.
+    Sidebar,
+    /// Three dots: an overflow menu.
+    More,
+    ChevronDown,
+    ChevronRight,
+    Folder,
+    Pencil,
 }
 
 /// Paints a Filament vector icon scaled to fit `bounds`.
@@ -352,6 +360,50 @@ pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut 
                         true,
                     );
                     paint_stroke(window, &[(10.0, 10.0), (13.5, 13.5)], false);
+                }
+                Icon::Sidebar => {
+                    // Frame with a rail line on the left.
+                    paint_stroke(
+                        window,
+                        &[(2.5, 3.0), (13.5, 3.0), (13.5, 13.0), (2.5, 13.0)],
+                        true,
+                    );
+                    paint_stroke(window, &[(6.5, 3.0), (6.5, 13.0)], false);
+                }
+                Icon::More => {
+                    paint_rect(window, 2.2, 7.0, 2.2, 2.2);
+                    paint_rect(window, 6.9, 7.0, 2.2, 2.2);
+                    paint_rect(window, 11.6, 7.0, 2.2, 2.2);
+                }
+                Icon::ChevronDown => {
+                    paint_stroke(window, &[(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)], false);
+                }
+                Icon::ChevronRight => {
+                    paint_stroke(window, &[(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)], false);
+                }
+                Icon::Folder => {
+                    // Tabbed folder outline.
+                    paint_stroke(
+                        window,
+                        &[
+                            (2.0, 4.0),
+                            (6.0, 4.0),
+                            (7.5, 5.5),
+                            (14.0, 5.5),
+                            (14.0, 12.5),
+                            (2.0, 12.5),
+                        ],
+                        true,
+                    );
+                }
+                Icon::Pencil => {
+                    // Diagonal body with a squared tip.
+                    paint_stroke(
+                        window,
+                        &[(3.0, 13.0), (3.5, 10.0), (11.0, 2.5), (13.5, 5.0), (6.0, 12.5)],
+                        true,
+                    );
+                    paint_stroke(window, &[(9.5, 4.0), (12.0, 6.5)], false);
                 }
     }
 }

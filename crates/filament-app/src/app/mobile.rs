@@ -714,8 +714,10 @@ impl MailApp {
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let status = self.visible_status()?;
-        let is_err = self.status_level == StatusLevel::Error;
+        let status = self
+            .error_in(ErrorScope::List)
+            .or_else(|| self.error_in(ErrorScope::App))?;
+        let is_err = true;
         Some(
             div()
                 .id("mobile-status-banner")
@@ -748,7 +750,10 @@ impl MailApp {
                     )
                     .w(px(24.0))
                     .h(px(24.0))
-                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_status(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismiss_error(ErrorScope::List, cx);
+                        this.dismiss_error(ErrorScope::App, cx);
+                    })),
                 )
                 .into_any_element(),
         )
@@ -797,7 +802,7 @@ impl MailApp {
         let hover_bg = theme.hover;
 
         let mut folder_list = div().flex().flex_col();
-        for role in FolderRole::SIDEBAR_ROLES {
+        for role in self.rail_roles() {
             let active = self.folder_selection == FolderSelection::Role(role);
             let unread = self
                 .store

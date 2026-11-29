@@ -428,6 +428,118 @@ impl MailDb {
         Ok(refs)
     }
 
+    /// The folder and unread state of every cached row of a thread, so a move
+    /// (which also marks the messages read) can be put back by
+    /// [`Self::restore_row_states`].
+    pub fn thread_row_states(&self, thread_id: &str) -> anyhow::Result<Vec<RowState>> {
+        let Some((account_id, thread_key)) = thread_id.split_once("::") else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, folder, unread FROM messages WHERE account_id = ?1 AND thread_key = ?2",
+        )?;
+        let rows = stmt.query_map(params![account_id, thread_key], |row| {
+            let folder: String = row.get(1)?;
+            Ok(RowState {
+                row_id: row.get(0)?,
+                folder: FolderRole::from_db_str(&folder),
+                unread: row.get::<_, i64>(2)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Puts rows back as [`Self::thread_row_states`] found them. Rows that no
+    /// longer exist are skipped.
+    pub fn restore_row_states(&self, states: &[RowState]) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for state in states {
+            tx.execute(
+                "UPDATE messages SET folder = ?1, unread = ?2 WHERE id = ?3",
+                params![state.folder.as_db_str(), i64::from(state.unread), state.row_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records a mailbox the server just created. A no-op when it is known.
+    pub fn add_mailbox(&self, mailbox: &MailboxInfo) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mailboxes (account_id, name, delimiter, role)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                mailbox.account_id,
+                mailbox.name,
+                mailbox.delimiter,
+                mailbox.role.map(|r| r.as_db_str()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Renames a mailbox and its sub-mailboxes (the server renames them with
+    /// it), keeping their cached messages and sync state.
+    pub fn rename_mailbox(
+        &mut self,
+        account_id: &str,
+        old_name: &str,
+        new_name: &str,
+        delimiter: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let tx = self.conn.transaction()?;
+        for name in mailbox_family(&tx, account_id, old_name, delimiter)? {
+            let renamed = format!("{new_name}{}", &name[old_name.len()..]);
+            tx.execute(
+                "UPDATE mailboxes SET name = ?1 WHERE account_id = ?2 AND name = ?3",
+                params![renamed, account_id, name],
+            )?;
+            tx.execute(
+                "UPDATE messages SET imap_mailbox = ?1 WHERE account_id = ?2 AND imap_mailbox = ?3",
+                params![renamed, account_id, name],
+            )?;
+            tx.execute(
+                "UPDATE mailbox_sync_state SET mailbox = ?1 WHERE account_id = ?2 AND mailbox = ?3",
+                params![renamed, account_id, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets a deleted mailbox, its sub-mailboxes and every message cached
+    /// from them.
+    pub fn remove_mailbox(
+        &mut self,
+        account_id: &str,
+        name: &str,
+        delimiter: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let tx = self.conn.transaction()?;
+        for mailbox in mailbox_family(&tx, account_id, name, delimiter)? {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM messages WHERE account_id = ?1 AND imap_mailbox = ?2",
+                )?;
+                stmt.query_map(params![account_id, mailbox], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?
+            };
+            for id in ids {
+                delete_message_row(&tx, &id)?;
+            }
+            tx.execute(
+                "DELETE FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+                params![account_id, mailbox],
+            )?;
+            tx.execute(
+                "DELETE FROM mailbox_sync_state WHERE account_id = ?1 AND mailbox = ?2",
+                params![account_id, mailbox],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Copies of each logical message (grouped by Message-ID) in a thread.
     fn thread_copies(
         &self,
@@ -1501,6 +1613,37 @@ fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str
     Ok(())
 }
 
+/// A cached message row's folder and unread state, for undoing a move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowState {
+    pub row_id: String,
+    pub folder: FolderRole,
+    pub unread: bool,
+}
+
+/// `name` and the mailboxes below it (those named `name` + delimiter + ...).
+fn mailbox_family(
+    tx: &Transaction<'_>,
+    account_id: &str,
+    name: &str,
+    delimiter: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let delim = delimiter.filter(|d| !d.is_empty()).unwrap_or("/");
+    let prefix = format!("{name}{delim}");
+    let mut stmt = tx.prepare("SELECT name FROM mailboxes WHERE account_id = ?1")?;
+    let all: Vec<String> = stmt
+        .query_map(params![account_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut family: Vec<String> = all
+        .into_iter()
+        .filter(|n| n == name || n.starts_with(&prefix))
+        .collect();
+    if !family.iter().any(|n| n == name) {
+        family.push(name.to_string());
+    }
+    Ok(family)
+}
+
 fn delete_message_row(tx: &Transaction<'_>, row_id: &str) -> anyhow::Result<()> {
     tx.execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![row_id])?;
     tx.execute("DELETE FROM attachment_parts WHERE message_id = ?1", params![row_id])?;
@@ -2533,6 +2676,68 @@ PDF\r\n\
         let me = Address::from_email("me@example.com");
         db.record_local_sent(ACC, me.clone(), Vec::new(), "x", "y", None, None).unwrap();
         db.record_local_sent(ACC, me, Vec::new(), "x", "y", None, None).unwrap();
+    }
+
+    #[test]
+    fn move_can_be_undone_from_row_states() {
+        let tmp = TempDir::new("undo-move");
+        let mut db = tmp.db();
+        db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 20)).unwrap();
+        let thread_id = db.load_threads().unwrap()[0].id.clone();
+        let before = db.thread_row_states(&thread_id).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].folder, FolderRole::Inbox);
+        assert!(before[0].unread);
+
+        db.move_thread_folder(
+            &thread_id,
+            &FolderSelection::Role(FolderRole::Inbox),
+            FolderRole::Archive,
+            false,
+        )
+        .unwrap();
+        let moved = db.thread_row_states(&thread_id).unwrap();
+        assert_eq!(moved[0].folder, FolderRole::Archive);
+        assert!(!moved[0].unread);
+
+        db.restore_row_states(&before).unwrap();
+        assert_eq!(db.thread_row_states(&thread_id).unwrap(), before);
+    }
+
+    #[test]
+    fn mailbox_rename_and_remove_follow_children_and_messages() {
+        let tmp = TempDir::new("mailbox-ops");
+        let mut db = tmp.db();
+        let mk = |name: &str| MailboxInfo {
+            account_id: ACC.to_string(),
+            name: name.to_string(),
+            delimiter: Some("/".to_string()),
+            role: None,
+            unread_count: 0,
+        };
+        db.add_mailbox(&mk("Work")).unwrap();
+        db.add_mailbox(&mk("Work/Alpha")).unwrap();
+        db.add_mailbox(&mk("Workshop")).unwrap();
+        // Adding a known mailbox again changes nothing.
+        db.add_mailbox(&mk("Work")).unwrap();
+        assert_eq!(db.load_mailboxes().unwrap().len(), 3);
+
+        let email = mail("Work/Alpha", FolderRole::Custom, 7, &[("Message-ID", "<w@x>")], 20);
+        db.upsert_parsed_email(&email).unwrap();
+
+        db.rename_mailbox(ACC, "Work", "Jobs", Some("/")).unwrap();
+        let names: Vec<String> = db.load_mailboxes().unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["Jobs", "Jobs/Alpha", "Workshop"]);
+        let mailbox: String = db
+            .conn
+            .query_row("SELECT imap_mailbox FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mailbox, "Jobs/Alpha");
+
+        db.remove_mailbox(ACC, "Jobs", Some("/")).unwrap();
+        let names: Vec<String> = db.load_mailboxes().unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["Workshop"]);
+        assert!(db.load_threads().unwrap().is_empty());
     }
 
     #[test]
