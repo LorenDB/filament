@@ -1854,23 +1854,48 @@ impl MailApp {
         }
     }
 
-    /// Keeps the open conversation if it is still in the list; when it is gone, opens
-    /// the first one listed instead. With none open, none is opened.
+    /// Keeps the open conversation while it is still listed. Once it is not (another
+    /// folder, account, filter or search, or it left the folder), the reader closes;
+    /// nothing is opened in its place. Its quick-reply draft is kept for later.
     fn ensure_valid_selection(&mut self, cx: &mut Context<Self>) {
-        let visible = self.visible_thread_indices();
-        let Some(current) = &self.selected_thread_id else {
-            self.sync_braille_state(cx);
-            return;
-        };
-        if visible.iter().any(|&i| self.store.threads[i].id == *current) {
-            self.sync_braille_state(cx);
+        let listed = self.selected_thread_id.as_deref().is_none_or(|current| {
+            self.visible_thread_indices()
+                .iter()
+                .any(|&i| self.store.threads[i].id == current)
+        });
+        if !listed {
+            self.stash_quick_reply();
+            self.selected_thread_id = None;
+            self.allow_remote_images_once = false;
+            self.collapsed_messages.clear();
+            self.park_html_views(cx);
+            self.plain_views.clear();
+            if self.active_input == ActiveInput::QuickReply {
+                self.active_input = ActiveInput::None;
+            }
+        }
+        self.sync_braille_state(cx);
+    }
+
+    /// Runs `f` on the open conversation. If that takes it out of the list (archive,
+    /// delete, unflagging under the Flagged filter), opens the conversation that moved
+    /// up into its place, or the new last one, so triage carries on down the list.
+    fn act_and_advance(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self, &mut Context<Self>)) {
+        let pos = self.selected_thread_id.as_deref().and_then(|id| {
+            self.visible_thread_indices()
+                .iter()
+                .position(|&i| self.store.threads[i].id == id)
+        });
+        f(self, cx);
+        let Some(pos) = pos else { return };
+        if self.selected_thread_id.is_some() {
             return;
         }
-        self.selected_thread_id = visible
-            .first()
-            .and_then(|&idx| self.store.threads.get(idx))
-            .map(|t| t.id.clone());
-        self.sync_braille_state(cx);
+        let visible = self.visible_thread_indices();
+        if let Some(&idx) = visible.get(pos).or(visible.last()) {
+            let id = self.store.threads[idx].id.clone();
+            self.select_thread(id, cx);
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2679,9 +2704,16 @@ impl MailApp {
         self.delete_thread_now(&id, &source, cx);
     }
 
-    fn confirm_permanent_delete(&mut self, cx: &mut Context<Self>) {
+    /// On the desktop layout, opens the next conversation when the open one was the
+    /// one deleted; the mobile layout returns to the list, as for any delete.
+    fn confirm_permanent_delete(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some((id, source)) = self.pending_permanent_delete.take() {
-            self.delete_thread_now(&id, &source, cx);
+            let mobile = f32::from(window.viewport_size().width) < MOBILE_BREAKPOINT_WIDTH;
+            if mobile {
+                self.delete_thread_now(&id, &source, cx);
+            } else {
+                self.act_and_advance(cx, |this, cx| this.delete_thread_now(&id, &source, cx));
+            }
         }
         cx.notify();
     }
@@ -2778,7 +2810,9 @@ impl MailApp {
                             ButtonVariant::Signal,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm_permanent_delete(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_permanent_delete(window, cx)
+                        })),
                     ),
             )
             .into_any_element()
@@ -4553,9 +4587,9 @@ impl MailApp {
             Command::Forward => self.open_forward_compose(cx),
             Command::ForwardAsAttachment => self.open_forward_as_attachment(None, cx),
             Command::Compose => self.open_compose(cx),
-            Command::Archive => self.archive_selected(cx),
-            Command::Delete => self.delete_selected(cx),
-            Command::ToggleFlag => self.toggle_flag_selected(cx),
+            Command::Archive => self.act_and_advance(cx, Self::archive_selected),
+            Command::Delete => self.act_and_advance(cx, Self::delete_selected),
+            Command::ToggleFlag => self.act_and_advance(cx, Self::toggle_flag_selected),
             Command::ToggleUnread => self.toggle_unread_selected(cx),
             Command::Search => {
                 self.active_input = ActiveInput::Search;
@@ -4696,7 +4730,7 @@ impl MailApp {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
         let key = ks.key.as_str();
@@ -4721,7 +4755,7 @@ impl MailApp {
         // "Delete permanently?" takes every key: Enter deletes, Esc keeps it.
         if self.pending_permanent_delete.is_some() {
             match key {
-                "enter" => self.confirm_permanent_delete(cx),
+                "enter" => self.confirm_permanent_delete(window, cx),
                 "escape" => self.close_dialogs(cx),
                 _ => {}
             }
@@ -7283,7 +7317,7 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.archive_selected(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.act_and_advance(cx, Self::archive_selected))),
                 )
                 .child(
                     fl_icon_button(
@@ -7299,7 +7333,9 @@ impl MailApp {
                         thread.flagged.then_some(theme.sig),
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.act_and_advance(cx, Self::toggle_flag_selected)
+                    })),
                 )
                 .child(
                     fl_icon_button(
@@ -7362,7 +7398,7 @@ impl MailApp {
                     Some(theme.sig),
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.act_and_advance(cx, Self::delete_selected))),
             );
         }
 

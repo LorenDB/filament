@@ -583,18 +583,18 @@ impl MailApp {
             f(self, cx);
             return;
         }
+        // The quick-reply fields follow the selection, so that an action that closes
+        // the target stashes the target's draft, not the open conversation's.
+        self.stash_quick_reply();
         self.selected_thread_id = Some(thread_id.to_string());
+        self.restore_quick_reply(thread_id);
         f(self, cx);
-        let visible = self.visible_thread_indices();
-        let previous_visible = previous
-            .as_deref()
-            .is_none_or(|p| visible.iter().any(|&i| self.store.threads[i].id == p));
-        if previous_visible {
-            self.selected_thread_id = previous;
-            self.sync_braille_state(cx);
-        } else {
-            self.ensure_valid_selection(cx);
+        self.stash_quick_reply();
+        self.selected_thread_id = previous;
+        if let Some(previous) = self.selected_thread_id.clone() {
+            self.restore_quick_reply(&previous);
         }
+        self.ensure_valid_selection(cx);
         cx.notify();
     }
 
