@@ -29,6 +29,21 @@
     <p>Mail, the database, and settings stay inside the Flatpak sandbox. Account passwords are the exception: they are stored in the desktop keyring (Secret Service or KWallet).</p>
   </description>
   <releases>
+    <release version="0.2.0" date="2026-11-29">
+      <description>
+        <ul>
+          <li>An Android build, with a phone layout, pull-to-refresh, and attachments that open in other apps</li>
+          <li>Run in the background: new-mail notifications, close to the tray, and start at login</li>
+          <li>Drafts autosave to the server, sent mail can be undone, and quitting asks before dropping unsent work</li>
+          <li>Reply, reply all, and forward from the reading pane, with signatures; expand a reply into the full composer and back</li>
+          <li>Find in a conversation, complete recipients as you type, move mail to a folder, and act on several conversations at once</li>
+          <li>Create, rename, and delete folders; resize the panes; filter the list; follow the system theme, zoom, and use bundled fonts</li>
+          <li>HTML mail keeps loading when an image host stalls, and remote images can be allowed for one sender</li>
+          <li>Text fields wrap long lines and support the mouse, undo, and input methods</li>
+          <li>mailto: links and the tray menu can start a new message</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-11-28">
       <description>
         <ul>
