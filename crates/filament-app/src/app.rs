@@ -88,16 +88,18 @@ enum SettingsTab {
     Appearance,
     Reading,
     Writing,
+    Desktop,
     Shortcuts,
     Sync,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Accounts,
         Self::Appearance,
         Self::Reading,
         Self::Writing,
+        Self::Desktop,
         Self::Shortcuts,
         Self::Sync,
     ];
@@ -108,6 +110,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Reading => "Reading",
             Self::Writing => "Writing",
+            Self::Desktop => "Desktop",
             Self::Shortcuts => "Shortcuts",
             Self::Sync => "Sync",
         }
@@ -855,6 +858,8 @@ pub struct MailApp {
     html_views: HtmlViewCache,
     /// Messages the user asked to see without dark adaptation.
     html_original_colors: HashSet<String>,
+    /// The link the pointer is over in a rendered message, shown at the window's corner.
+    hovered_link: Option<String>,
     /// Read messages currently collapsed in long threads (3+ messages).
     collapsed_messages: HashSet<String>,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
@@ -1269,6 +1274,7 @@ impl MailApp {
             field_slot,
             html_views: HtmlViewCache::new(HTML_VIEW_CACHE),
             html_original_colors: HashSet::new(),
+            hovered_link: None,
             collapsed_messages: HashSet::new(),
             plain_views: HashMap::new(),
             context_menu: None,
@@ -1950,21 +1956,58 @@ impl MailApp {
         }
 
         self.selected_thread_id = Some(thread_id.clone());
+        self.hovered_link = None;
         self.allow_remote_images_once = false;
         self.refresh_html_views(cx);
         self.plain_views.clear();
-        self.store.mark_read(&thread_id);
         self.sync_braille_state(cx);
 
-        if !self.demo_mode && was_unread.0 {
-            self.persist_and_push_flags(&thread_id, false, was_unread.1, cx);
+        if was_unread.0 {
+            match self.config.mark_read_delay {
+                0 => self.mark_thread_read(&thread_id, cx),
+                delay if delay > 0 => {
+                    // Read once it has stayed open that long.
+                    let id = thread_id.clone();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(delay as u64))
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.selected_thread_id.as_deref() == Some(id.as_str()) {
+                                app.mark_thread_read(&id, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                _ => {}
+            }
         }
         cx.notify();
+    }
+
+    /// Marks a conversation read here and on the server.
+    fn mark_thread_read(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        let Some(flagged) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id && t.unread)
+            .map(|t| t.flagged)
+        else {
+            return;
+        };
+        self.store.mark_read(thread_id);
+        if !self.demo_mode {
+            self.persist_and_push_flags(thread_id, false, flagged, cx);
+        }
     }
 
     fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
         self.stash_quick_reply();
         self.selected_thread_id = None;
+        self.hovered_link = None;
         self.allow_remote_images_once = false;
         self.collapsed_messages.clear();
         self.park_html_views(cx);
@@ -1993,8 +2036,33 @@ impl MailApp {
         out.join("\n\n")
     }
 
-    fn remote_images_allowed(&self) -> bool {
-        !self.config.block_remote_images || self.allow_remote_images_once
+    /// Whether this message's remote images load: blocking is off, the person allowed
+    /// them for the thread, or they always load for its sender.
+    fn remote_images_allowed(&self, msg: &Message) -> bool {
+        !self.config.block_remote_images
+            || self.allow_remote_images_once
+            || self.sender_images_trusted(&msg.from.email)
+    }
+
+    fn sender_images_trusted(&self, email: &str) -> bool {
+        let email = email.trim();
+        self.config
+            .trusted_image_senders
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(email))
+    }
+
+    /// Always load remote images in mail from `email`.
+    fn trust_image_sender(&mut self, email: &str, cx: &mut Context<Self>) {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() || self.sender_images_trusted(&email) {
+            return;
+        }
+        self.config.trusted_image_senders.push(email.clone());
+        let _ = self.config.save();
+        self.refresh_html_views(cx);
+        self.set_status(format!("Images from {email} will always load"));
+        cx.notify();
     }
 
     fn html_view_key(&self, msg: &Message) -> HtmlViewKey {
@@ -2003,7 +2071,7 @@ impl MailApp {
             message_id: msg.id.clone(),
             dark,
             adapted: dark && !self.html_original_colors.contains(&msg.id),
-            remote: self.remote_images_allowed(),
+            remote: self.remote_images_allowed(msg),
         }
     }
 
@@ -2068,6 +2136,9 @@ impl MailApp {
         }
 
         let palette = HtmlPalette::from_theme(theme);
+        // Original colors on a dark theme sit on white paper, so dark text stays readable.
+        let paper = HtmlPalette::from_theme(&FilamentTheme::light());
+        let paper_bg = self.config.html_paper_bg;
         let load_cid_parts = !self.demo_mode && self.db.is_some();
         let zoom = self.zoom_scale();
         for (i, key) in missing {
@@ -2078,7 +2149,7 @@ impl MailApp {
             let placeholder = Self::plain_text_of_message(msg);
             let message_id = msg.id.clone();
             let opts = HtmlRenderOptions {
-                palette,
+                palette: if key.dark && !key.adapted && paper_bg { paper } else { palette },
                 adapt_dark: key.adapted,
                 allow_remote_images: key.remote,
                 load_cid_parts,
@@ -2129,6 +2200,12 @@ impl MailApp {
     ) {
         match ev {
             HtmlViewEvent::OpenLink(url) => self.open_link(url, cx),
+            HtmlViewEvent::Hover(url) => {
+                if self.hovered_link != *url {
+                    self.hovered_link = url.clone();
+                    cx.notify();
+                }
+            }
             HtmlViewEvent::ContextMenu {
                 position,
                 link,
@@ -8579,7 +8656,15 @@ impl MailApp {
         let mut child_ix = 0usize;
         let mut spans: Vec<ReaderSpan> = Vec::new();
 
-        if thread.has_remote_images() && self.config.block_remote_images && !self.allow_remote_images_once {
+        let blocked_sender = thread
+            .messages
+            .iter()
+            .find(|m| m.has_remote_images && !self.remote_images_allowed(m))
+            .map(|m| m.from.clone());
+        if self.config.prefer_html
+            && let Some(sender) = blocked_sender
+        {
+            let sender_email = sender.email.clone();
             let notice_actions = div()
                 .flex()
                 .flex_row()
@@ -8598,6 +8683,18 @@ impl MailApp {
                         this.refresh_html_views(cx);
                         this.set_status("Loading remote images for this thread…");
                         cx.notify();
+                    })),
+                )
+                .child(
+                    fl_button(
+                        "btn-trust-image-sender",
+                        format!("Always from {}", sender.display_short()),
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.trust_image_sender(&sender_email, cx);
                     })),
                 )
                 .into_any_element();
@@ -10828,6 +10925,72 @@ impl MailApp {
                     .into_any_element(),
                 ))
                 .child(setting_row(
+                    "White background for original colors",
+                    "When a message is shown with its original colors on a dark theme, put it on white paper so its dark text stays readable.",
+                    fl_button(
+                        "set-paper-bg",
+                        if self.config.html_paper_bg { "On" } else { "Off" },
+                        None,
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.html_paper_bg = !this.config.html_paper_bg;
+                        this.html_views.clear();
+                        let _ = this.config.save();
+                        this.refresh_html_views(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ))
+                .child({
+                    let mut btns = div().flex().flex_row().gap(px(6.0));
+                    for (label, secs) in [("Right away", 0i32), ("After 3 s", 3), ("Never", -1)] {
+                        let active = self.config.mark_read_delay == secs;
+                        btns = btns.child(
+                            fl_button(
+                                SharedString::from(format!("set-mark-read-{secs}")),
+                                label,
+                                None,
+                                if active { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                                theme,
+                            )
+                            .h(px(28.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.config.mark_read_delay = secs;
+                                let _ = this.config.save();
+                                cx.notify();
+                            })),
+                        );
+                    }
+                    setting_row(
+                        "Mark as read",
+                        "When opening a conversation marks it read. With Never, use Mark read yourself.",
+                        btns.into_any_element(),
+                    )
+                })
+                .children((!self.config.trusted_image_senders.is_empty()).then(|| {
+                    setting_row(
+                        "Senders whose images always load",
+                        "Remote images load without asking in mail from these addresses.",
+                        fl_button(
+                            "set-forget-image-senders",
+                            format!("Forget {}", self.config.trusted_image_senders.len()),
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.trusted_image_senders.clear();
+                            let _ = this.config.save();
+                            this.html_views.clear();
+                            this.refresh_html_views(cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    )
+                }))
+                .child(setting_row(
                     "Block remote tracking images",
                     "Withhold external http(s) images while allowing inline data/cid graphics.",
                     fl_button(
@@ -10881,33 +11044,7 @@ impl MailApp {
                     .into_any_element()
             }
             SettingsTab::Shortcuts => self.render_shortcut_settings(theme, cx),
-            SettingsTab::Sync => {
-                let mut limit_btns = div().flex().flex_row().gap(px(6.0));
-                for lim in [25usize, 50, 100] {
-                    let active = self.config.initial_sync_limit == lim;
-                    limit_btns = limit_btns.child(
-                        fl_button(
-                            SharedString::from(format!("set-lim-{lim}")),
-                            format!("{lim}"),
-                            None,
-                            if active {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            },
-                            theme,
-                        )
-                        .h(px(28.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.config.initial_sync_limit = lim;
-                            let _ = this.config.save();
-                            cx.notify();
-                        })),
-                    );
-                }
-                let db_path_str = MailDb::db_path().display().to_string();
-                let cfg_path_str = AppConfig::config_path().display().to_string();
-
+            SettingsTab::Desktop => {
                 // Background options: Linux desktop only, and not in demo mode.
                 let mut background = Vec::new();
                 if crate::desktop::available(cx) {
@@ -10968,6 +11105,44 @@ impl MailApp {
                     ));
                 }
 
+                if background.is_empty() {
+                    background.push(
+                        div()
+                            .py(px(8.0))
+                            .text_color(theme.mute)
+                            .text_size(theme.sz(13.0))
+                            .child("Notifications and the tray need a desktop session; they are off here."),
+                    );
+                }
+                div().flex().flex_col().children(background).into_any_element()
+            }
+            SettingsTab::Sync => {
+                let mut limit_btns = div().flex().flex_row().gap(px(6.0));
+                for lim in [25usize, 50, 100] {
+                    let active = self.config.initial_sync_limit == lim;
+                    limit_btns = limit_btns.child(
+                        fl_button(
+                            SharedString::from(format!("set-lim-{lim}")),
+                            format!("{lim}"),
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            theme,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.initial_sync_limit = lim;
+                            let _ = this.config.save();
+                            cx.notify();
+                        })),
+                    );
+                }
+                let db_path_str = MailDb::db_path().display().to_string();
+                let cfg_path_str = AppConfig::config_path().display().to_string();
+
                 div()
                     .flex()
                     .flex_col()
@@ -10976,7 +11151,6 @@ impl MailApp {
                         "Maximum recent messages pulled on first folder sync.",
                         limit_btns.into_any_element(),
                     ))
-                    .children(background)
                     .child(setting_row(
                         "Cached store",
                         "Messages and FTS5 search index.",
@@ -11626,6 +11800,29 @@ impl Render for MailApp {
         self.schedule_toast_expiry(cx);
         if let Some(toasts) = self.render_toasts(&theme, layout.mobile, cx) {
             app_frame = app_frame.child(toasts);
+        }
+        if let Some(link) = self.hovered_link.as_ref().filter(|_| !layout.mobile && !self.dialog_open()) {
+            // Where the link goes, like a browser's status bar.
+            app_frame = app_frame.child(
+                div()
+                    .id("link-hover")
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .max_w(px(640.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .bg(theme.surf2)
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(theme.line2)
+                    .text_color(theme.ink)
+                    .text_size(theme.sz(12.0))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(link.clone()),
+            );
         }
 
         match decorations {

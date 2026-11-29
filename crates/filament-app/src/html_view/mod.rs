@@ -26,7 +26,8 @@ use filament_ui::{FilamentTheme, ThemeMode};
 use gpui::{
     Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, EventEmitter, Hsla,
     InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, SharedString, Styled, Task,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, Task,
     Window, canvas, div, point, px, size,
 };
 use std::{
@@ -161,6 +162,8 @@ fn timing_enabled() -> bool {
 pub enum HtmlViewEvent {
     /// A link was activated (clicked). The URL is absolute when resolvable.
     OpenLink(String),
+    /// The pointer moved onto a link (its address) or off every link (`None`).
+    Hover(Option<String>),
     /// Right-click inside the email.
     ContextMenu {
         position: Point<Pixels>,
@@ -438,6 +441,7 @@ impl BlitzHtmlView {
                     ViewEvent::Cursor(cursor) => self.cursor_style = cursor,
                     ViewEvent::Selection(text) => self.selected_text = text,
                     ViewEvent::OpenLink(url) => emits.push(HtmlViewEvent::OpenLink(url)),
+                    ViewEvent::Hover(url) => emits.push(HtmlViewEvent::Hover(url)),
                     ViewEvent::ContextMenu {
                         position,
                         link,
@@ -598,6 +602,15 @@ impl Render for BlitzHtmlView {
             .w_full()
             .min_w_0()
             .cursor(self.cursor_style)
+            .id(("html-view", self.id as usize))
+            .on_hover({
+                let view = cx.entity().downgrade();
+                move |hovered: &bool, _w, cx| {
+                    if !*hovered {
+                        let _ = view.update(cx, |_, cx| cx.emit(HtmlViewEvent::Hover(None)));
+                    }
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {

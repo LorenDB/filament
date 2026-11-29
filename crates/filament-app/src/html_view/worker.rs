@@ -142,6 +142,8 @@ pub enum ViewEvent {
     Evict(Vec<u32>),
     Cursor(CursorStyle),
     Selection(Option<String>),
+    /// The link under the pointer changed (`None`: no link).
+    Hover(Option<String>),
     OpenLink(String),
     ContextMenu {
         position: Point<Pixels>,
@@ -421,6 +423,7 @@ struct DocSlot {
     sel_extent: Option<(f32, f32)>,
     cursor: CursorStyle,
     last_selection: Option<String>,
+    last_hover: Option<String>,
     timing: bool,
 }
 
@@ -496,6 +499,7 @@ impl DocSlot {
             sel_extent: None,
             cursor: CursorStyle::Arrow,
             last_selection: None,
+            last_hover: None,
             timing,
         }
     }
@@ -932,6 +936,13 @@ impl DocSlot {
         if cursor != self.cursor {
             self.cursor = cursor;
             self.send(ViewEvent::Cursor(cursor));
+        }
+        if input.kind == PointerKind::Move {
+            let hover = self.link_at(x, y);
+            if hover != self.last_hover {
+                self.last_hover = hover.clone();
+                self.send(ViewEvent::Hover(hover));
+            }
         }
 
         let y = input.y;
