@@ -1880,9 +1880,11 @@ impl MailApp {
         self.select_thread(next_id, cx);
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.toggle();
-        let mode = self.theme_mode;
+    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode == mode {
+            return;
+        }
+        self.theme_mode = mode;
         self.config.theme = mode.label().to_lowercase();
         let _ = self.config.save();
         self.refresh_html_views(cx);
@@ -1890,6 +1892,10 @@ impl MailApp {
         self.sync_braille_state(cx);
         self.set_status(format!("Switched to {} theme", mode.label()));
         cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.set_theme_mode(self.theme_mode.toggle(), cx);
     }
 
     fn persist_and_push_flags(
@@ -9177,13 +9183,15 @@ impl MailApp {
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
         let mut tabs_row = div()
-            .px(px(20.0))
+            .px(px(if mobile { 14.0 } else { 20.0 }))
             .border_b_1()
             .border_color(theme.line)
             .flex()
             .flex_row()
-            .gap(px(16.0));
+            .flex_wrap()
+            .gap_x(px(if mobile { 14.0 } else { 16.0 }));
 
         for tab in SettingsTab::ALL {
             let active = self.settings_tab == tab;
@@ -9211,37 +9219,47 @@ impl MailApp {
         }
 
         let setting_row = |title: &'static str, desc: &'static str, control: AnyElement| {
-            div()
-                .py(px(12.0))
-                .border_b_1()
-                .border_color(theme.line)
+            let label = div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(16.0))
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_color(theme.ink)
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.mute)
-                                .text_size(px(12.0))
-                                .child(desc),
-                        ),
+                        .text_color(theme.ink)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
                 )
-                .child(control)
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(px(12.0))
+                        .child(desc),
+                );
+            if mobile {
+                div()
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(label)
+                    .child(control)
+            } else {
+                div()
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(label.flex_1().min_w_0())
+                    .child(control)
+            }
         };
 
         let tab_body: AnyElement = match self.settings_tab {
@@ -9484,26 +9502,36 @@ impl MailApp {
                     );
                 }
 
+                let mut theme_btns = div().flex().flex_row().gap(px(6.0));
+                for (mode, icon) in [(ThemeMode::Dark, Icon::Moon), (ThemeMode::Light, Icon::Sun)] {
+                    let active = self.theme_mode == mode;
+                    theme_btns = theme_btns.child(
+                        fl_button_with_icon(
+                            SharedString::from(format!("set-theme-{}", mode.label().to_lowercase())),
+                            icon,
+                            mode.label(),
+                            None,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            theme,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_theme_mode(mode, cx);
+                        })),
+                    );
+                }
+
                 div()
                     .flex()
                     .flex_col()
                     .child(setting_row(
                         "Theme",
                         "Drafting-sheet dark ground or paper light sheet.",
-                        fl_button_with_icon(
-                            "set-theme-toggle",
-                            match self.theme_mode {
-                                ThemeMode::Dark => Icon::Moon,
-                                ThemeMode::Light => Icon::Sun,
-                            },
-                            self.theme_mode.label(),
-                            None,
-                            ButtonVariant::Secondary,
-                            theme,
-                        )
-                        .tooltip(fl_tooltip("Toggle theme", self.hint(Command::ToggleTheme), theme))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                        .into_any_element(),
+                        theme_btns.into_any_element(),
                     ))
                     .child(setting_row(
                         "Braille dot field",
@@ -9675,7 +9703,7 @@ impl MailApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
-                    .child(if viewport_w < MOBILE_BREAKPOINT_WIDTH {
+                    .child(if mobile {
                         fl_icon_button_untipped(
                             "btn-settings-close-x",
                             Icon::Close,
@@ -9697,13 +9725,16 @@ impl MailApp {
                     theme,
                     "settings-sb",
                     body_h,
-                    div().id("settings-body").p(px(20.0)).child(tab_body),
+                    div()
+                        .id("settings-body")
+                        .p(px(if mobile { 14.0 } else { 20.0 }))
+                        .child(tab_body),
                 )
                 .h(body_h),
             )
             .child(
                 div()
-                    .px(px(20.0))
+                    .px(px(if mobile { 14.0 } else { 20.0 }))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(theme.line)
@@ -9712,7 +9743,13 @@ impl MailApp {
                     .items_center()
                     .justify_end()
                     .child(
-                        fl_button("btn-settings-done", "Done", Some("Esc".into()), ButtonVariant::Primary, theme)
+                        fl_button(
+                            "btn-settings-done",
+                            "Done",
+                            if mobile { None } else { Some("Esc".into()) },
+                            ButtonVariant::Primary,
+                            theme,
+                        )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_settings();
                                 this.active_input = ActiveInput::None;

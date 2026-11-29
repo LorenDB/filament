@@ -650,10 +650,6 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let drawer_w = (viewport_w - 56.0).clamp(240.0, 308.0);
-        let toggle_icon = match theme.mode.toggle() {
-            ThemeMode::Light => Icon::Sun,
-            ThemeMode::Dark => Icon::Moon,
-        };
 
         let mut folder_list = div().flex().flex_col();
         for role in FolderRole::SIDEBAR_ROLES {
@@ -943,40 +939,19 @@ impl MailApp {
                                     .child("Filament Mail"),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        fl_icon_button_untipped(
-                                            "drawer-btn-theme",
-                                            toggle_icon,
-                                            ButtonVariant::Ghost,
-                                            None,
-                                            theme,
-                                        )
-                                        .w(px(36.0))
-                                        .h(px(36.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_theme(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        fl_icon_button_untipped(
-                                            "drawer-btn-close",
-                                            Icon::Close,
-                                            ButtonVariant::Ghost,
-                                            None,
-                                            theme,
-                                        )
-                                        .w(px(36.0))
-                                        .h(px(36.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mobile_drawer_open = false;
-                                            cx.notify();
-                                        })),
-                                    ),
+                                fl_icon_button_untipped(
+                                    "drawer-btn-close",
+                                    Icon::Close,
+                                    ButtonVariant::Ghost,
+                                    None,
+                                    theme,
+                                )
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mobile_drawer_open = false;
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .child(
@@ -985,6 +960,31 @@ impl MailApp {
                             .min_h_0()
                             .w_full()
                             .child(fl_yscroll(&self.rail_scroll, theme, "mobile-drawer-sb", drawer_body)),
+                    )
+                    .child(
+                        div()
+                            .id("drawer-btn-settings")
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mobile_drawer_open = false;
+                                this.open_settings(cx);
+                            }))
+                            .child(fl_icon(Icon::Settings, 16.0, theme.mute))
+                            .child(
+                                div()
+                                    .text_color(theme.ink)
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Settings"),
+                            ),
                     )
                     .when(self.demo_mode, |panel| {
                         panel.child(
