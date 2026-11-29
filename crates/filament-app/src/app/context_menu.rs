@@ -264,6 +264,7 @@ impl MailApp {
 
     fn open_mailto_compose(&mut self, link: MailtoLink, cx: &mut Context<Self>) {
         self.close_context_menu(cx);
+        self.park_open_compose(cx);
         self.open_compose(cx);
         self.compose_to.set_text(link.to.join(", "));
         self.compose_cc.set_text(link.cc.join(", "));

@@ -1,5 +1,6 @@
 pub mod autoconfig;
 pub mod config;
+pub mod drafts;
 pub mod imap_smtp;
 pub mod imap_worker;
 pub mod inbox_watch;

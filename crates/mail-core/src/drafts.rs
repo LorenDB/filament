@@ -1,0 +1,536 @@
+//! Drafts written in the app: saved to the cache, replaced in place as they are
+//! edited, uploaded to the server's Drafts folder, and removed when sent.
+//!
+//! Every draft has one stable Message-ID for its whole life, so the cached copy and
+//! the server copies of any revision are the same message to the cache. A save
+//! writes a new local row and reports the server copies it supersedes; the IMAP
+//! worker uploads the latest row and deletes those.
+
+use crate::imap_smtp::{self, generate_message_id};
+use crate::mime::{ParsedAttachment, ParsedEmail, normalize_msg_id};
+use crate::model::{Address, FolderRole};
+use crate::provider::SendDraft;
+use crate::storage::{
+    MailDb, assign_thread_key, local_message_snippet, now_epoch_secs, write_message_row,
+};
+use crate::sync_state::delete_rows_by_id;
+use rusqlite::{OptionalExtension, params};
+
+/// What the composer holds.
+#[derive(Debug, Clone, Default)]
+pub struct DraftContent {
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub body_text: String,
+    pub attachments: Vec<ParsedAttachment>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDraft {
+    /// Row id of the new cached draft.
+    pub id: String,
+    /// The draft's Message-ID, stable across saves.
+    pub message_id: String,
+    /// `(mailbox, uid)` of server copies this save supersedes.
+    pub replaced_server: Vec<(String, u32)>,
+}
+
+/// A draft as the composer wants it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftText {
+    pub body: String,
+    pub bcc: Vec<Address>,
+}
+
+/// Splits a recipient field on commas that are outside quotes and angle brackets, and
+/// reads each entry as `Name <addr>` or a bare address. Entries that are not valid
+/// addresses are kept as typed, so half-written drafts lose nothing.
+pub fn parse_address_list(field: &str) -> Vec<Address> {
+    let mut parts = Vec::new();
+    let (mut depth, mut quoted) = (0i32, false);
+    let mut cur = String::new();
+    for c in field.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            '<' if !quoted => {
+                depth += 1;
+                cur.push(c);
+            }
+            '>' if !quoted => {
+                depth = (depth - 1).max(0);
+                cur.push(c);
+            }
+            ',' | ';' if !quoted && depth == 0 => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(|p| parse_one_address(&p))
+        .collect()
+}
+
+fn parse_one_address(entry: &str) -> Address {
+    if let Some((name, rest)) = entry.rsplit_once('<')
+        && let Some(addr) = rest.strip_suffix('>')
+        && addr.contains('@')
+    {
+        let name = name.trim().trim_matches('"').trim();
+        return Address::new(name, addr.trim());
+    }
+    Address::from_email(entry)
+}
+
+/// The composer text for a list of addresses; the inverse of [`parse_address_list`].
+pub fn format_address_list(list: &[Address]) -> String {
+    list.iter().map(Address::display_full).collect::<Vec<_>>().join(", ")
+}
+
+impl DraftContent {
+    fn recipients(list: &[Address]) -> Vec<String> {
+        list.iter().map(Address::display_full).collect()
+    }
+
+    /// The draft as an outgoing message for the server's Drafts folder. Recipients
+    /// that are not valid addresses are left out of the copy on the server (the
+    /// cached draft keeps them).
+    pub fn to_send_draft(&self, account_id: &str, attachments: Vec<std::path::PathBuf>) -> SendDraft {
+        let valid = |list: &[Address]| -> Vec<String> {
+            Self::recipients(list)
+                .into_iter()
+                .filter(|a| a.parse::<lettre::message::Mailbox>().is_ok())
+                .collect()
+        };
+        SendDraft {
+            account_id: account_id.to_string(),
+            to: valid(&self.to),
+            cc: valid(&self.cc),
+            bcc: valid(&self.bcc),
+            subject: self.subject.clone(),
+            body_text: self.body_text.clone(),
+            body_html: None,
+            attachments,
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+        }
+    }
+}
+
+impl MailDb {
+    /// Saves `content` as the account's draft, replacing the cached draft `replaces`
+    /// (and any other cached copy of the same draft). Pass the row id returned by the
+    /// previous save, or a Drafts-folder message being edited.
+    pub fn save_local_draft(
+        &mut self,
+        account_id: &str,
+        replaces: Option<&str>,
+        content: DraftContent,
+    ) -> anyhow::Result<SavedDraft> {
+        let id = self.unique_local_id("draft", account_id)?;
+        let tx = self.conn.transaction()?;
+
+        let mut message_id: Option<String> = None;
+        let mut doomed: Vec<String> = Vec::new();
+        let mut replaced_server = Vec::new();
+        if let Some(row) = replaces {
+            let found: Option<(Option<String>, String, i64)> = tx
+                .query_row(
+                    "SELECT message_id, imap_mailbox, imap_uid FROM messages
+                     WHERE id = ?1 AND account_id = ?2 AND folder = 'drafts'",
+                    params![row, account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((mid, _, _)) = found {
+                message_id = mid;
+                doomed.push(row.to_string());
+            }
+        }
+        if let Some(mid) = &message_id {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM messages WHERE account_id = ?1 AND message_id = ?2 AND folder = 'drafts'",
+            )?;
+            for other in stmt.query_map(params![account_id, mid], |r| r.get::<_, String>(0))? {
+                let other = other?;
+                if !doomed.contains(&other) {
+                    doomed.push(other);
+                }
+            }
+        }
+        for row in &doomed {
+            let loc: (String, i64) = tx.query_row(
+                "SELECT imap_mailbox, imap_uid FROM messages WHERE id = ?1",
+                params![row],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !loc.0.is_empty() && loc.1 > 0 {
+                replaced_server.push((loc.0, loc.1 as u32));
+            }
+        }
+        delete_rows_by_id(&tx, &doomed)?;
+
+        let message_id = message_id
+            .and_then(|m| normalize_msg_id(&m))
+            .unwrap_or_else(|| generate_message_id(&content.from.email));
+
+        let body_blocks = if content.body_text.trim().is_empty() && !content.attachments.is_empty() {
+            Vec::new()
+        } else {
+            crate::mime::text_to_body_blocks(&content.body_text)
+        };
+        let threaded = content.in_reply_to.is_some() || !content.references.is_empty();
+        let email = ParsedEmail {
+            id: id.clone(),
+            account_id: account_id.to_string(),
+            folder: FolderRole::Drafts,
+            imap_mailbox: String::new(),
+            imap_uid: 0,
+            message_id: Some(message_id.clone()),
+            in_reply_to: content.in_reply_to.clone(),
+            references: content.references.clone(),
+            thread_key: format!("draft:{message_id}"),
+            subject: if content.subject.trim().is_empty() {
+                "(no subject)".to_string()
+            } else {
+                content.subject.clone()
+            },
+            snippet: local_message_snippet(&content.body_text, &content.attachments),
+            from: content.from.clone(),
+            to: content.to.clone(),
+            cc: content.cc.clone(),
+            bcc: content.bcc.clone(),
+            reply_to: Vec::new(),
+            timestamp: "draft".to_string(),
+            sort_epoch: now_epoch_secs(),
+            unread: false,
+            flagged: false,
+            body_blocks,
+            raw_html: None,
+            has_remote_images: false,
+            attachments: content.attachments,
+        };
+        let thread_key = if threaded {
+            assign_thread_key(&tx, &email)?
+        } else {
+            email.thread_key.clone()
+        };
+        write_message_row(&tx, &email, &thread_key)?;
+        tx.execute(
+            "UPDATE messages SET draft_text = ?1 WHERE id = ?2",
+            params![content.body_text, id],
+        )?;
+        tx.commit()?;
+        Ok(SavedDraft { id, message_id, replaced_server })
+    }
+
+    /// Removes a draft (every cached copy of it) and returns its server copies,
+    /// which the caller deletes. Used when a draft is sent or discarded.
+    pub fn discard_draft(&mut self, account_id: &str, row_id: &str) -> anyhow::Result<Vec<(String, u32)>> {
+        let tx = self.conn.transaction()?;
+        let mid: Option<String> = tx
+            .query_row(
+                "SELECT message_id FROM messages WHERE id = ?1 AND account_id = ?2 AND folder = 'drafts'",
+                params![row_id, account_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut ids = vec![row_id.to_string()];
+        if let Some(mid) = &mid {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM messages WHERE account_id = ?1 AND message_id = ?2 AND folder = 'drafts'",
+            )?;
+            for other in stmt.query_map(params![account_id, mid], |r| r.get::<_, String>(0))? {
+                let other = other?;
+                if !ids.contains(&other) {
+                    ids.push(other);
+                }
+            }
+        }
+        let mut server = Vec::new();
+        for id in &ids {
+            let loc: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT imap_mailbox, imap_uid FROM messages WHERE id = ?1 AND folder = 'drafts'",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((mb, uid)) = loc
+                && !mb.is_empty()
+                && uid > 0
+            {
+                server.push((mb, uid as u32));
+            }
+        }
+        delete_rows_by_id(&tx, &ids)?;
+        tx.commit()?;
+        Ok(server)
+    }
+
+    /// The text of a draft as typed, and its Bcc, for reopening it. `None` for a
+    /// message that is not a draft written here (the caller falls back to its blocks).
+    pub fn draft_text(&self, row_id: &str) -> anyhow::Result<Option<DraftText>> {
+        let found: Option<(Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT draft_text, bcc_json FROM messages WHERE id = ?1",
+                params![row_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(found.and_then(|(text, bcc)| {
+            Some(DraftText {
+                body: text?,
+                bcc: serde_json::from_str(&bcc).unwrap_or_default(),
+            })
+        }))
+    }
+
+    /// Message-IDs of the account's cached drafts that have no copy on the server yet.
+    pub fn unuploaded_drafts(&self, account_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id FROM messages
+             WHERE account_id = ?1 AND folder = 'drafts' AND imap_mailbox = ''
+               AND imap_uid <= 0 AND message_id IS NOT NULL
+               AND draft_text IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Reads the newest not-yet-uploaded cached copy of a draft as an outgoing
+    /// message, for the worker to append to the Drafts folder. Returns the cached row
+    /// id and the raw message, or `None` when the draft has gone (sent, discarded).
+    pub fn pending_draft_raw(
+        &self,
+        cfg: &crate::config::AccountConfig,
+        message_id: &str,
+    ) -> anyhow::Result<Option<(String, Vec<u8>)>> {
+        type Row = (String, String, String, String, String, String, Option<String>, Option<String>);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT id, to_json, cc_json, bcc_json, subject, draft_text, in_reply_to, references_hdr
+                 FROM messages
+                 WHERE account_id = ?1 AND message_id = ?2 AND folder = 'drafts'
+                   AND imap_mailbox = '' AND imap_uid <= 0 AND draft_text IS NOT NULL
+                 ORDER BY sort_epoch DESC LIMIT 1",
+                params![cfg.id, message_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, to, cc, bcc, subject, body, in_reply_to, refs)) = row else {
+            return Ok(None);
+        };
+        let list = |json: &str| -> Vec<Address> { serde_json::from_str(json).unwrap_or_default() };
+        let attachments: Vec<(String, String, Vec<u8>)> = self.load_all_attachments_for_message(&id)?;
+        let content = DraftContent {
+            from: Address::default(),
+            to: list(&to),
+            cc: list(&cc),
+            bcc: list(&bcc),
+            subject: if subject == "(no subject)" { String::new() } else { subject },
+            body_text: body,
+            attachments: Vec::new(),
+            in_reply_to,
+            references: refs
+                .map(|r| r.split_whitespace().map(str::to_string).collect())
+                .unwrap_or_default(),
+        };
+        let draft = content.to_send_draft(&cfg.id, Vec::new());
+        let message =
+            imap_smtp::build_outgoing_message_with_parts(cfg, &draft, message_id, &attachments)?;
+        Ok(Some((id, message.formatted())))
+    }
+}
+
+/// A reply typed in the reading pane and not yet sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyDraft {
+    pub thread_id: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+}
+
+impl MailDb {
+    /// Keeps the unsent quick-reply text for a conversation; an empty reply with no
+    /// attachments removes it.
+    pub fn save_reply_draft(
+        &self,
+        thread_id: &str,
+        account_id: &str,
+        body: &str,
+        attachments: &[String],
+    ) -> anyhow::Result<()> {
+        if body.trim().is_empty() && attachments.is_empty() {
+            return self.delete_reply_draft(thread_id);
+        }
+        self.conn.execute(
+            "INSERT INTO reply_drafts (thread_id, account_id, body, attachments_json, updated_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                body = excluded.body,
+                attachments_json = excluded.attachments_json,
+                updated_epoch = excluded.updated_epoch",
+            params![
+                thread_id,
+                account_id,
+                body,
+                serde_json::to_string(attachments)?,
+                now_epoch_secs()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_reply_draft(&self, thread_id: &str) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM reply_drafts WHERE thread_id = ?1", params![thread_id])?;
+        Ok(())
+    }
+
+    pub fn load_reply_drafts(&self) -> anyhow::Result<Vec<ReplyDraft>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id, body, attachments_json FROM reply_drafts")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ReplyDraft {
+                thread_id: r.get(0)?,
+                body: r.get(1)?,
+                attachments: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::MailDb;
+
+    fn db() -> (MailDb, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "filamentmail-drafts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        (MailDb::open(&dir.join("mail.db")).unwrap(), dir)
+    }
+
+    fn content(body: &str) -> DraftContent {
+        DraftContent {
+            from: Address::new("Me", "me@example.com"),
+            to: vec![Address::from_email("a@example.com")],
+            bcc: vec![Address::from_email("hidden@example.com")],
+            subject: "Hello".into(),
+            body_text: body.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn address_lists_split_outside_quotes_and_keep_junk() {
+        let list = parse_address_list("\"Doe, Jo\" <jo@x.org>, b@y.org; half-typed");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0], Address::new("Doe, Jo", "jo@x.org"));
+        assert_eq!(list[1], Address::from_email("b@y.org"));
+        assert_eq!(list[2], Address::from_email("half-typed"));
+    }
+
+    #[test]
+    fn saving_again_replaces_the_draft_and_keeps_text_and_bcc() {
+        let (mut db, dir) = db();
+        let first = db.save_local_draft("acc", None, content("one\ntwo")).unwrap();
+        let second = db.save_local_draft("acc", Some(&first.id), content("one\ntwo\nthree")).unwrap();
+        assert_eq!(first.message_id, second.message_id);
+        assert!(second.replaced_server.is_empty());
+        let threads = db.load_threads().unwrap();
+        let drafts: Vec<_> = threads
+            .iter()
+            .flat_map(|t| &t.messages)
+            .filter(|m| m.folder == FolderRole::Drafts)
+            .collect();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].bcc, vec![Address::from_email("hidden@example.com")]);
+        let text = db.draft_text(&second.id).unwrap().unwrap();
+        assert_eq!(text.body, "one\ntwo\nthree");
+        assert_eq!(db.unuploaded_drafts("acc").unwrap(), vec![second.message_id.clone()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_server_copy_is_superseded_and_discard_reports_it() {
+        let (mut db, dir) = db();
+        let saved = db.save_local_draft("acc", None, content("v1")).unwrap();
+        db.bind_local_row_to_server(&saved.id, "acc", "Drafts", 7).unwrap();
+        let bound = "acc:Drafts:7".to_string();
+        let again = db.save_local_draft("acc", Some(&bound), content("v2")).unwrap();
+        assert_eq!(again.replaced_server, vec![("Drafts".to_string(), 7)]);
+        db.bind_local_row_to_server(&again.id, "acc", "Drafts", 8).unwrap();
+        let gone = db.discard_draft("acc", "acc:Drafts:8").unwrap();
+        assert_eq!(gone, vec![("Drafts".to_string(), 8)]);
+        assert!(db.load_threads().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_worker_builds_the_draft_with_bcc_and_attachments() {
+        let (mut db, dir) = db();
+        let mut c = content("body");
+        c.attachments = vec![ParsedAttachment {
+            meta: crate::model::Attachment {
+                filename: "a.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 3,
+                content_id: None,
+                inline: false,
+            },
+            bytes: b"hey".to_vec(),
+        }];
+        let saved = db.save_local_draft("acc", None, c).unwrap();
+        let cfg = crate::config::AccountConfig::imap_preset("acc", "me@example.com");
+        let (id, raw) = db.pending_draft_raw(&cfg, &saved.message_id).unwrap().unwrap();
+        assert_eq!(id, saved.id);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("Bcc: hidden@example.com"));
+        assert!(text.contains("a.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reply_drafts_round_trip_and_empty_ones_vanish() {
+        let (db, dir) = db();
+        db.save_reply_draft("acc::t", "acc", "hi", &["/tmp/x".into()]).unwrap();
+        assert_eq!(db.load_reply_drafts().unwrap().len(), 1);
+        db.save_reply_draft("acc::t", "acc", "  ", &[]).unwrap();
+        assert!(db.load_reply_drafts().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

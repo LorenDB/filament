@@ -1405,10 +1405,24 @@ pub fn append_message(
         anyhow::bail!("invalid mailbox name {mailbox:?}");
     }
     // `append` wraps the name in quotes itself; pre-escape its contents.
+    let flags: &[Flag<'_>] = if seen { &[Flag::Seen] } else { &[] };
+    append_message_flagged(session, mailbox, raw, flags)
+}
+
+/// Like [`append_message`], with any flags (a draft gets `\Draft`).
+pub fn append_message_flagged(
+    session: &mut Session<Connection>,
+    mailbox: &str,
+    raw: &[u8],
+    flags: &[Flag<'_>],
+) -> anyhow::Result<Option<(u32, u32)>> {
+    if mailbox.contains(['\r', '\n']) {
+        anyhow::bail!("invalid mailbox name {mailbox:?}");
+    }
     let escaped = escape_quoted(mailbox);
     let mut cmd = session.append(&escaped, raw);
-    if seen {
-        cmd.flag(Flag::Seen);
+    for flag in flags {
+        cmd.flag(flag.clone());
     }
     let appended = cmd
         .finish()
@@ -1653,6 +1667,46 @@ pub fn build_outgoing_message(
     draft: &SendDraft,
     message_id: &str,
 ) -> anyhow::Result<LettreMessage> {
+    let mut parts = Vec::with_capacity(draft.attachments.len());
+    for path in &draft.attachments {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading attachment {}", path.display()))?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let eml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml"));
+        parts.push((filename, guess_content_type(path), bytes, eml));
+    }
+    build_message_with_parts(cfg, draft, message_id, parts)
+}
+
+/// Like [`build_outgoing_message`], with attachments already in memory as
+/// `(filename, media type, bytes)` (a cached draft's), ignoring `draft.attachments`.
+pub fn build_outgoing_message_with_parts(
+    cfg: &AccountConfig,
+    draft: &SendDraft,
+    message_id: &str,
+    attachments: &[(String, String, Vec<u8>)],
+) -> anyhow::Result<LettreMessage> {
+    let parts = attachments
+        .iter()
+        .map(|(name, mime, bytes)| {
+            let ct = ContentType::parse(mime).unwrap_or(ContentType::parse("application/octet-stream").unwrap());
+            let eml = name.to_ascii_lowercase().ends_with(".eml");
+            (name.clone(), ct, bytes.clone(), eml)
+        })
+        .collect();
+    build_message_with_parts(cfg, draft, message_id, parts)
+}
+
+fn build_message_with_parts(
+    cfg: &AccountConfig,
+    draft: &SendDraft,
+    message_id: &str,
+    attachments: Vec<(String, ContentType, Vec<u8>, bool)>,
+) -> anyhow::Result<LettreMessage> {
     let message_id = bracket_msg_id(message_id).context("invalid Message-ID")?;
     let mut builder = LettreMessage::builder()
         .from(sender_mailbox(cfg)?)
@@ -1696,7 +1750,7 @@ pub fn build_outgoing_message(
         builder = builder.bcc(bcc_mb);
     }
 
-    let email = if draft.attachments.is_empty() {
+    let email = if attachments.is_empty() {
         if let Some(html) = &draft.body_html {
             builder
                 .multipart(MultiPart::alternative_plain_html(
@@ -1720,16 +1774,8 @@ pub fn build_outgoing_message(
             MultiPart::mixed().singlepart(SinglePart::plain(draft.body_text.clone()))
         };
 
-        for path in &draft.attachments {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("reading attachment {}", path.display()))?;
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("attachment.bin")
-                .to_string();
-            let ct = guess_content_type(path);
-            let part = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml")) {
+        for (filename, ct, bytes, eml) in attachments {
+            let part = if eml {
                 LettreAttachment::new(filename).body(forwarded_message_body(bytes), ct)
             } else {
                 LettreAttachment::new(filename).body(bytes, ct)

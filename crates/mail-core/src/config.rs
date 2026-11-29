@@ -45,9 +45,17 @@ pub struct AccountConfig {
     /// `None` (or blank) sends from the bare address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Text added to the end of new messages and replies written from this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 impl AccountConfig {
+    /// The signature to add to a new message, trimmed, or `None` when unset or blank.
+    pub fn signature_text(&self) -> Option<&str> {
+        self.signature.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
     /// The trimmed display name, or `None` when unset or blank.
     pub fn sender_name(&self) -> Option<&str> {
         self.display_name
@@ -92,6 +100,7 @@ impl AccountConfig {
             smtp_port: 465,
             auth: AuthConfig::Password { username: email },
             display_name: None,
+            signature: None,
         }
     }
 
@@ -115,6 +124,7 @@ impl AccountConfig {
                 redirect_port: 0,
             },
             display_name: None,
+            signature: None,
         }
     }
 
@@ -138,6 +148,7 @@ impl AccountConfig {
                 redirect_port: 0,
             },
             display_name: None,
+            signature: None,
         }
     }
 }
@@ -181,6 +192,16 @@ pub struct AppConfig {
     /// Start the app when the user logs in.
     #[serde(default)]
     pub start_at_login: bool,
+    /// Seconds a sent message is held so Send can be undone; 0 sends at once.
+    #[serde(default = "default_undo_send")]
+    pub undo_send_seconds: u32,
+    /// When opening a conversation marks it read: 0 at once, a positive number of
+    /// seconds after it has stayed open that long, -1 never (only by hand).
+    #[serde(default)]
+    pub mark_read_delay: i32,
+    /// Sender addresses whose remote images load without asking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_image_senders: Vec<String>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
     /// Set when the on-disk config could not be loaded. A read-only config
@@ -206,7 +227,11 @@ fn default_true() -> bool {
 }
 
 fn default_sync_limit() -> usize {
-    35
+    50
+}
+
+fn default_undo_send() -> u32 {
+    5
 }
 
 impl Default for AppConfig {
@@ -226,6 +251,9 @@ impl Default for AppConfig {
             close_to_tray: false,
             start_in_tray: false,
             start_at_login: false,
+            undo_send_seconds: default_undo_send(),
+            mark_read_delay: 0,
+            trusted_image_senders: Vec::new(),
             accounts: Vec::new(),
             read_only_reason: None,
         }
@@ -261,7 +289,13 @@ impl AppConfig {
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+        let mut cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        // 35 was the old default, and matches none of the choices Settings offers.
+        if cfg.initial_sync_limit == 35 {
+            cfg.initial_sync_limit = default_sync_limit();
+        }
+        Ok(cfg)
     }
 
     /// Loads the config at `path`, falling back to read-only defaults when
@@ -361,6 +395,18 @@ fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_default_sync_limit_becomes_a_listed_choice() {
+        let dir = std::env::temp_dir().join(format!("fm-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "initial_sync_limit = 35\n").unwrap();
+        let cfg = super::AppConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.initial_sync_limit, 50);
+        assert_eq!(cfg.undo_send_seconds, 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

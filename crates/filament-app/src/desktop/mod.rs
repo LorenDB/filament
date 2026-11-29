@@ -169,8 +169,11 @@ pub fn show_window(cx: &mut App) {
 /// Saves what the app keeps across runs and ends it.
 pub fn quit(cx: &mut App) {
     let app = cx.global::<Desktop>().app.clone();
-    // The window may still be open: keep the size it was last given.
-    app.update(cx, |app, _| app.save_window_state());
+    // Unsaved work or mail still going out holds the quit (and asks, if it has to).
+    if !app.update(cx, |app, cx| app.request_quit(cx)) {
+        show_window(cx);
+        return;
+    }
     cx.quit();
 }
 

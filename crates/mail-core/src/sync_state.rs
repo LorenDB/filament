@@ -41,7 +41,7 @@ pub(crate) fn message_row_id(account_id: &str, mailbox: &str, uid: u32) -> Strin
 }
 
 /// Deletes the rows (plus FTS, attachment parts and threading refs) for the given message ids.
-fn delete_rows_by_id(tx: &Transaction<'_>, ids: &[String]) -> anyhow::Result<usize> {
+pub(crate) fn delete_rows_by_id(tx: &Transaction<'_>, ids: &[String]) -> anyhow::Result<usize> {
     let mut removed = 0usize;
     for id in ids {
         tx.execute("DELETE FROM messages_fts WHERE msg_id = ?1", params![id])?;

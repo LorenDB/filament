@@ -390,6 +390,8 @@ pub struct Message {
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    /// Set on drafts and on messages we sent; empty for received mail.
+    pub bcc: Vec<Address>,
     pub reply_to: Vec<Address>,
     pub subject: String,
     pub snippet: String,

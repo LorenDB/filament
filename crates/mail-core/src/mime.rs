@@ -26,6 +26,8 @@ pub struct ParsedEmail {
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    /// Only present on messages we wrote (drafts, our Sent copies); never on received mail.
+    pub bcc: Vec<Address>,
     pub reply_to: Vec<Address>,
     pub timestamp: String,
     pub sort_epoch: i64,
@@ -418,6 +420,7 @@ pub fn parse_rfc822(
             from: Address::from_email("unknown@unknown"),
             to: Vec::new(),
             cc: Vec::new(),
+            bcc: Vec::new(),
             reply_to: Vec::new(),
             timestamp: "unknown".to_string(),
             sort_epoch: imap_uid as i64,
@@ -455,6 +458,13 @@ pub fn parse_rfc822(
 
     let cc: Vec<Address> = msg
         .cc()
+        .into_iter()
+        .flat_map(|addr| addr.mailboxes())
+        .map(mailbox_to_address)
+        .collect();
+
+    let bcc: Vec<Address> = msg
+        .bcc()
         .into_iter()
         .flat_map(|addr| addr.mailboxes())
         .map(mailbox_to_address)
@@ -574,6 +584,7 @@ pub fn parse_rfc822(
         from,
         to,
         cc,
+        bcc,
         reply_to,
         timestamp,
         sort_epoch,

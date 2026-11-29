@@ -1,4 +1,5 @@
 mod context_menu;
+mod drafts;
 mod folders;
 mod links;
 mod mobile;
@@ -17,6 +18,7 @@ use crate::html_view::{
     BlitzHtmlView, HtmlPalette, HtmlRenderOptions, HtmlViewCache, HtmlViewEvent, HtmlViewKey,
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
+use drafts::{ComposeKind, PendingSend, Unsent};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
@@ -85,15 +87,17 @@ enum SettingsTab {
     Accounts,
     Appearance,
     Reading,
+    Writing,
     Shortcuts,
     Sync,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Accounts,
         Self::Appearance,
         Self::Reading,
+        Self::Writing,
         Self::Shortcuts,
         Self::Sync,
     ];
@@ -103,6 +107,7 @@ impl SettingsTab {
             Self::Accounts => "Accounts",
             Self::Appearance => "Appearance",
             Self::Reading => "Reading",
+            Self::Writing => "Writing",
             Self::Shortcuts => "Shortcuts",
             Self::Sync => "Sync",
         }
@@ -360,6 +365,8 @@ enum UndoAction {
         unread: bool,
         flagged: bool,
     },
+    /// A sent message still held back: it returns to where it was written.
+    Send { id: u64 },
 }
 
 struct Toast {
@@ -748,6 +755,23 @@ pub struct MailApp {
     /// Fingerprint of the composer as it opened. Closing asks before discarding
     /// only when the fields differ from it.
     compose_baseline: Option<u64>,
+    /// The cached draft this composer is saved as: (account, row id).
+    compose_draft: Option<(String, String)>,
+    /// Fingerprint of the composer when it was last saved as a draft.
+    compose_saved: Option<u64>,
+    compose_kind: ComposeKind,
+    /// Bumped by every edit; the autosave timer only runs for the latest.
+    autosave_generation: u64,
+    reply_autosave_generation: u64,
+    /// Sent messages waiting out the undo window.
+    pending_sends: Vec<PendingSend>,
+    next_send_id: u64,
+    /// SMTP sends under way.
+    sends_in_flight: usize,
+    /// Quit asked while mail was being sent; quit when it is out.
+    quit_when_idle: bool,
+    /// "Quit without saving?" is open.
+    quit_prompt: bool,
     /// The composer's footer asks "Discard this message?".
     compose_discard_prompt: bool,
     /// A conversation in Trash waiting for "Delete permanently?" to be confirmed,
@@ -911,6 +935,9 @@ struct ComposeSnapshot {
     attachments: Vec<PathBuf>,
     in_reply_to: Option<String>,
     references: Vec<String>,
+    /// The saved draft the message was written in, removed once the mail is out.
+    draft: Option<(String, String)>,
+    kind: ComposeKind,
 }
 
 /// Where a send started, so it can be finished (or undone) once SMTP returns.
@@ -1165,6 +1192,16 @@ impl MailApp {
             compose_in_reply_to: None,
             compose_references: Vec::new(),
             compose_baseline: None,
+            compose_draft: None,
+            compose_saved: None,
+            compose_kind: ComposeKind::New,
+            autosave_generation: 0,
+            reply_autosave_generation: 0,
+            pending_sends: Vec::new(),
+            next_send_id: 0,
+            sends_in_flight: 0,
+            quit_when_idle: false,
+            quit_prompt: false,
             compose_discard_prompt: false,
             compose_error: None,
             pending_permanent_delete: None,
@@ -1269,6 +1306,8 @@ impl MailApp {
         };
         // What is cached at startup is not new mail.
         app.new_mail.take(&app.store);
+        // Replies typed before the app last closed.
+        app.load_reply_drafts();
         cx.observe_self(|this, cx| {
             this.render_rev = this.render_rev.wrapping_add(1);
             // Every state change that shows or hides the empty state notifies, so the
@@ -1419,11 +1458,18 @@ impl MailApp {
         .detach();
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = app.update(cx, |app, _| {
+            // Closing the last window ends the app unless it lives on in the tray;
+            // unsaved work or mail still being sent keeps it open.
+            let quitting = !crate::desktop::keeps_running(cx);
+            app.update(cx, |app, cx| {
+                if quitting && !app.request_quit(cx) {
+                    return false;
+                }
                 app.save_window_state_now(window);
                 app.window_focused = false;
-            });
-            true
+                true
+            })
+            .unwrap_or(true)
         });
     }
 
@@ -1850,9 +1896,11 @@ impl MailApp {
         };
         if self.quick_reply_draft.is_empty() && self.quick_reply_attachments.is_empty() {
             self.quick_reply_stashes.remove(&prev_id);
+            self.forget_reply_draft(&prev_id);
         } else {
             let draft = std::mem::take(&mut self.quick_reply_draft);
             let atts = std::mem::take(&mut self.quick_reply_attachments);
+            self.persist_reply_draft(&prev_id, draft.as_str(), &atts);
             self.quick_reply_stashes.insert(prev_id, (draft, atts));
         }
     }
@@ -2669,6 +2717,9 @@ impl MailApp {
                 if visible || changed {
                     self.reload_store_from_db(cx);
                 }
+                if first_err.is_none() {
+                    self.upload_pending_drafts();
+                }
                 if visible {
                     let mut summary = format!(
                         "{} new · {} updated · {} removed",
@@ -3377,6 +3428,7 @@ impl MailApp {
         self.quick_reply_draft.clear();
         self.quick_reply_attachments.clear();
         self.quick_reply_stashes.remove(&id);
+        self.forget_reply_draft(&id);
         self.active_input = ActiveInput::None;
 
         if self.demo_mode {
@@ -3400,9 +3452,6 @@ impl MailApp {
                 .find(|a| a.id == account_id)
                 .cloned()
         {
-            self.set_status(format!("Sending reply via {}…", cfg.label));
-            cx.notify();
-
             let draft = SendDraft {
                 account_id: cfg.id.clone(),
                 to: vec![recipient],
@@ -3421,7 +3470,8 @@ impl MailApp {
                 body,
                 attachments,
             };
-            self.spawn_smtp_send(cfg, draft, origin, cx);
+            cx.notify();
+            self.queue_send(cfg, draft, origin, cx);
         } else {
             self.reload_store_from_db(cx);
             self.quick_reply_draft.set_text(body);
@@ -3518,6 +3568,7 @@ impl MailApp {
         self.close_settings();
         if !self.compose_open {
             self.clear_compose();
+            self.compose_kind = ComposeKind::New;
         }
         self.compose_open = true;
         if let Some(acc) = &self.active_account {
@@ -3578,12 +3629,6 @@ impl MailApp {
         cx.notify();
     }
 
-    fn discard_compose(&mut self, cx: &mut Context<Self>) {
-        self.clear_compose();
-        self.set_status("Discarded message");
-        cx.notify();
-    }
-
     /// Before another dialog takes the composer's place. An unchanged composer
     /// closes and this returns true; an edited one stays open, asks whether to
     /// discard, and this returns false.
@@ -3624,11 +3669,13 @@ impl MailApp {
         let (in_reply_to, references) = t.reply_headers();
         let account_id = t.account_id.clone();
 
+        self.park_open_compose(cx);
         self.palette_open = false;
         self.add_account_open = false;
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.compose_kind = ComposeKind::ReplyAll;
         self.compose_account_id = account_id;
         self.compose_to.set_text(to_addr);
         self.compose_cc.set_text(cc_list.join(", "));
@@ -3706,37 +3753,29 @@ impl MailApp {
         else {
             return;
         };
-        let to_text = msg
-            .to
-            .iter()
-            .map(Address::display_full)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let cc_text = msg
-            .cc
-            .iter()
-            .map(Address::display_full)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let (to_text, cc_text, bcc_text, body) = self.draft_fields(&msg);
         let subject = if msg.subject == "(no subject)" {
             String::new()
         } else {
             msg.subject.clone()
         };
-        let body = Self::plain_text_of_message(&msg);
         let attachments = self.materialize_message_attachments(&msg);
 
+        self.park_open_compose(cx);
         self.palette_open = false;
         self.add_account_open = false;
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.compose_kind = ComposeKind::Draft;
+        self.compose_draft = Some((account_id.clone(), msg.id.clone()));
+        self.compose_saved = None;
         self.compose_account_id = account_id;
         self.compose_to.set_text(to_text);
         self.compose_cc.set_text(cc_text);
         self.compose_show_cc = !self.compose_cc.is_empty();
-        self.compose_bcc.clear();
-        self.compose_show_bcc = false;
+        self.compose_bcc.set_text(bcc_text);
+        self.compose_show_bcc = !self.compose_bcc.is_empty();
         self.compose_subject.set_text(subject);
         self.compose_body = TextBuffer::from_text(body);
         self.compose_attachments = attachments;
@@ -3760,11 +3799,13 @@ impl MailApp {
         attachments: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.park_open_compose(cx);
         self.palette_open = false;
         self.add_account_open = false;
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.compose_kind = ComposeKind::Forward;
         self.compose_account_id = account_id;
         self.compose_to.clear();
         self.compose_cc.clear();
@@ -3969,62 +4010,6 @@ impl MailApp {
         .detach();
     }
 
-    fn save_compose_draft(&mut self, cx: &mut Context<Self>) {
-        let to_list: Vec<Address> = self
-            .compose_to
-            .as_str()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Address::from_email)
-            .collect();
-        let cc_list: Vec<Address> = self
-            .compose_cc
-            .as_str()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Address::from_email)
-            .collect();
-        let subj = self.compose_subject.as_str().trim().to_string();
-        let body = self.compose_body.as_str().to_string();
-        let draft_attachments: Vec<mail_core::ParsedAttachment> = self
-            .compose_attachments
-            .iter()
-            .filter_map(|p| imap_smtp::read_attachments_from_paths(std::slice::from_ref(p)).ok())
-            .flatten()
-            .collect();
-
-        if !self.demo_mode
-            && let Some(db) = &mut self.db
-        {
-            let from_addr = self
-                .store
-                .account_by_id(&self.compose_account_id)
-                .map(|a| Address::new(a.label.clone(), a.email.clone()))
-                .unwrap_or_else(|| Address::from_email("me@local"));
-            let _ = db.record_local_draft_with_attachments(
-                &self.compose_account_id,
-                from_addr,
-                to_list,
-                cc_list,
-                &subj,
-                &body,
-                draft_attachments,
-            );
-            if let Ok(threads) = db.load_threads() {
-                self.store.threads = threads;
-            }
-        }
-        self.clear_compose();
-        self.set_status(if self.demo_mode {
-            "Sample inbox: drafts are not stored".to_string()
-        } else {
-            "Saved draft to Drafts".to_string()
-        });
-        cx.notify();
-    }
-
     fn send_compose(&mut self, cx: &mut Context<Self>) {
         let to_raw = self.compose_to.as_str().trim().to_string();
         let cc_raw = self.compose_cc.as_str().trim().to_string();
@@ -4071,6 +4056,9 @@ impl MailApp {
         }
         self.compose_error = None;
 
+        // Kept as a draft until SMTP accepts the message, so nothing is lost if the
+        // send fails or the app quits first.
+        self.persist_compose_draft(false, cx);
         let account_id = self.compose_account_id.clone();
         // Kept until SMTP accepts the message, so a failure loses nothing.
         let snapshot = ComposeSnapshot {
@@ -4086,6 +4074,8 @@ impl MailApp {
             attachments: self.compose_attachments.clone(),
             in_reply_to: self.compose_in_reply_to.clone(),
             references: self.compose_references.clone(),
+            draft: self.compose_draft.clone(),
+            kind: self.compose_kind,
         };
 
         if self.demo_mode {
@@ -4153,9 +4143,8 @@ impl MailApp {
         };
 
         self.clear_compose();
-        self.set_status(format!("Sending message via {}…", cfg.label));
         cx.notify();
-        self.spawn_smtp_send(cfg, draft, SendOrigin::Compose(snapshot), cx);
+        self.queue_send(cfg, draft, SendOrigin::Compose(snapshot), cx);
     }
 
     /// Empties and closes the composer.
@@ -4171,6 +4160,10 @@ impl MailApp {
         self.compose_in_reply_to = None;
         self.compose_references.clear();
         self.compose_baseline = None;
+        self.compose_draft = None;
+        self.compose_saved = None;
+        self.compose_kind = ComposeKind::New;
+        self.autosave_generation += 1;
         self.compose_discard_prompt = false;
         self.compose_error = None;
         self.compose_open = false;
@@ -4196,6 +4189,9 @@ impl MailApp {
         self.compose_in_reply_to = snap.in_reply_to;
         self.compose_references = snap.references;
         self.compose_baseline = None;
+        self.compose_draft = snap.draft;
+        self.compose_saved = None;
+        self.compose_kind = snap.kind;
         self.compose_discard_prompt = false;
         self.compose_open = true;
         self.active_input = ActiveInput::ComposeBody;
@@ -4237,67 +4233,44 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) {
         let label = cfg.label.clone();
+        self.sends_in_flight = self.sends_in_flight.saturating_sub(1);
         let sent = match result {
             Ok(sent) => sent,
             Err(err) => {
-                let scope = match &origin {
-                    SendOrigin::Compose(_) => ErrorScope::List,
-                    SendOrigin::QuickReply { .. } => ErrorScope::Reader,
+                let (scope, noun) = match &origin {
+                    SendOrigin::Compose(_) => (ErrorScope::List, "Message"),
+                    SendOrigin::QuickReply { .. } => (ErrorScope::Reader, "Reply"),
                 };
-                let msg = match origin {
-                    SendOrigin::Compose(snap) => {
-                        let composer_busy = self.compose_open
-                            && !(self.compose_to.is_empty() && self.compose_body.is_empty());
-                        if composer_busy {
-                            // Don't clobber a newer draft; park the failed one.
-                            let saved = self.save_failed_send_as_draft(&cfg, &draft);
-                            format!(
-                                "Message NOT sent via {label}: {err}{}",
-                                if saved { " · saved to Drafts" } else { "" }
-                            )
-                        } else {
-                            self.restore_compose(snap);
-                            self.compose_error = Some(ComposeError {
-                                field: None,
-                                message: format!("{label} did not send it: {err}"),
-                            });
-                            format!(
-                                "Message NOT sent via {label}: {err} · your message is back in the composer"
-                            )
-                        }
+                let was_compose = matches!(origin, SendOrigin::Compose(_));
+                let msg = match self.return_unsent(&cfg, &draft, origin, cx) {
+                    Unsent::Composer => {
+                        self.compose_error = Some(ComposeError {
+                            field: None,
+                            message: format!("{label} did not send it: {err}"),
+                        });
+                        format!(
+                            "Message NOT sent via {label}: {err} · your message is back in the composer"
+                        )
                     }
-                    SendOrigin::QuickReply {
-                        thread_id,
-                        body,
-                        attachments,
-                        ..
-                    } => {
-                        self.reload_store_from_db(cx);
-                        let same_thread =
-                            self.selected_thread_id.as_deref() == Some(thread_id.as_str());
-                        if same_thread
-                            && self.quick_reply_draft.is_empty()
-                            && self.quick_reply_attachments.is_empty()
-                        {
-                            self.quick_reply_draft.set_text(body);
-                            self.quick_reply_attachments = attachments;
-                            self.active_input = ActiveInput::QuickReply;
-                            self.reply_scroll.scroll_to_bottom();
-                            format!("Reply NOT sent via {label}: {err} · draft restored")
-                        } else {
-                            let saved = self.save_failed_send_as_draft(&cfg, &draft);
-                            format!(
-                                "Reply NOT sent via {label}: {err}{}",
-                                if saved { " · saved to Drafts" } else { "" }
-                            )
-                        }
+                    Unsent::Reply => format!("Reply NOT sent via {label}: {err} · draft restored"),
+                    Unsent::Drafts => {
+                        let _ = was_compose;
+                        format!("{noun} NOT sent via {label}: {err} · saved to Drafts")
                     }
                 };
                 self.set_error_in(scope, msg);
                 cx.notify();
+                self.quit_if_idle(cx);
                 return;
             }
         };
+
+        // The draft it was written as is done with.
+        if let SendOrigin::Compose(snap) = &origin
+            && let Some((account, row)) = &snap.draft
+        {
+            self.remove_draft(account, row, None);
+        }
 
         let thread_key = match &origin {
             SendOrigin::Compose(_) => None,
@@ -4383,6 +4356,7 @@ impl MailApp {
         }
         self.set_status(format!("Sent via {label}"));
         cx.notify();
+        self.quit_if_idle(cx);
     }
 
     /// Records a message that failed to send as a local draft so its text
@@ -4874,6 +4848,11 @@ impl MailApp {
             cx.notify();
             return;
         }
+        if self.quit_prompt {
+            self.quit_prompt = false;
+            cx.notify();
+            return;
+        }
         if self.folder_dialog.is_some() {
             self.close_folder_dialog(cx);
             return;
@@ -5041,6 +5020,7 @@ impl MailApp {
                 }
                 self.set_status("Undone");
             }
+            Some(UndoAction::Send { id }) => self.cancel_send(id, cx),
             None => {}
         }
         cx.notify();
@@ -5283,6 +5263,7 @@ impl MailApp {
             || self.settings_open
             || self.about_open
             || self.pending_permanent_delete.is_some()
+            || self.quit_prompt
             || self.folder_dialog.is_some()
             || self.source_view.is_some()
     }
@@ -5352,9 +5333,9 @@ impl MailApp {
             Command::ZoomReset => self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx),
             Command::ToggleSidebar => self.toggle_sidebar(cx),
             Command::Quit => {
-                self.flush_held_moves();
-                self.save_window_state();
-                cx.quit();
+                if self.request_quit(cx) {
+                    cx.quit();
+                }
             }
         }
     }
@@ -5479,6 +5460,12 @@ impl MailApp {
                 self.ensure_valid_selection(cx);
             }
             ActiveInput::Palette => self.palette_index = 0,
+            ActiveInput::ComposeTo
+            | ActiveInput::ComposeCc
+            | ActiveInput::ComposeBcc
+            | ActiveInput::ComposeSubject
+            | ActiveInput::ComposeBody => self.autosave_compose_soon(cx),
+            ActiveInput::QuickReply => self.autosave_quick_reply_soon(cx),
             _ => {}
         }
         cx.notify();
@@ -5647,6 +5634,15 @@ impl MailApp {
                 "enter" => self.confirm_permanent_delete(window, cx),
                 "escape" => self.close_dialogs(cx),
                 _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // "Quit without saving?" takes every key; Esc keeps working.
+        if self.quit_prompt {
+            if key == "escape" {
+                self.close_dialogs(cx);
             }
             cx.stop_propagation();
             return;
@@ -6007,11 +6003,15 @@ impl MailApp {
             .hover(move |s| s.bg(close_hover_bg))
             .active(move |s| s.bg(close_pressed_bg))
             .on_click(cx.listener(|this, _, window, cx| {
+                let quitting = !crate::desktop::keeps_running(cx);
+                if quitting && !this.request_quit(cx) {
+                    return;
+                }
                 this.flush_held_moves();
                 this.save_window_state_now(window);
                 this.window_focused = false;
                 window.remove_window();
-                if !crate::desktop::keeps_running(cx) {
+                if quitting {
                     cx.quit();
                 }
             }))
@@ -10011,7 +10011,7 @@ impl MailApp {
         let title = if page && !self.compose_subject.is_empty() {
             self.compose_subject.as_str().trim().to_string()
         } else {
-            "New message".to_string()
+            self.compose_kind.title().to_string()
         };
         let panel = fl_panel(theme, false, true)
             .id("compose-modal-panel")
@@ -10133,7 +10133,7 @@ impl MailApp {
                                         theme,
                                     )
                                     .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
+                                        cx.listener(|this, _, _, cx| this.save_and_close_compose(cx)),
                                     ),
                                 )
                                 .child(
@@ -10850,6 +10850,36 @@ impl MailApp {
                     .into_any_element(),
                 ))
                 .into_any_element(),
+            SettingsTab::Writing => {
+                let mut delay_btns = div().flex().flex_row().gap(px(6.0));
+                for (label, secs) in [("Off", 0u32), ("5 s", 5), ("10 s", 10), ("30 s", 30)] {
+                    let active = self.config.undo_send_seconds == secs;
+                    delay_btns = delay_btns.child(
+                        fl_button(
+                            SharedString::from(format!("set-undo-send-{secs}")),
+                            label,
+                            None,
+                            if active { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                            theme,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.undo_send_seconds = secs;
+                            let _ = this.config.save();
+                            cx.notify();
+                        })),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(setting_row(
+                        "Undo send",
+                        "Hold a sent message this long, so Undo can bring it back to the composer.",
+                        delay_btns.into_any_element(),
+                    ))
+                    .into_any_element()
+            }
             SettingsTab::Shortcuts => self.render_shortcut_settings(theme, cx),
             SettingsTab::Sync => {
                 let mut limit_btns = div().flex().flex_row().gap(px(6.0));
@@ -11521,7 +11551,9 @@ impl Render for MailApp {
                 )
             });
 
-        let dialog = if self.pending_permanent_delete.is_some() {
+        let dialog = if self.quit_prompt {
+            Some(("confirm-quit", false, self.render_quit_confirm(&theme, viewport_w, cx)))
+        } else if self.pending_permanent_delete.is_some() {
             Some(("confirm-delete", false, self.render_delete_confirm(&theme, viewport_w, cx)))
         } else if self.palette_open {
             Some((

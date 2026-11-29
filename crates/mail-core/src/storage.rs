@@ -211,7 +211,7 @@ impl MailDb {
                 in_reply_to, references_hdr, thread_key, subject, snippet,
                 from_json, to_json, cc_json, reply_to_json,
                 timestamp, sort_epoch, unread, flagged,
-                body_blocks_json, raw_html, has_remote_images, attachments_json
+                body_blocks_json, raw_html, has_remote_images, attachments_json, bcc_json
              FROM messages
              ORDER BY sort_epoch ASC, imap_uid ASC",
         )?;
@@ -243,6 +243,7 @@ impl MailDb {
                 raw_html: row.get(20)?,
                 has_remote_images: row.get::<_, i64>(21)? != 0,
                 att_json: row.get(22)?,
+                bcc_json: row.get(23)?,
             })
         })?;
 
@@ -764,6 +765,7 @@ impl MailDb {
             from,
             to,
             cc: Vec::new(),
+            bcc: Vec::new(),
             reply_to: Vec::new(),
             timestamp: "just now".to_string(),
             sort_epoch: now_epoch_secs(),
@@ -815,52 +817,27 @@ impl MailDb {
         body_text: &str,
         attachments: Vec<ParsedAttachment>,
     ) -> anyhow::Result<String> {
-        let id = self.unique_local_id("draft", account_id)?;
-        let unique_suffix = id.rsplit(':').next().unwrap_or(&id).to_string();
-        let snippet = local_message_snippet(body_text, &attachments);
-        let body_blocks = if body_text.trim().is_empty() && !attachments.is_empty() {
-            Vec::new()
-        } else {
-            crate::mime::text_to_body_blocks(body_text)
-        };
-        let email = ParsedEmail {
-            id: id.clone(),
-            account_id: account_id.to_string(),
-            folder: FolderRole::Drafts,
-            imap_mailbox: String::new(),
-            imap_uid: 0,
-            message_id: None,
-            in_reply_to: None,
-            references: Vec::new(),
-            thread_key: format!("draft:{unique_suffix}"),
-            subject: if subject.trim().is_empty() {
-                "(no subject)".to_string()
-            } else {
-                subject.to_string()
+        let saved = self.save_local_draft(
+            account_id,
+            None,
+            crate::drafts::DraftContent {
+                from,
+                to,
+                cc,
+                bcc: Vec::new(),
+                subject: subject.to_string(),
+                body_text: body_text.to_string(),
+                attachments,
+                in_reply_to: None,
+                references: Vec::new(),
             },
-            snippet,
-            from,
-            to,
-            cc,
-            reply_to: Vec::new(),
-            timestamp: "draft".to_string(),
-            sort_epoch: now_epoch_secs(),
-            unread: false,
-            flagged: false,
-            body_blocks,
-            raw_html: None,
-            has_remote_images: false,
-            attachments,
-        };
-        let tx = self.conn.transaction()?;
-        write_message_row(&tx, &email, &email.thread_key)?;
-        tx.commit()?;
-        Ok(id)
+        )?;
+        Ok(saved.id)
     }
 
     /// `{prefix}:{account}:{micros}-{seq}`, checked against existing rows, so
     /// two local records in the same second (or across restarts) never clash.
-    fn unique_local_id(&self, prefix: &str, account_id: &str) -> anyhow::Result<String> {
+    pub(crate) fn unique_local_id(&self, prefix: &str, account_id: &str) -> anyhow::Result<String> {
         static LOCAL_SEQ: AtomicU64 = AtomicU64::new(0);
         let micros = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1101,6 +1078,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (2, "attachment parts keyed by part index, with content-id", migrate_v2_attachment_parts),
     (3, "re-key threads from Message-ID / References", migrate_v3_rekey_threads),
     (4, "messages in user folders are not archived", migrate_v4_custom_folders),
+    (5, "bcc recipients and unsent quick-reply drafts", migrate_v5_bcc_reply_drafts),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1138,6 +1116,28 @@ fn migrate_v4_custom_folders(tx: &Transaction<'_>) -> anyhow::Result<()> {
                          AND mb.name = messages.imap_mailbox
                          AND mb.role IS NULL)",
         [],
+    )?;
+    Ok(())
+}
+
+/// Drafts keep their Bcc recipients, and a reply typed in the reading pane is saved
+/// per conversation so it survives closing the app.
+fn migrate_v5_bcc_reply_drafts(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    if !column_exists(tx, "messages", "bcc_json")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN bcc_json TEXT NOT NULL DEFAULT '[]'")?;
+    }
+    // The text of a draft written here, exactly as typed (the body blocks reflow it).
+    if !column_exists(tx, "messages", "draft_text")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN draft_text TEXT")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reply_drafts (
+            thread_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            attachments_json TEXT NOT NULL,
+            updated_epoch INTEGER NOT NULL
+         );",
     )?;
     Ok(())
 }
@@ -1392,7 +1392,7 @@ fn link_ids(own: Option<&str>, in_reply_to: Option<&str>, references: &[String])
 /// - otherwise start `mid:<root>`, root being the first References entry,
 ///   else In-Reply-To, else the message's own Message-ID;
 /// - messages with no ids at all keep their fallback (subject) key.
-fn assign_thread_key(tx: &Transaction<'_>, email: &ParsedEmail) -> anyhow::Result<String> {
+pub(crate) fn assign_thread_key(tx: &Transaction<'_>, email: &ParsedEmail) -> anyhow::Result<String> {
     let own = email.message_id.as_deref().and_then(normalize_msg_id);
     let refs: Vec<String> = email.references.iter().filter_map(|r| normalize_msg_id(r)).collect();
     let in_reply_to = email.in_reply_to.as_deref().and_then(normalize_msg_id);
@@ -1461,7 +1461,7 @@ fn rekey_thread(tx: &Transaction<'_>, account_id: &str, from: &str, to: &str) ->
     Ok(())
 }
 
-fn write_refs(tx: &Transaction<'_>, row_id: &str, account_id: &str, ids: &[String]) -> anyhow::Result<()> {
+pub(crate) fn write_refs(tx: &Transaction<'_>, row_id: &str, account_id: &str, ids: &[String]) -> anyhow::Result<()> {
     tx.execute("DELETE FROM message_refs WHERE row_id = ?1", params![row_id])?;
     let mut stmt = tx.prepare_cached(
         "INSERT OR IGNORE INTO message_refs (row_id, account_id, ref_id) VALUES (?1, ?2, ?3)",
@@ -1472,10 +1472,11 @@ fn write_refs(tx: &Transaction<'_>, row_id: &str, account_id: &str, ids: &[Strin
     Ok(())
 }
 
-fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str) -> anyhow::Result<()> {
+pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str) -> anyhow::Result<()> {
     let from_json = serde_json::to_string(&email.from)?;
     let to_json = serde_json::to_string(&email.to)?;
     let cc_json = serde_json::to_string(&email.cc)?;
+    let bcc_json = serde_json::to_string(&email.bcc)?;
     let reply_to_json = serde_json::to_string(&email.reply_to)?;
     let blocks_json = serde_json::to_string(&email.body_blocks)?;
     let att_metas: Vec<Attachment> = email.attachments.iter().map(|a| a.meta.clone()).collect();
@@ -1512,14 +1513,14 @@ fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str
             subject, snippet, from_json, to_json, cc_json,
             timestamp, sort_epoch, unread, flagged,
             body_blocks_json, raw_html, has_remote_images, attachments_json,
-            reply_to_json
+            reply_to_json, bcc_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22,
-            ?23
+            ?23, ?24
         )
         ON CONFLICT(id) DO UPDATE SET
             folder = excluded.folder,
@@ -1531,6 +1532,7 @@ fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str
             in_reply_to = excluded.in_reply_to,
             references_hdr = excluded.references_hdr,
             reply_to_json = excluded.reply_to_json,
+            bcc_json = excluded.bcc_json,
             body_blocks_json = excluded.body_blocks_json,
             raw_html = excluded.raw_html,
             has_remote_images = excluded.has_remote_images,
@@ -1559,6 +1561,7 @@ fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, thread_key: &str
             email.has_remote_images as i64,
             att_json,
             reply_to_json,
+            bcc_json,
         ],
     )?;
 
@@ -1674,6 +1677,7 @@ struct StoredRow {
     from_json: String,
     to_json: String,
     cc_json: String,
+    bcc_json: String,
     reply_to_json: String,
     timestamp: String,
     sort_epoch: i64,
@@ -1781,6 +1785,7 @@ fn build_message(mut group: Vec<StoredRow>, now: &jiff::Zoned) -> Message {
             .unwrap_or_else(|_| Address::from_email("unknown@unknown")),
         to: serde_json::from_str(&best.to_json).unwrap_or_default(),
         cc: serde_json::from_str(&best.cc_json).unwrap_or_default(),
+        bcc: serde_json::from_str(&best.bcc_json).unwrap_or_default(),
         reply_to: serde_json::from_str(&best.reply_to_json).unwrap_or_default(),
         subject: best.subject,
         snippet: best.snippet,
@@ -1805,7 +1810,7 @@ fn build_message(mut group: Vec<StoredRow>, now: &jiff::Zoned) -> Message {
 // ---------------------------------------------------------------------------
 // Helpers
 
-fn now_epoch_secs() -> i64 {
+pub(crate) fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1823,7 +1828,7 @@ fn first_line_snippet(body_text: &str) -> String {
         .collect()
 }
 
-fn local_message_snippet(body_text: &str, attachments: &[ParsedAttachment]) -> String {
+pub(crate) fn local_message_snippet(body_text: &str, attachments: &[ParsedAttachment]) -> String {
     let line = first_line_snippet(body_text);
     if !line.is_empty() {
         return line;
@@ -2609,7 +2614,13 @@ PDF\r\n\
         }
 
         let db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        // Bcc and the typed draft text are new columns, empty for old rows.
+        let bcc: String = db
+            .conn
+            .query_row("SELECT bcc_json FROM messages WHERE id = 'draft:acc:5'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bcc, "[]");
         let count: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
@@ -2665,7 +2676,13 @@ PDF\r\n\
 
         // Idempotent: reopening changes nothing.
         let mut db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        // Bcc and the typed draft text are new columns, empty for old rows.
+        let bcc: String = db
+            .conn
+            .query_row("SELECT bcc_json FROM messages WHERE id = 'draft:acc:5'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bcc, "[]");
         assert_eq!(key_of(&db, "local:acc:350"), "mid:a@x");
         assert_eq!(db.load_threads().unwrap().len(), 4);
 

@@ -53,6 +53,14 @@ pub enum ImapCommand {
         raw: Vec<u8>,
         local_row_id: Option<String>,
     },
+    /// Upload the newest cached draft with this Message-ID to the Drafts folder
+    /// (flagged `\Draft`), tie the cached row to it, then delete the server copies
+    /// of earlier revisions in `replaces` (`(mailbox, uid)`). With no cached draft
+    /// left (it was sent or discarded) only the deletion happens.
+    SaveDraft {
+        message_id: String,
+        replaces: Vec<(String, u32)>,
+    },
 }
 
 impl ImapCommand {
@@ -71,6 +79,7 @@ impl ImapCommand {
             Self::MarkRead { uids, .. } => format!("mark {} message(s) read", uids.len()),
             Self::MarkAllRead { mailbox } => format!("mark everything in {mailbox} read"),
             Self::AppendSent { .. } => "save a copy to Sent".to_string(),
+            Self::SaveDraft { .. } => "save a draft to the Drafts folder".to_string(),
         }
     }
 }
@@ -261,6 +270,33 @@ pub fn coalesce(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
         }
     }
     run.flush(&mut out);
+    merge_draft_saves(out)
+}
+
+/// Uploads only the newest save of each draft: the worker reads the cached row when it
+/// runs, so earlier queued saves of the same draft add nothing but the server copies
+/// they would have replaced.
+fn merge_draft_saves(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
+    let mut out: Vec<ImapCommand> = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        if let ImapCommand::SaveDraft { message_id, replaces } = &cmd
+            && let Some(at) = out.iter().position(|c| {
+                matches!(c, ImapCommand::SaveDraft { message_id: m, .. } if m == message_id)
+            })
+        {
+            let ImapCommand::SaveDraft { replaces: mut merged, .. } = out.remove(at) else {
+                unreachable!()
+            };
+            for r in replaces {
+                if !merged.contains(r) {
+                    merged.push(r.clone());
+                }
+            }
+            out.push(ImapCommand::SaveDraft { message_id: message_id.clone(), replaces: merged });
+            continue;
+        }
+        out.push(cmd);
+    }
     out
 }
 
@@ -601,6 +637,49 @@ impl WorkerBackend for ImapBackend {
                     cache_changed,
                 })
             }
+            ImapCommand::SaveDraft { message_id, replaces } => {
+                let drafts = self.resolve_role(FolderRole::Drafts)?;
+                let cfg = self.cfg.clone();
+                let pending = self.db()?.pending_draft_raw(&cfg, message_id)?;
+                let mut cache_changed = false;
+                let mut stale: Vec<(String, u32)> = replaces.clone();
+                if let Some((row_id, raw)) = pending {
+                    let Some(drafts) = drafts else {
+                        anyhow::bail!("no Drafts folder found on the server");
+                    };
+                    let session = self.session.as_mut().expect("connected");
+                    let appended = imap_smtp::append_message_flagged(
+                        session,
+                        &drafts,
+                        &raw,
+                        &[imap::types::Flag::Draft, imap::types::Flag::Seen],
+                    )?;
+                    if let Some((validity, uid)) = appended {
+                        let db = self.db()?;
+                        let stored = db.mailbox_sync_state(&account_id, &drafts)?.uid_validity;
+                        let bound = stored.is_none_or(|v| v == validity)
+                            && db.bind_local_row_to_server(&row_id, &account_id, &drafts, uid)?;
+                        cache_changed = bound;
+                        if !bound {
+                            // The draft changed or went away while this uploaded.
+                            stale.push((drafts.clone(), uid));
+                        }
+                    }
+                }
+                if !stale.is_empty() {
+                    let mut by_mailbox: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+                    for (mailbox, uid) in stale {
+                        by_mailbox.entry(mailbox).or_default().push(uid);
+                    }
+                    for (mailbox, uids) in by_mailbox {
+                        self.select(&mailbox)?;
+                        let session = self.session.as_mut().expect("connected");
+                        imap_smtp::delete_selected_uids(session, caps, &uids)?;
+                        cache_changed |= self.db()?.delete_local_uids(&account_id, &mailbox, &uids)? > 0;
+                    }
+                }
+                Ok(CommandOutcome { warning: None, cache_changed })
+            }
         }
     }
 }
@@ -625,6 +704,25 @@ mod tests {
             uids: uids.to_vec(),
             target: FolderRole::Archive,
         }
+    }
+
+    #[test]
+    fn coalesce_keeps_one_save_per_draft_and_every_copy_it_replaces() {
+        let save = |m: &str, uid: u32| ImapCommand::SaveDraft {
+            message_id: m.to_string(),
+            replaces: if uid == 0 { Vec::new() } else { vec![("Drafts".to_string(), uid)] },
+        };
+        let out = coalesce(vec![save("a", 0), save("b", 4), save("a", 7), save("a", 8)]);
+        assert_eq!(
+            out,
+            vec![
+                save("b", 4),
+                ImapCommand::SaveDraft {
+                    message_id: "a".to_string(),
+                    replaces: vec![("Drafts".to_string(), 7), ("Drafts".to_string(), 8)],
+                },
+            ]
+        );
     }
 
     #[test]
