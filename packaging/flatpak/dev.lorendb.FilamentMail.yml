@@ -20,6 +20,10 @@ finish-args:
   - --share=network
   # The keyring crate talks to Secret Service. It has no portal backend.
   - --talk-name=org.freedesktop.secrets
+  # New-mail notifications, with a click that opens the conversation.
+  - --talk-name=org.freedesktop.Notifications
+  # The tray icon (StatusNotifierItem), for running with the window closed.
+  - --talk-name=org.kde.StatusNotifierWatcher
 build-options:
   no-debuginfo: true
   strip: true

@@ -167,6 +167,18 @@ pub struct AppConfig {
     /// Commands not listed keep their default keys.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// A desktop notification for new Inbox mail while the window isn't focused.
+    #[serde(default = "default_true")]
+    pub notify_new_mail: bool,
+    /// Closing the window keeps the app running in the tray, still checking mail.
+    #[serde(default)]
+    pub close_to_tray: bool,
+    /// Start with only the tray icon; the window opens from the tray.
+    #[serde(default)]
+    pub start_in_tray: bool,
+    /// Start the app when the user logs in.
+    #[serde(default)]
+    pub start_at_login: bool,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
     /// Set when the on-disk config could not be loaded. A read-only config
@@ -203,6 +215,10 @@ impl Default for AppConfig {
             initial_sync_limit: default_sync_limit(),
             single_key_shortcuts: true,
             shortcuts: BTreeMap::new(),
+            notify_new_mail: true,
+            close_to_tray: false,
+            start_in_tray: false,
+            start_at_login: false,
             accounts: Vec::new(),
             read_only_reason: None,
         }

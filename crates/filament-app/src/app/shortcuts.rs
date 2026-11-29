@@ -42,10 +42,11 @@ pub(super) enum Command {
     FilterUnread,
     FilterFlagged,
     ExportBugReport,
+    Quit,
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 23] = [
+    pub(super) const ALL: [Self; 24] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -69,6 +70,7 @@ impl Command {
         Self::FilterUnread,
         Self::FilterFlagged,
         Self::ExportBugReport,
+        Self::Quit,
     ];
 
     /// Key under `[shortcuts]` in config.toml.
@@ -97,6 +99,7 @@ impl Command {
             Self::FilterUnread => "filter_unread",
             Self::FilterFlagged => "filter_flagged",
             Self::ExportBugReport => "export_bug_report",
+            Self::Quit => "quit",
         }
     }
 
@@ -126,14 +129,17 @@ impl Command {
             Self::FilterUnread => "Show unread only",
             Self::FilterFlagged => "Show flagged only",
             Self::ExportBugReport => "Export message for bug report",
+            Self::Quit => "Quit Filament Mail",
         }
     }
 
     pub(super) fn scope(self) -> Scope {
         match self {
-            Self::CommandPalette | Self::Settings | Self::ToggleTheme | Self::Close => {
-                Scope::Global
-            }
+            Self::CommandPalette
+            | Self::Settings
+            | Self::ToggleTheme
+            | Self::Close
+            | Self::Quit => Scope::Global,
             _ => Scope::List,
         }
     }
@@ -164,6 +170,7 @@ impl Command {
             Self::FilterFlagged => &["3"],
             // Rarely needed: the message menu and command palette run it.
             Self::ExportBugReport => &[],
+            Self::Quit => &["ctrl-q"],
         }
     }
 

@@ -16,6 +16,7 @@ A keyboard-first Linux desktop email client written in Rust with GPUI. It syncs 
 - **System keyring storage.** Account passwords and OAuth2 refresh tokens are stored in your desktop keyring (Secret Service / KWallet), never in plaintext config files.
 - **Thread view and composer.** Groups replies by standard `Message-ID` / `In-Reply-To` / `References` headers, collapses read messages in a thread, and supports inline quick reply, reply all, forward, forward as attachment, file attachments, and plain-text or Markdown-to-HTML composition.
 - **Themes and layout.** Includes dark and light themes (`Ctrl+T`), comfortable or compact thread-list density, right-click context menus, and saved window geometry.
+- **Background mode (Linux desktop).** New-mail notifications (click one to open the conversation), plus optional **Close to tray**, **Start in tray**, and **Start at login** in **Settings → Sync**. With the window closed, the app keeps its `IDLE` connections and keeps notifying; launching it again, or clicking the tray icon, reopens the window. The tray icon uses StatusNotifierItem (KDE Plasma; GNOME needs the AppIndicator extension), and inside Flatpak, starting at login goes through the Background portal.
 
 ## Installing and Running
 
@@ -179,6 +180,7 @@ Inside Flatpak, config, cache, state, and downloaded attachments stay inside `~/
 | `Ctrl+,` | Open settings |
 | `Ctrl+T` | Toggle dark / light theme |
 | `Ctrl+W` | Close dialog or conversation |
+| `Ctrl+Q` | Quit (also when closing to the tray) |
 | `Ctrl+Enter` | Send active reply or compose draft |
 | `Esc` | Close overlay, leave input, or deselect conversation (asks before discarding an edited draft) |
 

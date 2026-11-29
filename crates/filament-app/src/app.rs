@@ -9,6 +9,7 @@ use mobile::{
 };
 
 use crate::background::run_blocking;
+use crate::new_mail::NewMailTracker;
 use crate::html_view::{
     BlitzHtmlView, HtmlPalette, HtmlRenderOptions, HtmlViewCache, HtmlViewEvent, HtmlViewKey,
 };
@@ -161,6 +162,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Export message for bug report",
         command: Command::ExportBugReport,
+    },
+    PaletteCommand {
+        label: "Quit Filament Mail",
+        command: Command::Quit,
     },
 ];
 
@@ -708,6 +713,10 @@ pub struct MailApp {
     last_soft_keyboard: bool,
     /// Last status/nav bar dark-mode state sent to Android.
     last_system_bars_dark: Option<bool>,
+    /// Messages already seen, to notify only about mail that arrives.
+    new_mail: NewMailTracker,
+    /// Whether the main window is open and focused (no new-mail notifications then).
+    window_focused: bool,
 }
 
 /// Everything needed to put a composed message back if sending fails.
@@ -841,9 +850,10 @@ fn host_field_label(kind: &str, text: &str, default_port: u16, imap: bool) -> St
 }
 
 impl MailApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, demo_mode: bool) -> Self {
+    /// The app's state, with no window yet: [`Self::attach_window`] connects one, and
+    /// the app outlives it when it closes to the tray.
+    pub fn new(cx: &mut Context<Self>, demo_mode: bool) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window);
 
         // A config that fails to load is replaced by read-only defaults:
         // the app still starts, but nothing overwrites the user's file.
@@ -1064,7 +1074,11 @@ impl MailApp {
             ui_anim_running: false,
             last_soft_keyboard: false,
             last_system_bars_dark: None,
+            new_mail: NewMailTracker::default(),
+            window_focused: false,
         };
+        // What is cached at startup is not new mail.
+        app.new_mail.take(&app.store);
         cx.observe_self(|this, cx| {
             this.render_rev = this.render_rev.wrapping_add(1);
             // Every state change that shows or hides the empty state notifies, so the
@@ -1072,9 +1086,10 @@ impl MailApp {
             // this view in each frame, so setting it from `render` would lag a frame
             // and could leave its animation stopped.)
             this.sync_braille_state(cx);
+            let unread = this.inbox_unread();
+            crate::desktop::set_unread_count(cx, unread);
         })
         .detach();
-        app.track_window_state(window, cx);
         crate::html_view::prewarm();
 
         if !app.demo_mode && !app.config.accounts.is_empty() {
@@ -1099,6 +1114,95 @@ impl MailApp {
         app
     }
 
+    /// Connects a newly opened main window: focus, theme changes, and saving its size.
+    pub(crate) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window);
+        cx.observe_window_appearance(window, |_, window, _| window.refresh())
+            .detach();
+        self.window_focused = window.is_window_active();
+        cx.observe_window_activation(window, |this, window, _| {
+            this.window_focused = window.is_window_active();
+        })
+        .detach();
+        self.track_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn background_settings(&self) -> crate::desktop::BackgroundSettings {
+        crate::desktop::BackgroundSettings {
+            notify_new_mail: self.config.notify_new_mail,
+            close_to_tray: self.config.close_to_tray,
+            start_in_tray: self.config.start_in_tray,
+            start_at_login: self.config.start_at_login,
+        }
+    }
+
+    /// Saves and applies a change to the background options. `autostart` also
+    /// (re)applies starting at login, which may ask the user; a refusal turns the
+    /// option back off.
+    fn background_settings_changed(&mut self, autostart: bool, cx: &mut Context<Self>) {
+        let _ = self.config.save();
+        crate::desktop::apply_settings(cx, self.background_settings());
+        if autostart {
+            let enabled = self.config.start_at_login;
+            let this = cx.entity().downgrade();
+            crate::desktop::set_start_at_login(cx, enabled, move |result, cx| {
+                let Err(err) = result else { return };
+                let _ = this.update(cx, |app, cx| {
+                    if enabled && app.config.start_at_login {
+                        app.config.start_at_login = false;
+                        let _ = app.config.save();
+                    }
+                    app.set_error(format!("Start at login: {err}"));
+                    cx.notify();
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    /// Unread conversations in the unified Inbox, for the tray icon.
+    pub(crate) fn inbox_unread(&self) -> usize {
+        self.store.unread_count(None, FolderRole::Inbox)
+    }
+
+    /// "Check for new mail" from the tray.
+    pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
+        if !self.demo_mode && !self.config.accounts.is_empty() {
+            self.trigger_sync(cx);
+        }
+    }
+
+    /// Opens a conversation from a new-mail notification, in the Inbox with nothing
+    /// (account scope, filter, search) hiding it from the list.
+    pub(crate) fn open_notified_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let Some(account_id) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.account_id.clone())
+        else {
+            return;
+        };
+        if self.active_account.as_deref().is_some_and(|a| a != account_id) {
+            self.active_account = None;
+        }
+        self.filter_mode = FilterMode::All;
+        if !self.search_query.as_str().is_empty() {
+            self.clear_search(cx);
+        }
+        self.open_folder(FolderSelection::Role(FolderRole::Inbox), cx);
+        if let Some(pos) = self
+            .visible_thread_indices()
+            .iter()
+            .position(|&i| self.store.threads[i].id == thread_id)
+        {
+            self.thread_list_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+        }
+        self.select_thread(thread_id, cx);
+    }
+
     /// Saves the window's size and maximized state shortly after it changes, and
     /// right away when the window is closed.
     fn track_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1121,7 +1225,10 @@ impl MailApp {
         .detach();
         let app = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = app.update(cx, |app, _| app.save_window_state_now(window));
+            let _ = app.update(cx, |app, _| {
+                app.save_window_state_now(window);
+                app.window_focused = false;
+            });
             true
         });
     }
@@ -1144,7 +1251,7 @@ impl MailApp {
         }
     }
 
-    fn save_window_state(&mut self) {
+    pub(crate) fn save_window_state(&mut self) {
         let Some(state) = self.window_state else {
             return;
         };
@@ -2092,6 +2199,8 @@ impl MailApp {
             }
         }
         self.ensure_valid_selection(cx);
+        let arrived = self.new_mail.take(&self.store);
+        crate::desktop::notify_new_mail(cx, &arrived, self.window_focused);
     }
 
     /// Animates the sync spinner on its own timer while `is_syncing`.
@@ -4605,6 +4714,10 @@ impl MailApp {
             Command::FilterUnread => self.set_filter(FilterMode::Unread, cx),
             Command::FilterFlagged => self.set_filter(FilterMode::Flagged, cx),
             Command::ExportBugReport => self.export_bug_report(None, cx),
+            Command::Quit => {
+                self.save_window_state();
+                cx.quit();
+            }
         }
     }
 
@@ -5110,8 +5223,11 @@ impl MailApp {
             .active(move |s| s.bg(close_pressed_bg))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.save_window_state_now(window);
+                this.window_focused = false;
                 window.remove_window();
-                cx.quit();
+                if !crate::desktop::keeps_running(cx) {
+                    cx.quit();
+                }
             }))
             .child(
                 canvas(
@@ -9695,6 +9811,66 @@ impl MailApp {
                 let db_path_str = MailDb::db_path().display().to_string();
                 let cfg_path_str = AppConfig::config_path().display().to_string();
 
+                // Background options: Linux desktop only, and not in demo mode.
+                let mut background = Vec::new();
+                if crate::desktop::available(cx) {
+                    let toggle = |id: &'static str, on: bool| {
+                        fl_button(id, if on { "On" } else { "Off" }, None, ButtonVariant::Secondary, theme)
+                    };
+                    let tray_missing = (self.config.close_to_tray || self.config.start_in_tray)
+                        && crate::desktop::tray_visible(cx) == Some(false);
+                    background.push(setting_row(
+                        "New mail notifications",
+                        "A desktop notification when mail arrives while the window isn't focused.",
+                        toggle("set-notify", self.config.notify_new_mail)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.notify_new_mail = !this.config.notify_new_mail;
+                                this.background_settings_changed(false, cx);
+                            }))
+                            .into_any_element(),
+                    ));
+                    background.push(setting_row(
+                        "Close to tray",
+                        if tray_missing {
+                            "No tray icon host is running: closing the window leaves the app running \
+                             unseen. Open it again from your app launcher."
+                        } else {
+                            "Closing the window keeps the app in the tray, checking mail and notifying."
+                        },
+                        toggle("set-close-to-tray", self.config.close_to_tray)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.close_to_tray = !this.config.close_to_tray;
+                                let ask = this.config.close_to_tray && crate::desktop::sandboxed();
+                                this.background_settings_changed(ask, cx);
+                            }))
+                            .into_any_element(),
+                    ));
+                    background.push(setting_row(
+                        "Start in tray",
+                        "Start with only the tray icon. The window opens from the tray or the app launcher.",
+                        toggle("set-start-in-tray", self.config.start_in_tray)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.start_in_tray = !this.config.start_in_tray;
+                                this.background_settings_changed(false, cx);
+                            }))
+                            .into_any_element(),
+                    ));
+                    background.push(setting_row(
+                        "Start at login",
+                        if crate::desktop::sandboxed() {
+                            "Start when you log in. Your desktop may ask to allow it."
+                        } else {
+                            "Start when you log in."
+                        },
+                        toggle("set-start-at-login", self.config.start_at_login)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.start_at_login = !this.config.start_at_login;
+                                this.background_settings_changed(true, cx);
+                            }))
+                            .into_any_element(),
+                    ));
+                }
+
                 div()
                     .flex()
                     .flex_col()
@@ -9703,6 +9879,7 @@ impl MailApp {
                         "Maximum recent messages pulled on first folder sync.",
                         limit_btns.into_any_element(),
                     ))
+                    .children(background)
                     .child(setting_row(
                         "Cached store",
                         "Messages and FTS5 search index.",
