@@ -712,7 +712,7 @@ impl TextBuffer {
         if key == "escape" || key == "tab" {
             return InputKeyOutcome::Ignored;
         }
-        if ctrl_or_cmd && (key == "k" || key == "t") {
+        if ctrl_or_cmd && key == "k" {
             return InputKeyOutcome::Ignored;
         }
 

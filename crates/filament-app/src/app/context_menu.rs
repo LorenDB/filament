@@ -12,8 +12,8 @@ use filament_ui::{
     menu_last_selectable, menu_step,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, Keystroke, MouseButton, MouseDownEvent, Pixels,
-    Point, SharedString, Window, anchored, deferred, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Corner, Entity, Keystroke, MouseButton, MouseDownEvent,
+    Pixels, Point, SharedString, Window, anchored, deferred, div, prelude::*, px,
 };
 use mail_core::{FolderRole, FolderSelection, Message};
 #[cfg(not(target_os = "android"))]
@@ -40,6 +40,8 @@ pub(super) enum ContextTarget {
     Input(ActiveInput),
     /// The Forward button in the reading pane's action bar.
     ForwardButton,
+    /// The app menu (☰) in the title bar.
+    AppMenu,
     HtmlBody {
         message_id: String,
         link: Option<String>,
@@ -78,6 +80,10 @@ pub(super) enum ContextAction {
     OpenLink,
     CopyLink,
     ExportBugReport,
+    OpenSettings,
+    OpenKeyboardShortcuts,
+    OpenAbout,
+    Quit,
 }
 
 pub(super) struct ContextMenuState {
@@ -142,6 +148,20 @@ impl MenuBuilder {
         }
         (self.items, self.actions)
     }
+}
+
+fn build_app_menu(
+    settings_hint: Option<SharedString>,
+    quit_hint: Option<SharedString>,
+) -> (Vec<MenuItem>, Vec<Option<ContextAction>>) {
+    use ContextAction as A;
+    let mut m = MenuBuilder::default();
+    m.item("Settings", settings_hint, A::OpenSettings);
+    m.item("Keyboard Shortcuts", None, A::OpenKeyboardShortcuts);
+    m.separator();
+    m.item("About", None, A::OpenAbout);
+    m.item("Quit", quit_hint, A::Quit);
+    m.finish()
 }
 
 impl ActiveInput {
@@ -341,6 +361,14 @@ impl MailApp {
             }),
         );
 
+        let mut anchored_menu = anchored()
+            .position(menu.position)
+            .snap_to_window_with_margin(px(8.0))
+            .child(panel);
+        if matches!(menu.target(), ContextTarget::AppMenu) {
+            anchored_menu = anchored_menu.anchor(Corner::TopRight);
+        }
+
         // A full-window layer under the menu swallows the click that dismisses it, so
         // closing a menu never also clicks whatever was underneath.
         let layer = div()
@@ -353,12 +381,7 @@ impl MailApp {
                 this.close_context_menu(cx);
             }))
             .on_scroll_wheel(cx.listener(|this, _, _window, cx| this.close_context_menu(cx)))
-            .child(
-                anchored()
-                    .position(menu.position)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(panel),
-            );
+            .child(anchored_menu);
         Some(deferred(layer).with_priority(1).into_any_element())
     }
 
@@ -504,6 +527,9 @@ impl MailApp {
             ContextTarget::ForwardButton => {
                 m.item("Forward", self.hint(Cmd::Forward), A::Forward);
                 m.item("Forward as attachment", self.hint(Cmd::ForwardAsAttachment), A::ForwardAsAttachment);
+            }
+            ContextTarget::AppMenu => {
+                return build_app_menu(self.hint(Cmd::Settings), self.hint(Cmd::Quit));
             }
             ContextTarget::Attachment { .. } => {
                 m.item("Open", None, A::OpenAttachment);
@@ -793,6 +819,19 @@ impl MailApp {
                     self.set_status("Copied link");
                 }
             }
+            A::OpenSettings => {
+                self.open_settings(cx);
+            }
+            A::OpenKeyboardShortcuts => {
+                self.settings_tab = SettingsTab::Shortcuts;
+                self.open_settings(cx);
+            }
+            A::OpenAbout => {
+                self.open_about(cx);
+            }
+            A::Quit => {
+                self.run_command(Cmd::Quit, cx);
+            }
         }
         cx.notify();
     }
@@ -1055,5 +1094,27 @@ mod tests {
         let (items, actions) = m.finish();
         assert!(!items[0].is_selectable());
         assert_eq!(actions[0], Some(ContextAction::Cut));
+    }
+
+    #[test]
+    fn app_menu_has_expected_items_and_hints() {
+        let (items, actions) = build_app_menu(Some("Ctrl+,".into()), Some("Ctrl+Q".into()));
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_ref()).collect();
+        assert_eq!(labels, vec!["Settings", "Keyboard Shortcuts", "", "About", "Quit"]);
+        assert!(items[2].separator);
+        assert_eq!(items[0].kbd.as_ref().map(AsRef::as_ref), Some("Ctrl+,"));
+        assert_eq!(items[1].kbd, None);
+        assert_eq!(items[3].kbd, None);
+        assert_eq!(items[4].kbd.as_ref().map(AsRef::as_ref), Some("Ctrl+Q"));
+        assert_eq!(
+            actions,
+            vec![
+                Some(ContextAction::OpenSettings),
+                Some(ContextAction::OpenKeyboardShortcuts),
+                None,
+                Some(ContextAction::OpenAbout),
+                Some(ContextAction::Quit),
+            ]
+        );
     }
 }

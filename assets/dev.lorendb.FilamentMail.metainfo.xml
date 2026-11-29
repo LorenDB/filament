@@ -5,7 +5,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>Filament Mail</name>
-  <summary>Keyboard-first desktop email client</summary>
+  <summary>A fast, native email client for Linux</summary>
   <developer id="dev.lorendb">
     <name>Loren Burkholder</name>
   </developer>
@@ -18,10 +18,10 @@
   <url type="vcs-browser">https://github.com/LorenDB/filamentmail</url>
   <url type="bugtracker">https://github.com/LorenDB/filamentmail/issues</url>
   <description>
-    <p>Filament Mail is a keyboard-first desktop email client. It syncs mail over IMAP, sends with SMTP, keeps a local SQLite copy for search, and stores account passwords in the system keyring.</p>
+    <p>Filament Mail is a fast, native email client for Linux. It syncs mail over IMAP, sends with SMTP, keeps a local SQLite copy for search, and stores account passwords in the system keyring.</p>
     <p>Features:</p>
     <ul>
-      <li>Three-pane reading with keyboard triage, a command palette, and a dark and light theme</li>
+      <li>Three-pane reading with dark and light themes, customizable keyboard shortcuts, and a command palette</li>
       <li>Compose, reply, and open links in your browser</li>
       <li>HTML mail rendered in the app, with remote images blocked until you allow them</li>
       <li>Attachments saved into the app's own Downloads folder</li>

@@ -2,7 +2,7 @@
 Type=Application
 Name=Filament Mail
 GenericName=Email Client
-Comment=Keyboard-first desktop email client
+Comment=A fast, native email client for Linux
 Exec=filament-app
 Icon=dev.lorendb.FilamentMail
 Terminal=false

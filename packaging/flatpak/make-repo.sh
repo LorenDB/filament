@@ -114,7 +114,7 @@ cp "$root/assets/icons/filamentmail.svg" "$out_dir/${app_id}.svg"
 [Flatpak Ref]
 Version=1
 Title=Filament Mail
-Comment=Keyboard-first desktop email client
+Comment=A fast, native email client for Linux
 Name=${app_id}
 Branch=${branch}
 Url=${repo_url}

@@ -1,6 +1,6 @@
 # Filament Mail
 
-A keyboard-first Linux desktop email client written in Rust with GPUI. It syncs over IMAP, sends over SMTP, keeps a local SQLite copy for search, and renders HTML mail natively without embedding a browser engine.
+A fast, native email client for Linux written in Rust with GPUI. It syncs over IMAP, sends over SMTP, keeps a local SQLite copy for search, and renders HTML mail natively without embedding a browser engine.
 
 ![Filament Mail running in demo mode with a sample inbox](assets/screenshot.png)
 
@@ -9,13 +9,13 @@ A keyboard-first Linux desktop email client written in Rust with GPUI. It syncs 
 ## Features
 
 - **Native HTML rendering, no WebKit or Chromium.** HTML emails are laid out and rasterized off the UI thread using [Blitz](https://github.com/DioxusLabs/blitz). Remote images are blocked by default until you allow them on a message; inline `cid:` and `data:` images still display.
-- **Dark-mode adaptation for light emails.** Light-background HTML templates are automatically adapted to the dark reading pane while preserving contrast, with a one-click toggle to view original colors or switch to plain text (`v`).
+- **Dark-mode adaptation for light emails.** Light-background HTML templates are automatically adapted to the dark reading pane while preserving contrast, with a one-click toggle to view original colors or switch to plain text.
 - **IMAP, SMTP, and push updates.** Works with standard IMAP/SMTP servers as well as personal Gmail and Outlook (OAuth2). Each account keeps an IMAP `IDLE` connection on `INBOX` so new mail arrives without manual polling, and scrolling past cached threads loads older mail from the server.
 - **Local and server search.** Messages are indexed locally in SQLite with FTS5 for instant filtering; queries also search the IMAP server for older mail that isn't cached yet.
-- **Keyboard-driven triage.** Navigate, archive, delete, flag, mark unread, filter, search, and open the command palette (`Ctrl+K`) from the keyboard. Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or removed, and single-key shortcuts can be turned off entirely.
+- **Keyboard shortcuts and command palette.** Standard shortcuts (`Ctrl+N`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+F`, `F5`, `Delete`) and a command palette (`Ctrl+K`) are built in. Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or cleared in Settings, including optional single-key triage shortcuts.
 - **System keyring storage.** Account passwords and OAuth2 refresh tokens are stored in your desktop keyring (Secret Service / KWallet), never in plaintext config files.
 - **Thread view and composer.** Groups replies by standard `Message-ID` / `In-Reply-To` / `References` headers, collapses read messages in a thread, and supports inline quick reply, reply all, forward, forward as attachment, file attachments, and plain-text or Markdown-to-HTML composition.
-- **Themes and layout.** Includes dark and light themes (`Ctrl+T`), comfortable or compact thread-list density, right-click context menus, and saved window geometry.
+- **Themes and layout.** Includes dark and light themes, comfortable or compact thread-list density, right-click context menus, and saved window geometry.
 - **Background mode (Linux desktop).** New-mail notifications (click one to open the conversation), plus optional **Close to tray**, **Start in tray**, and **Start at login** in **Settings → Sync**. With the window closed, the app keeps its `IDLE` connections and keeps notifying; launching it again, or clicking the tray icon, reopens the window. The tray icon uses StatusNotifierItem (KDE Plasma; GNOME needs the AppIndicator extension), and inside Flatpak, starting at login goes through the Background portal.
 
 ## Installing and Running
@@ -118,7 +118,7 @@ On first launch without configured accounts, tap **Try Sample Inbox** on the wel
 
 ## Connecting an Account
 
-On first launch (or anytime via `a` or **Settings → Accounts**), choose your account type:
+On first launch (or anytime from **Settings → Accounts**), choose your account type:
 
 ### IMAP / SMTP
 
@@ -161,30 +161,21 @@ Inside Flatpak, config, cache, state, and downloaded attachments stay inside `~/
 
 | Key | Action |
 |---|---|
-| `j` / `Down` | Next conversation |
-| `k` / `Up` | Previous conversation |
-| `e` | Archive conversation |
-| `#` / `Delete` | Move to Trash (asks before permanently deleting from Trash) |
-| `s` | Toggle flagged |
-| `u` | Toggle read / unread |
-| `r` | Focus quick reply |
-| `Shift+A` | Reply all |
-| `f` / `Shift+F` | Forward / forward as attachment |
-| `c` | Compose new message |
-| `a` | Add mail account |
-| `v` | Toggle HTML / plain text view |
-| `/` | Focus search |
-| `1` / `2` / `3` | Filter: all / unread / flagged |
-| `Shift+R` | Sync all accounts |
+| `Down` / `Up` | Next / previous conversation |
+| `Ctrl+N` | Compose new message |
+| `Ctrl+R` | Focus quick reply |
+| `Ctrl+Shift+R` | Reply all |
+| `Delete` | Move to Trash (asks before permanently deleting from Trash) |
+| `Ctrl+F` | Focus search |
+| `F5` | Sync all accounts |
 | `Ctrl+K` | Open command palette |
 | `Ctrl+,` | Open settings |
-| `Ctrl+T` | Toggle dark / light theme |
 | `Ctrl+W` | Close dialog or conversation |
 | `Ctrl+Q` | Quit (also when closing to the tray) |
 | `Ctrl+Enter` | Send active reply or compose draft |
 | `Esc` | Close overlay, leave input, or deselect conversation (asks before discarding an edited draft) |
 
-Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or cleared in **Settings → Shortcuts**. List shortcuts only trigger when no dialog is open and no text field is focused. If you prefer not to have bare-key shortcuts, turn off **Single-key shortcuts** in Settings — `Ctrl` combinations, arrow keys, and `Delete` keep working.
+Every shortcut except `Esc` and `Ctrl+Enter` can be rebound, added, or cleared in **Settings → Shortcuts** (including optional single-key shortcuts such as `j`/`k`, `e` to archive, `s` to flag, or `u` to toggle unread). List shortcuts only trigger when no dialog is open and no text field is focused. If you add bare-key bindings and later want to disable them without clearing them, turn off **Single-key shortcuts** in Settings — `Ctrl` combinations, function keys, arrow keys, and `Delete` keep working.
 
 Shortcut overrides are saved in `config.toml`:
 
@@ -192,8 +183,8 @@ Shortcut overrides are saved in `config.toml`:
 single_key_shortcuts = true
 
 [shortcuts]
-archive = ["e", "y"]   # replaces default keys
-delete = []            # disables shortcut
+archive = ["e", "y"]   # binds keys for an unbound action
+delete = []            # disables a default shortcut
 ```
 
 ## Bug Reports and Debugging

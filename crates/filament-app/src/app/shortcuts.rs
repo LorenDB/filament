@@ -148,26 +148,26 @@ impl Command {
         match self {
             Self::CommandPalette => &["ctrl-k"],
             Self::Settings => &["ctrl-,"],
-            Self::ToggleTheme => &["ctrl-t"],
+            Self::ToggleTheme => &[],
             Self::Close => &["ctrl-w"],
-            Self::NextThread => &["j", "down"],
-            Self::PreviousThread => &["k", "up"],
-            Self::Reply => &["r"],
-            Self::ReplyAll => &["shift-a"],
-            Self::Forward => &["f"],
-            Self::ForwardAsAttachment => &["shift-f"],
-            Self::Compose => &["c"],
-            Self::Archive => &["e"],
-            Self::Delete => &["#", "delete"],
-            Self::ToggleFlag => &["s"],
-            Self::ToggleUnread => &["u"],
-            Self::Search => &["/"],
-            Self::Sync => &["shift-r"],
-            Self::ToggleHtml => &["v"],
-            Self::AddAccount => &["a"],
-            Self::FilterAll => &["1"],
-            Self::FilterUnread => &["2"],
-            Self::FilterFlagged => &["3"],
+            Self::NextThread => &["down"],
+            Self::PreviousThread => &["up"],
+            Self::Reply => &["ctrl-r"],
+            Self::ReplyAll => &["ctrl-shift-r"],
+            Self::Forward => &[],
+            Self::ForwardAsAttachment => &[],
+            Self::Compose => &["ctrl-n"],
+            Self::Archive => &[],
+            Self::Delete => &["delete"],
+            Self::ToggleFlag => &[],
+            Self::ToggleUnread => &[],
+            Self::Search => &["ctrl-f"],
+            Self::Sync => &["f5"],
+            Self::ToggleHtml => &[],
+            Self::AddAccount => &[],
+            Self::FilterAll => &[],
+            Self::FilterUnread => &[],
+            Self::FilterFlagged => &[],
             // Rarely needed: the message menu and command palette run it.
             Self::ExportBugReport => &[],
             Self::Quit => &["ctrl-q"],
@@ -505,15 +505,23 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         let mut seen = Vec::new();
         for cmd in Command::ALL {
-            assert!(
-                !map.bindings(cmd).is_empty() || cmd == Command::ExportBugReport,
-                "{cmd:?} has no default key"
-            );
             for b in map.bindings(cmd) {
+                assert!(!b.is_single_key(), "{cmd:?} has single-key default {}", b.unparse());
                 assert!(!seen.contains(b), "{} bound twice", b.unparse());
                 seen.push(b.clone());
             }
         }
+        assert_eq!(map.hint(Command::Compose), Some("Ctrl+N".into()));
+        assert_eq!(map.hint(Command::Reply), Some("Ctrl+R".into()));
+        assert_eq!(map.hint(Command::ReplyAll), Some("Ctrl+Shift+R".into()));
+        assert_eq!(map.hint(Command::Search), Some("Ctrl+F".into()));
+        assert_eq!(map.hint(Command::Sync), Some("F5".into()));
+        assert_eq!(map.hint(Command::Delete), Some("Delete".into()));
+        assert_eq!(map.hint(Command::CommandPalette), Some("Ctrl+K".into()));
+        assert!(map.bindings(Command::ToggleTheme).is_empty());
+        assert_eq!(map.lookup(&ks("t", None, ctrl()), Scope::Global, false), None);
+        assert_eq!(map.lookup(&ks("t", None, ctrl()), Scope::Global, true), None);
+
         let ids: std::collections::HashSet<_> = Command::ALL.iter().map(|c| c.id()).collect();
         assert_eq!(ids.len(), Command::ALL.len());
     }
@@ -596,12 +604,14 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.single_key_shortcuts = false;
         cfg.shortcuts.insert("toggle_theme".into(), vec!["t".into()]);
+        cfg.shortcuts.insert("archive".into(), vec!["e".into()]);
         let (map, _) = Keymap::from_config(&cfg);
-        assert_eq!(map.lookup(&plain("j"), Scope::List, false), None);
+        assert_eq!(map.lookup(&plain("e"), Scope::List, false), None);
         assert_eq!(
             map.lookup(&plain("down"), Scope::List, false),
             Some(Command::NextThread)
         );
+        assert_eq!(map.lookup(&plain("f5"), Scope::List, false), Some(Command::Sync));
         assert_eq!(map.lookup(&plain("delete"), Scope::List, false), Some(Command::Delete));
         assert_eq!(map.hint(Command::NextThread), Some("Down".into()));
         assert_eq!(map.lookup(&plain("t"), Scope::Global, false), None);
@@ -619,6 +629,7 @@ mod tests {
         );
         // List keys never match in the global scope.
         assert_eq!(map.lookup(&plain("e"), Scope::Global, false), None);
+        assert_eq!(map.lookup(&plain("e"), Scope::List, false), Some(Command::Archive));
     }
 
     #[test]
