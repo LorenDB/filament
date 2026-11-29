@@ -1,5 +1,6 @@
 pub mod braille;
 pub mod components;
+pub mod fonts;
 pub mod icons;
 pub mod input;
 pub mod menu;
@@ -13,18 +14,23 @@ pub use braille::{
 pub use components::{
     BUTTON_LINE_HEIGHT, ButtonVariant, NoticeKind, SPINNER_BOX_WIDTH, StatusKind, fl_button,
     fl_button_with_icon, fl_button_with_leading, fl_chip, fl_divider_h, fl_divider_v,
-    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_notice, fl_panel, fl_spinner,
-    fl_square_button, fl_status_square, fl_tooltip,
-    with_crop_brackets,
+    fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped,
+    fl_icon_button_untipped_hover, fl_kbd, fl_notice, fl_panel, fl_spinner, fl_square_button,
+    fl_status_square, fl_tooltip, with_crop_brackets,
 };
+pub use fonts::{BUNDLED_FONTS, register_bundled_fonts};
 pub use icons::{ICON_SIZE, Icon, fl_icon};
 pub use input::{InputKeyOutcome, TextBuffer, canonical_key};
 pub use menu::{
     MENU_MIN_WIDTH, MenuItem, fl_menu, menu_first_selectable, menu_last_selectable, menu_step,
 };
 pub use scrollbar::{
-    SCROLLBAR_SIZE, clamped_scroll_offset, fl_scrollbar, fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, scrollbar_geoms, sticky_header_translate,
-    thumb_metrics,
+    SCROLLBAR_SIZE, clamped_scroll_offset, fl_scrollbar, fl_yscroll, fl_yscroll_max,
+    fl_yscroll_overlay, scrollbar_geoms, sticky_header_translate, thumb_metrics,
 };
 pub use selectable::SelectableText;
-pub use tokens::{FilamentTheme, ThemeMode};
+pub use tokens::{
+    DEFAULT_ZOOM_PERCENT, FONT_MONO, FONT_SANS, FilamentTheme, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT,
+    clamp_zoom_percent,
+};

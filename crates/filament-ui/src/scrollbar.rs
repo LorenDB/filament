@@ -9,9 +9,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Axis, Bounds, DispatchPhase, Div, ElementId, Hitbox, HitboxBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Size, Stateful,
-    canvas, div, fill, point, px, size,
+    Axis, BorderStyle, Bounds, Corners, DispatchPhase, Div, Edges, ElementId, Hitbox,
+    HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, Size, Stateful, canvas, div, point, px, quad, size,
 };
 
 use crate::tokens::FilamentTheme;
@@ -259,9 +259,10 @@ pub fn fl_scrollbar(
     let handle_for_layout = handle.clone();
     let handle_for_input = handle.clone();
     let id = id.into();
-    let track_color = theme.line;
-    let thumb_color = theme.line2;
-    let hot_color = theme.ink;
+            let track_color = gpui::transparent_black();
+            let _ = theme.line;
+            let thumb_color = theme.line2.opacity(0.65);
+            let hot_color = theme.ink.opacity(0.85);
 
     canvas(
         move |_bounds, window, cx| {
@@ -302,10 +303,17 @@ pub fn fl_scrollbar(
             for hit in &hits {
                 let hot = dragging == Some(hit.axis) || hit.thumb.contains(&mouse);
                 any_hot |= hit.thumb.contains(&mouse);
-                window.paint_quad(fill(hit.track, track_color));
-                window.paint_quad(fill(
+                if !track_color.is_transparent() {
+                    window.paint_quad(gpui::fill(hit.track, track_color));
+                }
+                let radius = (hit.thumb.size.width.min(hit.thumb.size.height) * 0.5).max(px(2.0));
+                window.paint_quad(quad(
                     hit.thumb,
+                    Corners::all(radius),
                     if hot { hot_color } else { thumb_color },
+                    Edges::default(),
+                    gpui::transparent_black(),
+                    BorderStyle::default(),
                 ));
             }
             drag.borrow_mut().painted_hot = any_hot;

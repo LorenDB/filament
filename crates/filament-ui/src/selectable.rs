@@ -1,4 +1,4 @@
-use crate::tokens::FONT_MONO;
+use crate::tokens::{FONT_MONO, FONT_SANS};
 use gpui::{
     Context, CursorStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
@@ -186,9 +186,11 @@ impl Render for SelectableText {
         if self.bold {
             container = container.font_weight(FontWeight::SEMIBOLD);
         }
-        if self.monospace {
-            container = container.font_family(FONT_MONO);
-        }
+        container = container.font_family(if self.monospace {
+            FONT_MONO
+        } else {
+            FONT_SANS
+        });
 
         container
     }

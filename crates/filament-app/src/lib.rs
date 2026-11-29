@@ -29,6 +29,7 @@ pub fn run_desktop(demo_mode: bool) {
         }
     };
     Application::new().run(move |cx: &mut App| {
+        let _ = filament_ui::register_bundled_fonts(cx);
         let app = cx.new(|cx| MailApp::new(cx, demo_mode));
         let settings = app.read(cx).background_settings();
         desktop::start(
@@ -74,6 +75,7 @@ pub(crate) fn open_main_window(cx: &mut App, app: Entity<MailApp>) -> Option<Win
 #[cfg(target_os = "android")]
 pub(crate) fn run_android(demo_mode: bool) {
     Application::new().run(move |cx: &mut App| {
+        let _ = filament_ui::register_bundled_fonts(cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: None,

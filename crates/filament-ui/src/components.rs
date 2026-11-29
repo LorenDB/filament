@@ -1,8 +1,11 @@
-use crate::icons::{ICON_SIZE, Icon, fl_icon};
-use crate::tokens::{BRACKET_LEN, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
+use crate::icons::{ICON_SIZE, Icon, fl_icon, paint_icon};
+use crate::tokens::{
+    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_4,
+    SPACE_8, SPACE_12, SPACE_16,
+};
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Div, Hsla, Pixels, Render, SharedString, Stateful,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    AnyElement, AnyView, App, Bounds, Context, Div, HitboxBehavior, Hsla, Pixels, Render,
+    SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 /// Line height of a button label. Leading elements (icons, the Braille spinner) use the
@@ -18,6 +21,7 @@ pub enum ButtonVariant {
     Secondary,
     Primary,
     Signal,
+    Danger,
     Ghost,
 }
 
@@ -25,6 +29,7 @@ pub enum ButtonVariant {
 pub enum StatusKind {
     Idle,
     Active,
+    Warning,
     Error,
 }
 
@@ -34,8 +39,8 @@ pub enum NoticeKind {
     Error,
 }
 
-/// Adds Filament's 10px x 1px crop-mark corner brackets to a panel, just inside its border.
-/// Resting brackets are `line2`; focused brackets are `sig`; hovered brackets are `ink`.
+/// Adds Filament's 10px x 1px crop-mark corner brackets to a panel, inset just inside
+/// its rounded border. Resting brackets are `line2`; focused brackets are `sig`.
 ///
 /// The arms are painted from one canvas's bounds rather than laid out as eight
 /// `bottom: 0` / `right: 0` children. GPUI rounds a child's position relative to its
@@ -47,7 +52,15 @@ pub fn with_crop_brackets(panel: Div, bracket_color: Hsla) -> Div {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for arm in crop_bracket_arms(bounds) {
+                let inset = px(5.0);
+                let inner = Bounds::new(
+                    point(bounds.origin.x + inset, bounds.origin.y + inset),
+                    size(
+                        (bounds.size.width - inset * 2.0).max(px(0.0)),
+                        (bounds.size.height - inset * 2.0).max(px(0.0)),
+                    ),
+                );
+                for arm in crop_bracket_arms(inner) {
                     window.paint_quad(fill(arm, bracket_color));
                 }
             },
@@ -57,7 +70,7 @@ pub fn with_crop_brackets(panel: Div, bracket_color: Hsla) -> Div {
     )
 }
 
-/// The eight arms of the corner brackets inside `b` (the panel's padding box).
+/// The eight arms of the corner brackets inside `b`.
 fn crop_bracket_arms(b: Bounds<Pixels>) -> [Bounds<Pixels>; 8] {
     let arm = px(BRACKET_LEN).min(b.size.width).min(b.size.height);
     let t = px(1.0);
@@ -75,9 +88,14 @@ fn crop_bracket_arms(b: Bounds<Pixels>) -> [Bounds<Pixels>; 8] {
     ]
 }
 
-/// Basic Filament Panel (`surf` fill, 1px `line` border, `radius-0`, optional crop-mark brackets).
+/// Basic Filament Panel (`surf` fill, 1px `line` border, soft corner radius, optional crop-mark brackets).
 pub fn fl_panel(theme: &FilamentTheme, brackets: bool, focused: bool) -> Div {
-    let base = div().bg(theme.surf).border_1().border_color(theme.line);
+    let radius = if brackets { RADIUS_MD } else { RADIUS_LG };
+    let base = div()
+        .bg(theme.surf)
+        .border_1()
+        .border_color(theme.line)
+        .rounded(px(radius));
     if brackets {
         let bracket_color = if focused { theme.sig } else { theme.line2 };
         with_crop_brackets(base, bracket_color)
@@ -93,9 +111,10 @@ pub fn fl_kbd(key: impl Into<SharedString>, theme: &FilamentTheme) -> Div {
         .bg(theme.surf)
         .border_1()
         .border_color(theme.line)
+        .rounded(px(RADIUS_SM))
         .text_color(theme.mute)
-        .text_size(px(12.0))
-        .line_height(px(14.0))
+        .text_size(theme.sz(12.0))
+        .line_height(theme.sz(14.0))
         .child(key.into())
 }
 
@@ -105,16 +124,23 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .h(px(24.0))
+        .h(theme.sp(24.0))
         .px(px(SPACE_8))
-        .border_1()
-        .border_color(theme.line)
+        .bg(theme.surf2)
+        .rounded(px(RADIUS_SM))
         .text_color(theme.mute)
-        .text_size(px(12.0))
+        .text_size(theme.sz(12.0))
         .whitespace_nowrap();
 
     if live {
-        chip = chip.child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).bg(theme.ink));
+        chip = chip.child(
+            div()
+                .flex_shrink_0()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(theme.ink),
+        );
     }
 
     chip.child(label.into())
@@ -125,10 +151,12 @@ pub fn fl_status_square(kind: StatusKind, theme: &FilamentTheme) -> Div {
         StatusKind::Idle => div()
             .w(px(MARK))
             .h(px(MARK))
+            .rounded_full()
             .border_1()
             .border_color(theme.line2),
-        StatusKind::Active => div().w(px(MARK)).h(px(MARK)).bg(theme.ink),
-        StatusKind::Error => div().w(px(MARK)).h(px(MARK)).bg(theme.sig),
+        StatusKind::Active => div().w(px(MARK)).h(px(MARK)).rounded_full().bg(theme.ink),
+        StatusKind::Warning => div().w(px(MARK)).h(px(MARK)).rounded_full().bg(theme.warn),
+        StatusKind::Error => div().w(px(MARK)).h(px(MARK)).rounded_full().bg(theme.danger),
     }
 }
 
@@ -154,10 +182,10 @@ pub fn fl_spinner(frame: usize, line_height: f32, theme: &FilamentTheme) -> Div 
 }
 
 /// (fill, text, border, hover fill, hover border) for a button variant.
-///
-/// Outlined buttons rest on `line` and step up to `line2` on hover, the same gray as
-/// inputs and panels, so a row of buttons never flashes an `ink` outline.
-fn button_variant_colors(variant: ButtonVariant, theme: &FilamentTheme) -> (Hsla, Hsla, Hsla, Hsla, Hsla) {
+fn button_variant_colors(
+    variant: ButtonVariant,
+    theme: &FilamentTheme,
+) -> (Hsla, Hsla, Hsla, Hsla, Hsla) {
     match variant {
         ButtonVariant::Secondary => (
             gpui::transparent_black(),
@@ -180,12 +208,19 @@ fn button_variant_colors(variant: ButtonVariant, theme: &FilamentTheme) -> (Hsla
             theme.sig.opacity(0.88),
             theme.sig,
         ),
+        ButtonVariant::Danger => (
+            theme.danger_fill,
+            theme.on_danger,
+            theme.danger_fill,
+            theme.danger_fill.opacity(0.88),
+            theme.danger_fill,
+        ),
         ButtonVariant::Ghost => (
             gpui::transparent_black(),
             theme.mute,
             gpui::transparent_black(),
             theme.hover,
-            theme.line,
+            gpui::transparent_black(),
         ),
     }
 }
@@ -202,6 +237,7 @@ struct FlTooltip {
 impl Render for FlTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let mut tip = div()
+            .font_family(FONT_SANS)
             .flex()
             .flex_row()
             .items_center()
@@ -211,9 +247,10 @@ impl Render for FlTooltip {
             .bg(self.theme.surf)
             .border_1()
             .border_color(self.theme.line)
+            .rounded(px(RADIUS_MD))
             .text_color(self.theme.ink)
-            .text_size(px(12.0))
-            .line_height(px(16.0))
+            .text_size(self.theme.sz(12.0))
+            .line_height(self.theme.sz(16.0))
             // Short labels stay on one line; a long message wraps instead of
             // running off the window.
             .child(div().max_w(px(TOOLTIP_MAX_W)).child(self.label.clone()));
@@ -263,7 +300,7 @@ pub fn fl_button_with_icon(
     let (_, fg, _, _, _) = button_variant_colors(variant, theme);
     fl_button_with_leading(
         id,
-        Some(fl_icon(icon, ICON_SIZE, fg)),
+        Some(fl_icon(icon, theme.sf(ICON_SIZE), fg)),
         label,
         kbd_hint,
         variant,
@@ -296,7 +333,94 @@ pub fn fl_icon_button_untipped(
 ) -> Stateful<Div> {
     let (_, fg, _, _, _) = button_variant_colors(variant, theme);
     let color = icon_color.unwrap_or(fg);
-    fl_square_button(id, fl_icon(icon, ICON_SIZE, color), variant, theme).text_color(color)
+    fl_square_button(id, fl_icon(icon, theme.sf(ICON_SIZE), color), variant, theme)
+        .text_color(color)
+}
+
+/// Square icon-only button whose icon and hover fill change color on pointer hover
+/// (e.g. neutral Delete at rest that turns red on hover), with a tooltip.
+#[allow(clippy::too_many_arguments)]
+pub fn fl_icon_button_hover(
+    id: impl Into<gpui::ElementId>,
+    icon: Icon,
+    tooltip_label: impl Into<SharedString>,
+    tooltip_kbd: Option<SharedString>,
+    variant: ButtonVariant,
+    rest_color: Option<Hsla>,
+    hover_color: Hsla,
+    hover_bg: Option<Hsla>,
+    hover_border: Option<Hsla>,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    fl_icon_button_untipped_hover(
+        id,
+        icon,
+        variant,
+        rest_color,
+        hover_color,
+        hover_bg,
+        hover_border,
+        theme,
+    )
+    .tooltip(fl_tooltip(tooltip_label, tooltip_kbd, theme))
+}
+
+/// `fl_icon_button_hover` without a tooltip (for mobile/custom callers).
+#[allow(clippy::too_many_arguments)]
+pub fn fl_icon_button_untipped_hover(
+    id: impl Into<gpui::ElementId>,
+    icon: Icon,
+    variant: ButtonVariant,
+    rest_color: Option<Hsla>,
+    hover_color: Hsla,
+    hover_bg: Option<Hsla>,
+    hover_border: Option<Hsla>,
+    theme: &FilamentTheme,
+) -> Stateful<Div> {
+    let (bg, fg, border, default_hover_bg, default_hover_border) =
+        button_variant_colors(variant, theme);
+    let rest = rest_color.unwrap_or(fg);
+    let h_bg = hover_bg.unwrap_or(default_hover_bg);
+    let h_border = hover_border.unwrap_or(default_hover_border);
+    let icon_sz = theme.sf(ICON_SIZE);
+
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(theme.sp(32.0))
+        .h(theme.sp(32.0))
+        .bg(bg)
+        .text_color(rest)
+        .border_1()
+        .border_color(border)
+        .rounded(px(RADIUS_SM))
+        .cursor_pointer()
+        .hover(move |s| s.bg(h_bg).border_color(h_border))
+        .child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
+                    let color = if hitbox.is_hovered(window) {
+                        hover_color
+                    } else {
+                        rest
+                    };
+                    let icon_bounds = Bounds::new(
+                        point(
+                            bounds.origin.x + (bounds.size.width - px(icon_sz)) * 0.5,
+                            bounds.origin.y + (bounds.size.height - px(icon_sz)) * 0.5,
+                        ),
+                        size(px(icon_sz), px(icon_sz)),
+                    );
+                    paint_icon(icon, icon_bounds, color, window);
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// 32px square button around any glyph (an icon, or a spinner while busy), without
@@ -315,12 +439,13 @@ pub fn fl_square_button(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .w(px(32.0))
-        .h(px(32.0))
+        .w(theme.sp(32.0))
+        .h(theme.sp(32.0))
         .bg(bg)
         .text_color(fg)
         .border_1()
         .border_color(border)
+        .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .child(glyph)
@@ -345,14 +470,15 @@ pub fn fl_button_with_leading(
         .items_center()
         .justify_center()
         .gap(px(SPACE_8))
-        .h(px(32.0))
+        .h(theme.sp(32.0))
         .px(px(SPACE_12))
         .bg(bg)
         .text_color(fg)
         .border_1()
         .border_color(border)
-        .text_size(px(13.0))
-        .line_height(px(BUTTON_LINE_HEIGHT))
+        .rounded(px(RADIUS_SM))
+        .text_size(theme.sz(13.0))
+        .line_height(theme.sz(BUTTON_LINE_HEIGHT))
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
@@ -363,11 +489,13 @@ pub fn fl_button_with_leading(
     if let Some(hint) = kbd_hint {
         let hint_border = match variant {
             ButtonVariant::Signal => theme.on_sig.opacity(0.45),
+            ButtonVariant::Danger => theme.on_danger.opacity(0.45),
             ButtonVariant::Primary => theme.bg.opacity(0.45),
             _ => theme.line,
         };
         let hint_fg = match variant {
             ButtonVariant::Signal => theme.on_sig,
+            ButtonVariant::Danger => theme.on_danger,
             ButtonVariant::Primary => theme.bg,
             _ => theme.mute,
         };
@@ -377,9 +505,10 @@ pub fn fl_button_with_leading(
                 .py(px(1.0))
                 .border_1()
                 .border_color(hint_border)
+                .rounded(px(RADIUS_SM))
                 .text_color(hint_fg)
-                .text_size(px(11.0))
-                .line_height(px(13.0))
+                .text_size(theme.sz(11.0))
+                .line_height(theme.sz(13.0))
                 .child(hint),
         );
     }
@@ -396,11 +525,11 @@ pub fn fl_notice(
 ) -> Div {
     let mark_color = match kind {
         NoticeKind::Info => theme.ink,
-        NoticeKind::Error => theme.sig,
+        NoticeKind::Error => theme.danger,
     };
     let border_color = match kind {
         NoticeKind::Info => theme.line,
-        NoticeKind::Error => theme.sig,
+        NoticeKind::Error => theme.danger.opacity(0.6),
     };
 
     let mut row = div()
@@ -414,6 +543,7 @@ pub fn fl_notice(
         .bg(theme.surf)
         .border_1()
         .border_color(border_color)
+        .rounded(px(RADIUS_MD))
         .child(
             div()
                 .flex()
@@ -422,7 +552,14 @@ pub fn fl_notice(
                 .gap(px(SPACE_12))
                 .flex_1()
                 .min_w_0()
-                .child(div().w(px(MARK)).h(px(MARK)).bg(mark_color).flex_shrink_0())
+                .child(
+                    div()
+                        .w(px(MARK))
+                        .h(px(MARK))
+                        .rounded_full()
+                        .bg(mark_color)
+                        .flex_shrink_0(),
+                )
                 .child(
                     div()
                         .flex()
@@ -432,14 +569,14 @@ pub fn fl_notice(
                         .child(
                             div()
                                 .text_color(theme.ink)
-                                .text_size(px(13.0))
+                                .text_size(theme.sz(13.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(title.into()),
                         )
                         .child(
                             div()
                                 .text_color(theme.mute)
-                                .text_size(px(13.0))
+                                .text_size(theme.sz(13.0))
                                 .child(detail.into()),
                         ),
                 ),

@@ -8,7 +8,9 @@
 //! feeds keyboard input through [`menu_step`] / [`menu_first_selectable`] /
 //! [`menu_last_selectable`], and reacts to the `on_select` / `on_highlight` callbacks.
 
-use crate::tokens::{CONTROL_MD, FilamentTheme, SPACE_4, SPACE_12, SPACE_16};
+use crate::tokens::{
+    CONTROL_MD, FilamentTheme, RADIUS_MD, RADIUS_SM, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
+};
 use gpui::{
     App, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px,
 };
@@ -58,7 +60,7 @@ impl MenuItem {
         self
     }
 
-    /// Destructive action (delete, revoke): drawn in `sig`.
+    /// Destructive action (delete, revoke): drawn in `danger` red.
     pub fn danger(mut self) -> Self {
         self.danger = true;
         self
@@ -117,19 +119,27 @@ pub fn fl_menu(
 
     let mut panel = div()
         .id(id)
-        .min_w(px(MENU_MIN_WIDTH))
-        .py(px(SPACE_4))
+        .min_w(theme.sp(MENU_MIN_WIDTH))
+        .p(px(SPACE_4))
         .flex()
         .flex_col()
+        .gap(px(1.0))
         .bg(theme.surf)
         .border_1()
         .border_color(theme.line)
+        .rounded(px(RADIUS_MD))
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
 
     for (idx, item) in items.iter().enumerate() {
         if item.separator {
-            panel = panel.child(div().my(px(SPACE_4)).h(px(1.0)).w_full().bg(theme.line));
+            panel = panel.child(
+                div()
+                    .my(px(SPACE_4))
+                    .mx(px(SPACE_8))
+                    .h(px(1.0))
+                    .bg(theme.line.opacity(0.6)),
+            );
             continue;
         }
 
@@ -137,41 +147,34 @@ pub fn fl_menu(
         let fg = if item.disabled {
             theme.mute
         } else if item.danger {
-            theme.sig
+            theme.danger
         } else {
             theme.ink
         };
 
         let mut row = div()
             .id(("menu-item", idx))
-            .h(px(CONTROL_MD))
-            .pr(px(SPACE_12))
+            .h(theme.sp(CONTROL_MD))
+            .px(px(SPACE_12))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(SPACE_16))
-            .text_size(px(14.0))
-            .line_height(px(20.0))
+            .rounded(px(RADIUS_SM))
+            .text_size(theme.sz(14.0))
+            .line_height(theme.sz(20.0))
             .font_weight(FontWeight::NORMAL)
             .text_color(fg)
             .whitespace_nowrap()
-            .when(is_highlighted, |row| row.bg(theme.surf2))
-            .child(
-                div()
-                    .h_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(SPACE_12 - 1.0))
-                    // 1px ink inset on the highlighted row.
-                    .child(div().w(px(1.0)).h_full().bg(if is_highlighted {
-                        theme.ink
-                    } else {
-                        gpui::transparent_black()
-                    }))
-                    .child(item.label.clone()),
-            );
+            .when(is_highlighted, |row| {
+                row.bg(if item.danger {
+                    theme.danger.opacity(0.12)
+                } else {
+                    theme.hover
+                })
+            })
+            .child(item.label.clone());
 
         if let Some(kbd) = &item.kbd {
             row = row.child(
@@ -180,9 +183,10 @@ pub fn fl_menu(
                     .py(px(1.0))
                     .border_1()
                     .border_color(theme.line)
+                    .rounded(px(RADIUS_SM))
                     .text_color(theme.mute)
-                    .text_size(px(12.0))
-                    .line_height(px(14.0))
+                    .text_size(theme.sz(12.0))
+                    .line_height(theme.sz(14.0))
                     .child(kbd.clone()),
             );
         }

@@ -893,6 +893,8 @@ impl TextBuffer {
         theme: &FilamentTheme,
         scroll: Option<ScrollHandle>,
     ) -> Stateful<Div> {
+        let font_size = theme.sf(font_size);
+        let line_height = theme.sf(line_height);
         self.display_masked.set(masked);
         self.layout_ready.set(false);
         if self.text.is_empty() && !focused {

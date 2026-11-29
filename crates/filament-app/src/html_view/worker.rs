@@ -98,6 +98,7 @@ pub enum Cmd {
         id: ViewId,
         width: f32,
         scale: f32,
+        zoom: f32,
         visible: Option<(f32, f32)>,
     },
     Pointer {
@@ -255,10 +256,11 @@ fn handle_cmd(docs: &mut HashMap<ViewId, DocSlot>, cmd: Cmd, self_tx: &flume::Se
             id,
             width,
             scale,
+            zoom,
             visible,
         } => {
             if let Some(d) = docs.get_mut(&id) {
-                d.want = Some((width.max(1.0), scale.max(0.1)));
+                d.want = Some((width.max(1.0), scale.max(0.1), zoom.clamp(0.5, 3.0)));
                 if visible.is_some() {
                     d.last_visible = visible;
                 }
@@ -317,6 +319,9 @@ fn document_fonts() -> FontContext {
                 system_fonts: true,
             });
             collection.register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT)), None);
+            for bytes in filament_ui::BUNDLED_FONTS {
+                collection.register_fonts(Blob::new(Arc::new(*bytes)), None);
+            }
             FontContext {
                 source_cache: SourceCache::new_shared(),
                 collection,
@@ -389,7 +394,7 @@ struct DocSlot {
     created: Instant,
     active: bool,
 
-    want: Option<(f32, f32)>,
+    want: Option<(f32, f32, f32)>,
     visible: Option<(f32, f32)>,
     last_visible: Option<(f32, f32)>,
 
@@ -529,10 +534,10 @@ impl DocSlot {
         if self.net.cancelled() {
             return false;
         }
-        let Some((width, scale)) = self.want else {
+        let Some((width, scale, zoom)) = self.want else {
             return false;
         };
-        let key = LayoutKey::new(width, scale);
+        let key = LayoutKey::new(width, scale, zoom);
         if self.key != Some(key) {
             if self.key.is_none() && !self.ready_for_first_layout(now) {
                 return false;
@@ -586,16 +591,20 @@ impl DocSlot {
     /// neither collapses nor clips.
     fn resolve_converged(&mut self, key: LayoutKey) -> f32 {
         let scale = key.scale();
+        let zoom = key.zoom();
+        let total_scale = scale * zoom;
         let scheme = color_scheme(&self.opts);
         let mut vh = self.viewport_h.max(MIN_VIEWPORT_H);
         let mut h = MIN_CONTENT_H;
         for _ in 0..3 {
-            self.doc.set_viewport(Viewport::new(
+            let mut vp = Viewport::new(
                 key.phys_w,
-                (vh * scale).ceil().max(1.0) as u32,
+                (vh * total_scale).ceil().max(1.0) as u32,
                 scale,
                 scheme,
-            ));
+            );
+            vp.set_zoom(zoom);
+            self.doc.set_viewport(vp);
             self.doc.resolve(0.0);
             h = self.measure();
             let target = h.max(MIN_VIEWPORT_H);
@@ -605,7 +614,7 @@ impl DocSlot {
             vh = target;
         }
         self.viewport_h = vh;
-        h
+        h * zoom
     }
 
     fn layout(&mut self, key: LayoutKey, now: Instant) {
@@ -706,10 +715,11 @@ impl DocSlot {
                 continue;
             };
             matched.insert(hit);
+            let zoom = self.key.map_or(1.0, LayoutKey::zoom);
             if let Some(rect) = self.doc.get_client_bounding_rect(id) {
                 damage = damage.union(Damage::Range(
-                    rect.y as f32 - 1.0,
-                    (rect.y + rect.height) as f32 + 1.0,
+                    rect.y as f32 * zoom - 1.0,
+                    ((rect.y + rect.height) as f32 * zoom) + 1.0,
                 ));
             }
         }
@@ -832,7 +842,7 @@ impl DocSlot {
     }
 
     fn raster(&mut self, key: LayoutKey, geom: TileGeom) -> Option<Arc<RenderImage>> {
-        let scale = key.scale();
+        let total_scale = key.scale() * key.zoom();
         if !matches!(&self.renderer, Some((w, _)) if *w == key.phys_w) {
             self.renderer = Some((key.phys_w, VelloCpuImageRenderer::new(key.phys_w, TILE_PX)));
         }
@@ -841,12 +851,12 @@ impl DocSlot {
         let doc = &mut self.doc;
         doc.set_viewport_scroll(blitz_dom::Point {
             x: 0.0,
-            y: geom.y_px as f64 / scale as f64,
+            y: geom.y_px as f64 / total_scale as f64,
         });
         let mut buf = Vec::new();
         renderer.render_to_vec(
             |scene| {
-                blitz_paint::paint_scene(scene, doc, scale as f64, key.phys_w, TILE_PX, 0, 0);
+                blitz_paint::paint_scene(scene, doc, total_scale as f64, key.phys_w, TILE_PX, 0, 0);
             },
             &mut buf,
         );
@@ -888,19 +898,22 @@ impl DocSlot {
     }
 
     fn pointer(&mut self, input: PointerInput, now: Instant) {
-        if self.key.is_none() {
+        let Some(key) = self.key else {
             return;
-        }
+        };
+        let zoom = key.zoom();
+        let x = input.x / zoom;
+        let y = input.y / zoom;
         let event = BlitzPointerEvent {
             id: BlitzPointerId::Mouse,
             is_primary: true,
             coords: PointerCoords {
-                page_x: input.x,
-                page_y: input.y,
+                page_x: x,
+                page_y: y,
                 screen_x: input.screen.0,
                 screen_y: input.screen.1,
-                client_x: input.x,
-                client_y: input.y,
+                client_x: x,
+                client_y: y,
             },
             button: input.button,
             buttons: input.buttons,
@@ -975,11 +988,10 @@ impl DocSlot {
     }
 
     fn context_menu(&mut self, x: f32, y: f32, position: Point<Pixels>) {
-        let link = if self.key.is_some() {
-            self.link_at(x, y)
-        } else {
-            None
-        };
+        let link = self.key.and_then(|key| {
+            let zoom = key.zoom();
+            self.link_at(x / zoom, y / zoom)
+        });
         let selection = self.doc.get_selected_text().filter(|s| !s.is_empty());
         self.send(ViewEvent::ContextMenu {
             position,

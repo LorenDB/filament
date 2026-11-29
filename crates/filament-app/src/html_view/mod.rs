@@ -74,7 +74,7 @@ impl HtmlPalette {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HtmlRenderOptions {
     pub palette: HtmlPalette,
     /// Run dark adaptation (only meaningful with a dark palette; skipped for
@@ -84,6 +84,8 @@ pub struct HtmlRenderOptions {
     pub allow_remote_images: bool,
     /// Load `cid:` parts from the local database.
     pub load_cid_parts: bool,
+    /// User text/UI zoom multiplier (`1.0` = 100%).
+    pub zoom: f32,
 }
 
 fn css_hex(c: [u8; 3]) -> String {
@@ -104,7 +106,7 @@ pub fn email_ua_css(p: &HtmlPalette) -> String {
         body {{
             margin: 0;
             padding: 0;
-            font-family: sans-serif;
+            font-family: "Geist", sans-serif;
             font-size: 14px;
             line-height: 1.5;
             overflow-wrap: break-word;
@@ -168,6 +170,14 @@ pub enum HtmlViewEvent {
 }
 
 /// UI-side tile store, shared with the canvas closures.
+#[derive(Clone, Copy)]
+struct SentViewport {
+    width: f32,
+    scale: f32,
+    zoom: f32,
+    visible: Option<(f32, f32)>,
+}
+
 struct TileStore {
     id: ViewId,
     tx: flume::Sender<Cmd>,
@@ -177,7 +187,7 @@ struct TileStore {
     /// Tiles of the previous layout, shown until replaced (e.g. while resizing).
     stale: Vec<TileImage>,
     bounds: Bounds<Pixels>,
-    sent_viewport: Option<(f32, f32, Option<(f32, f32)>)>,
+    sent_viewport: Option<SentViewport>,
     created: Instant,
     first_tile_logged: bool,
 }
@@ -187,13 +197,20 @@ impl TileStore {
         !self.tiles.is_empty() || !self.stale.is_empty()
     }
 
-    fn send_viewport(&mut self, width: f32, scale: f32, visible: Option<(f32, f32)>) {
+    fn send_viewport(
+        &mut self,
+        width: f32,
+        scale: f32,
+        zoom: f32,
+        visible: Option<(f32, f32)>,
+    ) {
         let changed = match self.sent_viewport {
             None => true,
-            Some((w, s, v)) => {
-                (w - width).abs() > 0.25
-                    || (s - scale).abs() > 0.001
-                    || match (v, visible) {
+            Some(prev) => {
+                (prev.width - width).abs() > 0.25
+                    || (prev.scale - scale).abs() > 0.001
+                    || (prev.zoom - zoom).abs() > 0.001
+                    || match (prev.visible, visible) {
                         (Some(a), Some(b)) => (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5,
                         (None, None) => false,
                         _ => true,
@@ -201,11 +218,17 @@ impl TileStore {
             }
         };
         if changed {
-            self.sent_viewport = Some((width, scale, visible));
+            self.sent_viewport = Some(SentViewport {
+                width,
+                scale,
+                zoom,
+                visible,
+            });
             let _ = self.tx.send(Cmd::Viewport {
                 id: self.id,
                 width,
                 scale,
+                zoom,
                 visible,
             });
         }
@@ -233,6 +256,7 @@ pub struct BlitzHtmlView {
     store: Rc<RefCell<TileStore>>,
     placeholder: SharedString,
     placeholder_color: Hsla,
+    zoom: f32,
     cursor_style: CursorStyle,
     dragging: bool,
     selected_text: Option<String>,
@@ -314,6 +338,7 @@ impl BlitzHtmlView {
         } else if placeholder.chars().count() > PLACEHOLDER_CHARS {
             placeholder = placeholder.chars().take(PLACEHOLDER_CHARS).collect::<String>() + "…";
         }
+        let zoom = opts.zoom.clamp(0.5, 3.0);
         let m = opts.palette.mute;
         let placeholder_color: Hsla = gpui::rgb(u32::from_be_bytes([0, m[0], m[1], m[2]])).into();
 
@@ -325,10 +350,20 @@ impl BlitzHtmlView {
             store,
             placeholder: placeholder.into(),
             placeholder_color,
+            zoom,
             cursor_style: CursorStyle::Arrow,
             dragging: false,
             selected_text: None,
             _events: events,
+        }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = zoom.clamp(0.5, 3.0);
+        if (self.zoom - zoom).abs() > 0.001 {
+            self.zoom = zoom;
+            self.store.borrow_mut().sent_viewport = None;
+            cx.notify();
         }
     }
 
@@ -506,6 +541,7 @@ impl Render for BlitzHtmlView {
         let prepaint_store = self.store.clone();
         let paint_store = self.store.clone();
 
+        let view_zoom = self.zoom;
         let surface = canvas(
             move |bounds, window, _cx| {
                 let mut store = prepaint_store.borrow_mut();
@@ -519,7 +555,12 @@ impl Render for BlitzHtmlView {
                     bottom = bottom.min(h);
                 }
                 let visible = (bottom > top.max(0.0)).then_some((top.max(0.0), bottom));
-                store.send_viewport(f32::from(bounds.size.width), window.scale_factor(), visible);
+                store.send_viewport(
+                    f32::from(bounds.size.width),
+                    window.scale_factor(),
+                    view_zoom,
+                    visible,
+                );
             },
             move |bounds, _, window, _cx| {
                 let store = paint_store.borrow();
@@ -627,8 +668,8 @@ impl Render for BlitzHtmlView {
             _ => root.child(
                 div()
                     .text_color(self.placeholder_color)
-                    .text_size(px(14.0))
-                    .line_height(px(21.0))
+                    .text_size(px(14.0 * self.zoom))
+                    .line_height(px(21.0 * self.zoom))
                     .child(self.placeholder.clone()),
             ),
         };

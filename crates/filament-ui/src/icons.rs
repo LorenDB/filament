@@ -1,9 +1,9 @@
-use gpui::{AnyElement, Hsla, PathBuilder, Pixels, canvas, point, prelude::*, px};
+use gpui::{AnyElement, Bounds, Hsla, PathBuilder, Pixels, canvas, point, prelude::*, px};
 
 /// Default logical size for button icons, matching `BUTTON_LINE_HEIGHT`.
 pub const ICON_SIZE: f32 = 15.0;
 
-/// Custom architectural vector icons designed for Filament's 0-radius, hairline-grid theme.
+/// Vector icons used throughout Filament Mail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Compose,
@@ -33,54 +33,52 @@ pub enum Icon {
     Search,
 }
 
-/// Renders a custom Filament vector icon on a `size x size` logical box using `PathBuilder`.
-pub fn fl_icon(icon: Icon, size: f32, color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let s = size / 16.0;
-            let x0 = bounds.origin.x;
-            let y0 = bounds.origin.y;
-            let pt = |x: f32, y: f32| point(x0 + px(x * s), y0 + px(y * s));
-            let stroke_w: Pixels = px((1.35 * s).max(1.0));
+/// Paints a Filament vector icon scaled to fit `bounds`.
+pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut gpui::Window) {
+    let size = f32::from(bounds.size.width.min(bounds.size.height));
+    let s = size / 16.0;
+    let x0 = bounds.origin.x + (bounds.size.width - px(size)) * 0.5;
+    let y0 = bounds.origin.y + (bounds.size.height - px(size)) * 0.5;
+    let pt = |x: f32, y: f32| point(x0 + px(x * s), y0 + px(y * s));
+    let stroke_w: Pixels = px((1.35 * s).max(1.0));
 
-            let paint_stroke = |window: &mut gpui::Window, pts: &[(f32, f32)], closed: bool| {
-                if pts.len() < 2 {
-                    return;
-                }
-                let mut b = PathBuilder::stroke(stroke_w);
-                b.move_to(pt(pts[0].0, pts[0].1));
-                for &(x, y) in &pts[1..] {
-                    b.line_to(pt(x, y));
-                }
-                if closed {
-                    b.close();
-                }
-                if let Ok(path) = b.build() {
-                    window.paint_path(path, color);
-                }
-            };
+    let paint_stroke = |window: &mut gpui::Window, pts: &[(f32, f32)], closed: bool| {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut b = PathBuilder::stroke(stroke_w);
+        b.move_to(pt(pts[0].0, pts[0].1));
+        for &(x, y) in &pts[1..] {
+            b.line_to(pt(x, y));
+        }
+        if closed {
+            b.close();
+        }
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color);
+        }
+    };
 
-            let paint_fill = |window: &mut gpui::Window, pts: &[(f32, f32)]| {
-                if pts.len() < 3 {
-                    return;
-                }
-                let mut b = PathBuilder::fill();
-                b.move_to(pt(pts[0].0, pts[0].1));
-                for &(x, y) in &pts[1..] {
-                    b.line_to(pt(x, y));
-                }
-                b.close();
-                if let Ok(path) = b.build() {
-                    window.paint_path(path, color);
-                }
-            };
+    let paint_fill = |window: &mut gpui::Window, pts: &[(f32, f32)]| {
+        if pts.len() < 3 {
+            return;
+        }
+        let mut b = PathBuilder::fill();
+        b.move_to(pt(pts[0].0, pts[0].1));
+        for &(x, y) in &pts[1..] {
+            b.line_to(pt(x, y));
+        }
+        b.close();
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color);
+        }
+    };
 
-            let paint_rect = |window: &mut gpui::Window, x: f32, y: f32, w: f32, h: f32| {
-                paint_fill(window, &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
-            };
+    let paint_rect = |window: &mut gpui::Window, x: f32, y: f32, w: f32, h: f32| {
+        paint_fill(window, &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
+    };
 
-            match icon {
+    match icon {
                 Icon::Compose => {
                     // Open architectural square frame + diagonal stylus
                     paint_stroke(
@@ -355,8 +353,14 @@ pub fn fl_icon(icon: Icon, size: f32, color: Hsla) -> AnyElement {
                     );
                     paint_stroke(window, &[(10.0, 10.0), (13.5, 13.5)], false);
                 }
-            }
-        },
+    }
+}
+
+/// Renders a Filament vector icon on a `size x size` logical box using `PathBuilder`.
+pub fn fl_icon(icon: Icon, size: f32, color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| paint_icon(icon, bounds, color, window),
     )
     .flex_shrink_0()
     .w(px(size))

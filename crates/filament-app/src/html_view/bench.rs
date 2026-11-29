@@ -35,6 +35,7 @@ fn opts() -> HtmlRenderOptions {
         adapt_dark: false,
         allow_remote_images: false,
         load_cid_parts: false,
+        zoom: 1.0,
     }
 }
 
@@ -92,10 +93,15 @@ impl Harness {
     }
 
     fn viewport(&self, width: f32, scale: f32, visible: (f32, f32)) {
+        self.viewport_zoom(width, scale, 1.0, visible);
+    }
+
+    fn viewport_zoom(&self, width: f32, scale: f32, zoom: f32, visible: (f32, f32)) {
         let _ = self.tx.send(Cmd::Viewport {
             id: self.id,
             width,
             scale,
+            zoom,
             visible: Some(visible),
         });
     }
@@ -193,7 +199,7 @@ fn worker_lays_out_tiles_and_hit_tests_links() {
         <p><a href="mailto:someone@example.com">mail</a></p>
         </body></html>"#;
     let (mut h, _) = Harness::new(html.to_string());
-    let key = LayoutKey::new(600.0, 2.0);
+    let key = LayoutKey::new(600.0, 2.0, 1.0);
     h.viewport(600.0, 2.0, (0.0, 800.0));
     let took = h.wait_covered(key, (0.0, 800.0), Duration::from_secs(60));
     assert!(took.is_some(), "visible tiles never arrived");
@@ -217,9 +223,36 @@ fn worker_lays_out_tiles_and_hit_tests_links() {
     assert_eq!(h.menus, vec![Some("https://example.com/x?y=1".to_string())]);
 
     // Resizing changes the LayoutKey and delivers fresh tiles.
-    let key2 = LayoutKey::new(480.0, 2.0);
+    let key2 = LayoutKey::new(480.0, 2.0, 1.0);
     h.viewport(480.0, 2.0, (0.0, 800.0));
     assert!(h.wait_covered(key2, (0.0, 800.0), Duration::from_secs(60)).is_some());
+}
+
+#[test]
+fn worker_scales_height_and_hit_coordinates_with_zoom() {
+    let html = r#"<html><body style="margin:0">
+        <div style="height:200px">spacer</div>
+        <p style="margin:0;height:40px"><a href="https://example.com/zoomed">zoomed link</a></p>
+        </body></html>"#;
+    let (mut h, _) = Harness::new(html.to_string());
+    let key = LayoutKey::new(600.0, 1.0, 1.5);
+    h.viewport_zoom(600.0, 1.0, 1.5, (0.0, 600.0));
+    assert!(h.wait_covered(key, (0.0, 600.0), Duration::from_secs(60)).is_some());
+    let content_h = h.content_h.unwrap();
+    // 240 CSS px * 1.5 zoom = 360 logical px.
+    assert!((content_h - 360.0).abs() < 4.0, "expected ~360px, got {content_h}");
+    // Link starts at 200 CSS px = 300 logical px in GPUI coordinates.
+    let _ = h.tx.send(Cmd::ContextMenu {
+        id: h.id,
+        x: 20.0,
+        y: 315.0,
+        position: gpui::point(gpui::px(1.0), gpui::px(2.0)),
+    });
+    let start = Instant::now();
+    while h.menus.is_empty() && start.elapsed() < Duration::from_secs(30) {
+        h.pump(Duration::from_millis(200));
+    }
+    assert_eq!(h.menus, vec![Some("https://example.com/zoomed".to_string())]);
 }
 
 #[test]
@@ -234,7 +267,7 @@ fn worker_dark_adaptation_respects_opt_out_and_dark_support() {
         let mut o = opts();
         o.adapt_dark = adapt_dark;
         let (mut h, _) = Harness::new_with_opts(html.to_string(), o);
-        let key = LayoutKey::new(400.0, 1.0);
+        let key = LayoutKey::new(400.0, 1.0, 1.0);
         h.viewport(400.0, 1.0, (0.0, 200.0));
         assert!(h.wait_covered(key, (0.0, 200.0), Duration::from_secs(60)).is_some());
         h.tile_pixels[&0]
@@ -451,7 +484,7 @@ fn bench_heavy_page() {
     drop(doc);
 
     // ---- after ------------------------------------------------------------
-    let key = LayoutKey::new(width, scale);
+    let key = LayoutKey::new(width, scale, 1.0);
     let t = Instant::now();
     let (mut h, ui_cost) = Harness::new(html.clone());
     h.viewport(width, scale, (0.0, screen));
@@ -493,7 +526,7 @@ fn bench_heavy_page() {
     h.wait_covered(key, vis, Duration::from_secs(120)).expect("jump");
     println!("AFTER jump to the bottom (cold tiles): {}", ms(t.elapsed()));
     // Resize.
-    let key2 = LayoutKey::new(width + 5.0, scale);
+    let key2 = LayoutKey::new(width + 5.0, scale, 1.0);
     let t = Instant::now();
     h.viewport(width + 5.0, scale, vis);
     h.wait_covered(key2, vis, Duration::from_secs(120)).expect("resize");
@@ -506,6 +539,7 @@ fn bench_heavy_page() {
         id: h.id,
         width: width + 5.0,
         scale,
+        zoom: 1.0,
         visible: Some((vis.0 + 1.0, vis.1 + 1.0)),
     });
     println!("AFTER per-frame UI cost of a scroll (viewport message): {}", ms(t.elapsed()));
@@ -544,7 +578,7 @@ fn newsletter_html(seed: usize) -> String {
 #[test]
 #[ignore = "benchmark; run with --ignored --nocapture"]
 fn bench_newsletter_open() {
-    let key = LayoutKey::new(820.0, 2.0);
+    let key = LayoutKey::new(820.0, 2.0, 1.0);
     let visible = (0.0, 900.0);
     for n in 0..6 {
         let html = newsletter_html(n);
@@ -597,7 +631,7 @@ fn image_server(latency: Duration, slow: Duration) -> u16 {
 #[test]
 #[ignore = "benchmark; run with --ignored --nocapture"]
 fn bench_newsletter_remote_images() {
-    let key = LayoutKey::new(820.0, 2.0);
+    let key = LayoutKey::new(820.0, 2.0, 1.0);
     let visible = (0.0, 900.0);
     let port = image_server(Duration::from_millis(250), Duration::from_secs(8));
     // Trackers live on their own host, as in real newsletters.

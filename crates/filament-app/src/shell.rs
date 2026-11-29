@@ -34,6 +34,7 @@ impl Render for AppShell {
         // Paint order is stacking order: background, then the field, then the app,
         // whose empty-state panes are transparent where the field shows through.
         div()
+            .font_family(filament_ui::FONT_SANS)
             .size_full()
             .relative()
             .child(

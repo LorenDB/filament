@@ -146,6 +146,8 @@ impl AccountConfig {
 pub struct AppConfig {
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_zoom")]
+    pub zoom: u16,
     #[serde(default = "default_braille_mode")]
     pub braille_mode: String,
     #[serde(default)]
@@ -188,7 +190,11 @@ pub struct AppConfig {
 }
 
 fn default_theme() -> String {
-    "dark".to_string()
+    "system".to_string()
+}
+
+fn default_zoom() -> u16 {
+    100
 }
 
 fn default_braille_mode() -> String {
@@ -207,6 +213,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            zoom: default_zoom(),
             braille_mode: default_braille_mode(),
             compact_list: false,
             prefer_html: true,

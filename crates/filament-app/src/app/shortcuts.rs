@@ -42,15 +42,21 @@ pub(super) enum Command {
     FilterUnread,
     FilterFlagged,
     ExportBugReport,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     Quit,
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 24] = [
+    pub(super) const ALL: [Self; 27] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
         Self::Close,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomReset,
         Self::NextThread,
         Self::PreviousThread,
         Self::Reply,
@@ -99,6 +105,9 @@ impl Command {
             Self::FilterUnread => "filter_unread",
             Self::FilterFlagged => "filter_flagged",
             Self::ExportBugReport => "export_bug_report",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ZoomReset => "zoom_reset",
             Self::Quit => "quit",
         }
     }
@@ -129,6 +138,9 @@ impl Command {
             Self::FilterUnread => "Show unread only",
             Self::FilterFlagged => "Show flagged only",
             Self::ExportBugReport => "Export message for bug report",
+            Self::ZoomIn => "Increase text size",
+            Self::ZoomOut => "Decrease text size",
+            Self::ZoomReset => "Reset text size",
             Self::Quit => "Quit Filament Mail",
         }
     }
@@ -139,6 +151,9 @@ impl Command {
             | Self::Settings
             | Self::ToggleTheme
             | Self::Close
+            | Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ZoomReset
             | Self::Quit => Scope::Global,
             _ => Scope::List,
         }
@@ -170,6 +185,9 @@ impl Command {
             Self::FilterFlagged => &[],
             // Rarely needed: the message menu and command palette run it.
             Self::ExportBugReport => &[],
+            Self::ZoomIn => &["ctrl-=", "ctrl-+", "ctrl-shift-+"],
+            Self::ZoomOut => &["ctrl--"],
+            Self::ZoomReset => &["ctrl-0"],
             Self::Quit => &["ctrl-q"],
         }
     }
@@ -518,6 +536,17 @@ mod tests {
         assert_eq!(map.hint(Command::Sync), Some("F5".into()));
         assert_eq!(map.hint(Command::Delete), Some("Delete".into()));
         assert_eq!(map.hint(Command::CommandPalette), Some("Ctrl+K".into()));
+        assert_eq!(map.hint(Command::ZoomIn), Some("Ctrl+=".into()));
+        assert_eq!(map.hint(Command::ZoomOut), Some("Ctrl+-".into()));
+        assert_eq!(map.hint(Command::ZoomReset), Some("Ctrl+0".into()));
+        assert_eq!(map.lookup(&ks("=", None, ctrl()), Scope::Global, false), Some(Command::ZoomIn));
+        assert_eq!(map.lookup(&ks("+", Some("+"), ctrl()), Scope::Global, false), Some(Command::ZoomIn));
+        // Ctrl+Shift+= produces '+' with shift held when using GPUI Keystroke.
+        let mut ctrl_shift = ctrl();
+        ctrl_shift.shift = true;
+        assert_eq!(map.lookup(&ks("+", None, ctrl_shift), Scope::Global, false), Some(Command::ZoomIn));
+        assert_eq!(map.lookup(&ks("-", None, ctrl()), Scope::Global, false), Some(Command::ZoomOut));
+        assert_eq!(map.lookup(&ks("0", None, ctrl()), Scope::Global, false), Some(Command::ZoomReset));
         assert!(map.bindings(Command::ToggleTheme).is_empty());
         assert_eq!(map.lookup(&ks("t", None, ctrl()), Scope::Global, false), None);
         assert_eq!(map.lookup(&ks("t", None, ctrl()), Scope::Global, true), None);

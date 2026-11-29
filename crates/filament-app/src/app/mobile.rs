@@ -398,7 +398,7 @@ impl MailApp {
                                     Icon::Flag
                                 },
                                 ButtonVariant::Ghost,
-                                flagged.then_some(theme.sig),
+                                flagged.then_some(theme.warn),
                                 theme,
                             )
                             .w(px(40.0))
@@ -424,11 +424,14 @@ impl MailApp {
                             ),
                         )
                         .child(
-                            fl_icon_button_untipped(
+                            fl_icon_button_untipped_hover(
                                 "mobile-act-delete",
                                 Icon::Trash,
                                 ButtonVariant::Ghost,
-                                Some(theme.sig),
+                                Some(theme.mute),
+                                theme.danger,
+                                Some(theme.danger.opacity(0.12)),
+                                None,
                                 theme,
                             )
                             .w(px(40.0))
@@ -454,7 +457,7 @@ impl MailApp {
                 .px(px(8.0))
                 .bg(theme.surf)
                 .border_b_1()
-                .border_color(if search_focused { theme.sig } else { theme.line })
+                .border_color(theme.line)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -479,11 +482,12 @@ impl MailApp {
                         .id("mobile-search-input")
                         .flex_1()
                         .min_w_0()
-                        .h(px(36.0))
+                        .h(theme.sp(36.0))
                         .px(px(10.0))
                         .bg(theme.bg)
                         .border_1()
                         .border_color(if search_focused { theme.sig } else { theme.line })
+                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .overflow_hidden()
@@ -662,34 +666,35 @@ impl MailApp {
     ) -> AnyElement {
         let mut bar = div()
             .id("mobile-filter-bar")
-            .h(px(36.0))
+            .h(theme.sp(38.0))
             .w_full()
+            .px(px(8.0))
+            .py(px(4.0))
             .bg(theme.bg)
             .border_b_1()
-            .border_color(theme.line)
+            .border_color(theme.line.opacity(0.45))
             .flex()
-            .flex_row();
+            .flex_row()
+            .gap(px(4.0));
 
-        for (idx, mode) in FilterMode::ALL.iter().copied().enumerate() {
+        for mode in FilterMode::ALL {
             let active = self.filter_mode == mode;
-            if idx > 0 {
-                bar = bar.child(div().w(px(1.0)).h_full().bg(theme.line));
-            }
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("mobile-seg-{}", mode.label())))
                     .flex_1()
                     .h_full()
+                    .rounded(px(RADIUS_SM))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(if active {
-                        theme.ink
+                        theme.surf2
                     } else {
                         gpui::transparent_black()
                     })
-                    .text_color(if active { theme.bg } else { theme.mute })
-                    .text_size(px(13.0))
+                    .text_color(if active { theme.ink } else { theme.mute })
+                    .text_size(theme.sz(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -719,7 +724,7 @@ impl MailApp {
                 .py(px(8.0))
                 .bg(theme.surf)
                 .border_b_1()
-                .border_color(if is_err { theme.sig } else { theme.line })
+                .border_color(if is_err { theme.danger } else { theme.line })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -729,8 +734,8 @@ impl MailApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_color(if is_err { theme.sig } else { theme.mute })
-                        .text_size(px(12.0))
+                        .text_color(if is_err { theme.danger } else { theme.mute })
+                        .text_size(theme.sz(12.0))
                         .child(status.to_string()),
                 )
                 .child(
@@ -759,11 +764,12 @@ impl MailApp {
             .absolute()
             .bottom(px(16.0))
             .right(px(16.0))
-            .h(px(46.0))
+            .h(theme.sp(46.0))
             .px(px(18.0))
             .bg(theme.sig)
             .border_1()
             .border_color(theme.sig)
+            .rounded(px(RADIUS_LG))
             .text_color(theme.on_sig)
             .flex()
             .flex_row()
@@ -771,10 +777,10 @@ impl MailApp {
             .gap(px(8.0))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx)))
-            .child(fl_icon(Icon::Compose, 16.0, theme.on_sig))
+            .child(fl_icon(Icon::Compose, theme.sf(16.0), theme.on_sig))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(theme.sz(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Compose"),
             )
@@ -788,6 +794,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let drawer_w = (viewport_w - 56.0).clamp(240.0, 308.0);
+        let hover_bg = theme.hover;
 
         let mut folder_list = div().flex().flex_col();
         for role in FolderRole::SIDEBAR_ROLES {
@@ -801,20 +808,19 @@ impl MailApp {
                         "drawer-folder-{}",
                         role.display_name()
                     )))
-                    .h(px(44.0))
+                    .h(theme.sp(42.0))
                     .pr(px(16.0))
                     .bg(if active {
-                        theme.surf2
+                        theme.selected
                     } else {
                         gpui::transparent_black()
                     })
-                    .border_b_1()
-                    .border_color(theme.line)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
+                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_mobile_drawer(false, cx);
                         this.selected_thread_id = None;
@@ -822,11 +828,12 @@ impl MailApp {
                     }))
                     .child(
                         div()
+                            .h_full()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(12.0))
-                            .child(div().w(px(3.0)).h(px(44.0)).bg(if active {
+                            .gap(px(13.0))
+                            .child(div().w(px(3.0)).h_full().bg(if active {
                                 theme.sig
                             } else {
                                 gpui::transparent_black()
@@ -834,7 +841,7 @@ impl MailApp {
                             .child(
                                 div()
                                     .text_color(if active { theme.ink } else { theme.mute })
-                                    .text_size(px(14.0))
+                                    .text_size(theme.sz(14.0))
                                     .font_weight(if active {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -847,7 +854,7 @@ impl MailApp {
                         row.child(
                             div()
                                 .text_color(if active { theme.ink } else { theme.mute })
-                                .text_size(px(12.0))
+                                .text_size(theme.sz(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(unread.to_string()),
                         )
@@ -859,34 +866,44 @@ impl MailApp {
         let mut account_list = div().flex().flex_col().child(
             div()
                 .id("drawer-acc-all")
-                .h(px(44.0))
-                .px(px(16.0))
+                .h(theme.sp(42.0))
+                .pr(px(16.0))
                 .bg(if all_active {
-                    theme.surf2
+                    theme.selected
                 } else {
                     gpui::transparent_black()
                 })
-                .border_b_1()
-                .border_color(theme.line)
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(13.0))
                 .cursor_pointer()
+                .when(!all_active, |row| row.hover(move |s| s.bg(hover_bg)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_mobile_drawer(false, cx);
                     this.selected_thread_id = None;
                     this.open_account(None, cx);
                 }))
-                .child(div().w(px(8.0)).h(px(8.0)).bg(if all_active {
-                    theme.ink
+                .child(div().w(px(3.0)).h_full().bg(if all_active {
+                    theme.sig
                 } else {
-                    theme.line2
+                    gpui::transparent_black()
                 }))
                 .child(
                     div()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bg(if all_active {
+                            theme.ink
+                        } else {
+                            theme.line2
+                        }),
+                )
+                .child(
+                    div()
                         .text_color(if all_active { theme.ink } else { theme.mute })
-                        .text_size(px(14.0))
+                        .text_size(theme.sz(14.0))
                         .font_weight(if all_active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -896,40 +913,40 @@ impl MailApp {
                 ),
         );
 
-        for acc in &self.store.accounts {
+        for (acc_idx, acc) in self.store.accounts.iter().enumerate() {
             let acc_id = acc.id.clone();
             let active = self.active_account.as_deref() == Some(acc.id.as_str());
             let unread = self.store.unread_count(Some(&acc.id), FolderRole::Inbox);
-            let needs_auth = matches!(acc.status, AccountStatus::NeedsAuth(_));
-            let dot_color = match acc.status {
-                AccountStatus::Connected | AccountStatus::Syncing => {
-                    if active {
-                        theme.ink
-                    } else {
-                        theme.line2
-                    }
-                }
-                AccountStatus::NeedsAuth(_) | AccountStatus::Error(_) => theme.sig,
+            let acc_color = theme.account_color(acc_idx);
+            let dot_color = match &acc.status {
+                AccountStatus::Connected | AccountStatus::Syncing => acc_color,
+                AccountStatus::NeedsAuth(_) => theme.warn,
+                AccountStatus::Error(_) => theme.danger,
+            };
+            let (badge_text, badge_color) = match &acc.status {
+                AccountStatus::NeedsAuth(_) => (Some("auth".to_string()), theme.warn),
+                AccountStatus::Error(_) => (Some("error".to_string()), theme.danger),
+                _ if unread > 0 => (Some(unread.to_string()), theme.mute),
+                _ => (None, theme.mute),
             };
 
             account_list = account_list.child(
                 div()
                     .id(SharedString::from(format!("drawer-acc-{}", acc.id)))
-                    .px(px(16.0))
-                    .py(px(10.0))
+                    .h(theme.sp(46.0))
+                    .pr(px(16.0))
                     .bg(if active {
-                        theme.surf2
+                        theme.selected
                     } else {
                         gpui::transparent_black()
                     })
-                    .border_b_1()
-                    .border_color(theme.line)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .cursor_pointer()
+                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_mobile_drawer(false, cx);
                         this.selected_thread_id = None;
@@ -937,13 +954,26 @@ impl MailApp {
                     }))
                     .child(
                         div()
+                            .h_full()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(dot_color))
+                            .gap(px(13.0))
+                            .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(if active {
+                                theme.sig
+                            } else {
+                                gpui::transparent_black()
+                            }))
+                            .child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(dot_color),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -953,7 +983,7 @@ impl MailApp {
                                     .child(
                                         div()
                                             .text_color(if active { theme.ink } else { theme.mute })
-                                            .text_size(px(13.0))
+                                            .text_size(theme.sz(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .overflow_hidden()
                                             .whitespace_nowrap()
@@ -962,27 +992,19 @@ impl MailApp {
                                     .child(
                                         div()
                                             .text_color(theme.mute)
-                                            .text_size(px(11.0))
+                                            .text_size(theme.sz(11.0))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .child(acc.email.clone()),
                                     ),
                             ),
                     )
-                    .when(needs_auth, |row| {
+                    .when_some(badge_text, |row, text| {
                         row.child(
                             div()
-                                .text_color(theme.sig)
-                                .text_size(px(11.0))
-                                .child("auth"),
-                        )
-                    })
-                    .when(!needs_auth && unread > 0, |row| {
-                        row.child(
-                            div()
-                                .text_color(theme.mute)
-                                .text_size(px(12.0))
-                                .child(unread.to_string()),
+                                .text_color(badge_color)
+                                .text_size(theme.sz(11.5))
+                                .child(text),
                         )
                     }),
             );

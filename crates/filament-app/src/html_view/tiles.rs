@@ -13,18 +13,24 @@ pub const TILE_PX: u32 = 512;
 pub struct LayoutKey {
     pub phys_w: u32,
     pub scale_milli: u32,
+    pub zoom_milli: u32,
 }
 
 impl LayoutKey {
-    pub fn new(width_css: f32, scale: f32) -> Self {
+    pub fn new(width_css: f32, scale: f32, zoom: f32) -> Self {
         Self {
             phys_w: phys_width(width_css, scale),
             scale_milli: (scale * 1000.0).round().max(1.0) as u32,
+            zoom_milli: (zoom * 1000.0).round().max(1.0) as u32,
         }
     }
 
     pub fn scale(self) -> f32 {
         self.scale_milli as f32 / 1000.0
+    }
+
+    pub fn zoom(self) -> f32 {
+        self.zoom_milli as f32 / 1000.0
     }
 }
 
@@ -164,12 +170,14 @@ mod tests {
 
     #[test]
     fn layout_key_tracks_device_width() {
-        assert_eq!(LayoutKey::new(800.0, 1.0), LayoutKey::new(800.2, 1.0));
-        assert_ne!(LayoutKey::new(800.0, 1.0), LayoutKey::new(801.0, 1.0));
-        assert_ne!(LayoutKey::new(800.0, 1.0), LayoutKey::new(800.0, 2.0));
-        assert_eq!(LayoutKey::new(1280.0, 1.5).phys_w, 1920);
-        assert_eq!(LayoutKey::new(1280.0, 1.5).scale(), 1.5);
+        assert_eq!(LayoutKey::new(800.0, 1.0, 1.0), LayoutKey::new(800.2, 1.0, 1.0));
+        assert_ne!(LayoutKey::new(800.0, 1.0, 1.0), LayoutKey::new(801.0, 1.0, 1.0));
+        assert_ne!(LayoutKey::new(800.0, 1.0, 1.0), LayoutKey::new(800.0, 2.0, 1.0));
+        assert_ne!(LayoutKey::new(800.0, 1.0, 1.0), LayoutKey::new(800.0, 1.0, 1.2));
+        assert_eq!(LayoutKey::new(1280.0, 1.5, 1.0).phys_w, 1920);
+        assert_eq!(LayoutKey::new(1280.0, 1.5, 1.2).scale(), 1.5);
+        assert_eq!(LayoutKey::new(1280.0, 1.5, 1.2).zoom(), 1.2);
         // Wide windows are no longer clamped to 2000 css px.
-        assert_eq!(LayoutKey::new(3000.0, 1.0).phys_w, 3000);
+        assert_eq!(LayoutKey::new(3000.0, 1.0, 1.0).phys_w, 3000);
     }
 }
