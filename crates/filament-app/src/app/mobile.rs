@@ -1,4 +1,5 @@
 use super::*;
+use super::EditorPointer;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct SafeInsets {
@@ -486,10 +487,7 @@ impl MailApp {
                         .flex()
                         .items_center()
                         .overflow_hidden()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::Search;
-                            cx.notify();
-                        }))
+                        .editor_pointer(ActiveInput::Search, cx)
                         .child(self.search_query.render_content(
                             "Search messages…",
                             search_focused,

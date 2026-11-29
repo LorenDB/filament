@@ -18,7 +18,7 @@ pub use components::{
     with_crop_brackets,
 };
 pub use icons::{ICON_SIZE, Icon, fl_icon};
-pub use input::{InputKeyOutcome, TextBuffer};
+pub use input::{InputKeyOutcome, TextBuffer, canonical_key};
 pub use menu::{
     MENU_MIN_WIDTH, MenuItem, fl_menu, menu_first_selectable, menu_last_selectable, menu_step,
 };

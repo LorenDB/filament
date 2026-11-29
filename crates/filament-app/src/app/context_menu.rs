@@ -762,8 +762,13 @@ impl MailApp {
                         },
                         None => false,
                     };
+                    if let Some(buf) = self.buffer_for(input) {
+                        buf.publish_primary(masked, cx);
+                    }
                     if changed {
                         self.after_input_edit(input, cx);
+                    } else if matches!(action, A::SelectAll) {
+                        cx.notify();
                     }
                 }
             }

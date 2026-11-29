@@ -18,6 +18,7 @@ use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
     FieldSlot, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE,
+    canonical_key,
     SPINNER_FRAME_COUNT, SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
     fl_button_with_leading, fl_chip, fl_divider_h, fl_icon, fl_icon_button, fl_icon_button_untipped,
     fl_kbd, fl_notice, fl_square_button,
@@ -25,11 +26,11 @@ use filament_ui::{
     fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, ExternalPaths,
-    FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent, MouseButton, PathBuilder,
-    PathPromptOptions, Pixels, Point, Render, ResizeEdge, ScrollHandle, ScrollStrategy,
-    SharedString, Size, UniformListScrollHandle, Window, WindowBounds, canvas, div, point,
-    prelude::*, px, rgb, uniform_list,
+    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Entity,
+    ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions, Pixels, Point,
+    Render, ResizeEdge, ScrollHandle, ScrollStrategy, SharedString, Size, UniformListScrollHandle,
+    WeakEntity, Window, WindowBounds, canvas, div, point, prelude::*, px, rgb, uniform_list,
 };
 use futures::StreamExt;
 use mail_core::autoconfig;
@@ -567,6 +568,8 @@ pub struct MailApp {
     search_query: TextBuffer,
     selected_thread_id: Option<String>,
     active_input: ActiveInput,
+    /// Field whose selection is being dragged with the left button.
+    text_drag: Option<ActiveInput>,
     quick_reply_draft: TextBuffer,
     quick_reply_attachments: Vec<PathBuf>,
     /// Per-thread quick-reply text and attachments saved when switching threads,
@@ -974,6 +977,7 @@ impl MailApp {
             } else {
                 ActiveInput::None
             },
+            text_drag: None,
             quick_reply_draft: TextBuffer::new(),
             quick_reply_attachments: Vec::new(),
             quick_reply_stashes: HashMap::new(),
@@ -4839,15 +4843,144 @@ impl MailApp {
                 self.ensure_valid_selection(cx);
             }
             ActiveInput::Palette => self.palette_index = 0,
-            ActiveInput::QuickReply => self.reply_scroll.scroll_to_bottom(),
-            ActiveInput::ComposeBody => self.compose_body_scroll.scroll_to_bottom(),
             _ => {}
         }
         cx.notify();
     }
 
+    fn editor_mouse_down(
+        &mut self,
+        input: ActiveInput,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.active_input = input;
+        let multiline = input.is_multiline();
+        let masked = input.is_masked();
+        let index = self
+            .buffer_for(input)
+            .and_then(|buf| buf.index_for_point(ev.position))
+            .unwrap_or(0);
+
+        if ev.button == MouseButton::Middle {
+            // Read the primary selection before this click collapses one.
+            let pasted = TextBuffer::primary_text(cx);
+            let inserted = if let Some(buf) = self.buffer_for_mut(input) {
+                buf.place_cursor(index, false);
+                if let Some(text) = pasted.as_deref() {
+                    buf.paste_text(text, multiline);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            self.text_drag = None;
+            if inserted {
+                self.after_input_edit(input, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(buf) = self.buffer_for_mut(input) {
+            if ev.click_count >= 3 {
+                buf.select_line_at(index);
+                self.text_drag = None;
+            } else if ev.click_count == 2 {
+                buf.select_word_at(index);
+                self.text_drag = None;
+            } else {
+                buf.place_cursor(index, ev.modifiers.shift);
+                self.text_drag = Some(input);
+            }
+        }
+        if let Some(buf) = self.buffer_for(input) {
+            buf.publish_primary(masked, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_text_drag_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.text_drag else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_text_drag(cx);
+            return;
+        }
+        let Some(index) = self
+            .buffer_for(input)
+            .and_then(|buf| buf.index_for_point(ev.position))
+        else {
+            return;
+        };
+        if self
+            .buffer_for_mut(input)
+            .is_some_and(|buf| buf.extend_to(index))
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_text_drag_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_text_drag(cx);
+    }
+
+    fn finish_text_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.text_drag.take() else {
+            return;
+        };
+        let masked = input.is_masked();
+        if let Some(buf) = self.buffer_for(input) {
+            buf.publish_primary(masked, cx);
+        }
+    }
+
+    /// Selection drags have to keep tracking after the pointer leaves the field.
+    /// A dialog layer occludes the root hitbox, so the root's bubble listener
+    /// never runs while the composer is open. Capture does not consult hover.
+    fn install_text_drag_listeners(window: &mut Window, app: WeakEntity<Self>) {
+        let app_move = app.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let _ = app_move.update(cx, |this, cx| this.on_text_drag_move(ev, window, cx));
+        });
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                return;
+            }
+            let _ = app.update(cx, |this, cx| this.on_text_drag_up(ev, window, cx));
+        });
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &event.keystroke;
+        // KeyDown does not refresh `window.modifiers`, and a compose sequence can
+        // report `Left` instead of `left`. Fold both into the key the field sees.
+        let mut ks = event.keystroke.clone();
+        let live = window.modifiers();
+        ks.modifiers.control |= live.control;
+        ks.modifiers.alt |= live.alt;
+        ks.modifiers.shift |= live.shift;
+        ks.modifiers.platform |= live.platform;
+        ks.modifiers.function |= live.function;
+        ks.key = canonical_key(&ks.key);
+        let ks = &ks;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
         let key = ks.key.as_str();
 
@@ -5060,7 +5193,13 @@ impl MailApp {
             };
 
             match outcome {
-                InputKeyOutcome::Consumed => self.after_input_edit(active, cx),
+                InputKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    self.after_input_edit(active, cx);
+                    if let Some(buf) = self.buffer_for(active) {
+                        buf.publish_primary(masked, cx);
+                    }
+                }
                 InputKeyOutcome::Submit => match active {
                     ActiveInput::Search => {
                         self.active_input = ActiveInput::None;
@@ -6476,6 +6615,7 @@ impl MailApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
+                    .editor_pointer(ActiveInput::Search, cx)
                     .child(self.search_query.render_content(
                         "Search messages…",
                         search_focused,
@@ -7744,7 +7884,9 @@ impl MailApp {
                         .id("quick-reply-body")
                         .min_h(px(64.0))
                         .w_full()
-                        .child(self.quick_reply_draft.render_content(
+                        .min_w_0()
+                        .editor_pointer(ActiveInput::QuickReply, cx)
+                        .child(self.quick_reply_draft.render_in(
                             "",
                             true,
                             false,
@@ -7752,6 +7894,7 @@ impl MailApp {
                             14.0,
                             20.0,
                             theme,
+                            Some(self.reply_scroll.clone()),
                         )),
                 ));
 
@@ -8058,11 +8201,7 @@ impl MailApp {
                         .border_color(if name_active { theme.sig } else { theme.line })
                         .flex()
                         .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::AddDisplayName;
-                            cx.notify();
-                        }))
+                        .editor_pointer(ActiveInput::AddDisplayName, cx)
                         .child(self.add_display_name.render_content(
                             "Ada Lovelace",
                             name_active,
@@ -8090,11 +8229,7 @@ impl MailApp {
                         .border_color(if email_active { theme.sig } else { theme.line })
                         .flex()
                         .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::AddEmail;
-                            cx.notify();
-                        }))
+                        .editor_pointer(ActiveInput::AddEmail, cx)
                         .child(self.add_email.render_content(
                             "you@example.com",
                             email_active,
@@ -8134,15 +8269,14 @@ impl MailApp {
                         .border_color(if secret_active { theme.sig } else { theme.line })
                         .flex()
                         .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_input = if this.add_preset.oauth_only() {
+                        .editor_pointer(
+                            if oauth {
                                 ActiveInput::AddClientId
                             } else {
                                 ActiveInput::AddPassword
-                            };
-                            cx.notify();
-                        }));
+                            },
+                            cx,
+                        );
                     if oauth {
                         field.child(self.add_client_id.render_content(
                             "Leave blank to use KMail's client",
@@ -8197,11 +8331,7 @@ impl MailApp {
                                 .border_color(if imap_active { theme.sig } else { theme.line })
                                 .flex()
                                 .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_input = ActiveInput::AddImapHost;
-                                    cx.notify();
-                                }))
+                                .editor_pointer(ActiveInput::AddImapHost, cx)
                                 .child(self.add_imap_host.render_content(
                                     "imap.example.com",
                                     imap_active,
@@ -8239,11 +8369,7 @@ impl MailApp {
                                 .border_color(if smtp_active { theme.sig } else { theme.line })
                                 .flex()
                                 .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_input = ActiveInput::AddSmtpHost;
-                                    cx.notify();
-                                }))
+                                .editor_pointer(ActiveInput::AddSmtpHost, cx)
                                 .child(self.add_smtp_host.render_content(
                                     "smtp.example.com",
                                     smtp_active,
@@ -8497,6 +8623,7 @@ impl MailApp {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .editor_pointer(ActiveInput::Palette, cx)
                             .child(self.palette_query.render_content(
                                 "Type a command…",
                                 true,
@@ -8752,11 +8879,7 @@ impl MailApp {
                             })
                             .flex()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_input = ActiveInput::ComposeTo;
-                                cx.notify();
-                            }))
+                            .editor_pointer(ActiveInput::ComposeTo, cx)
                             .context_menu(ContextTarget::Input(ActiveInput::ComposeTo), cx)
                             .child(self.compose_to.render_content(
                                 "recipient@example.com (comma-separated)",
@@ -8792,11 +8915,7 @@ impl MailApp {
                             })
                             .flex()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_input = ActiveInput::ComposeCc;
-                                cx.notify();
-                            }))
+                            .editor_pointer(ActiveInput::ComposeCc, cx)
                             .context_menu(ContextTarget::Input(ActiveInput::ComposeCc), cx)
                             .child(self.compose_cc.render_content(
                                 "cc@example.com",
@@ -8833,11 +8952,7 @@ impl MailApp {
                             })
                             .flex()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_input = ActiveInput::ComposeBcc;
-                                cx.notify();
-                            }))
+                            .editor_pointer(ActiveInput::ComposeBcc, cx)
                             .context_menu(ContextTarget::Input(ActiveInput::ComposeBcc), cx)
                             .child(self.compose_bcc.render_content(
                                 "bcc@example.com",
@@ -8962,11 +9077,7 @@ impl MailApp {
                             .border_color(if subj_active { theme.sig } else { theme.line })
                             .flex()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_input = ActiveInput::ComposeSubject;
-                                cx.notify();
-                            }))
+                            .editor_pointer(ActiveInput::ComposeSubject, cx)
                             .context_menu(ContextTarget::Input(ActiveInput::ComposeSubject), cx)
                             .child(self.compose_subject.render_content(
                                 "Subject line",
@@ -8987,6 +9098,8 @@ impl MailApp {
                 px(260.0),
                 div()
                     .id("compose-body-field")
+                    .w_full()
+                    .min_w_0()
                     .min_h(px(160.0))
                     .p(px(12.0))
                     .bg(theme.bg)
@@ -8996,13 +9109,9 @@ impl MailApp {
                     } else {
                         theme.line
                     })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_input = ActiveInput::ComposeBody;
-                        cx.notify();
-                    }))
+                    .editor_pointer(ActiveInput::ComposeBody, cx)
                     .context_menu(ContextTarget::Input(ActiveInput::ComposeBody), cx)
-                    .child(self.compose_body.render_content(
+                    .child(self.compose_body.render_in(
                         "Write your message (supports **bold**, *italic*, `code`, > quote, - lists)…",
                         body_active,
                         false,
@@ -9010,6 +9119,7 @@ impl MailApp {
                         14.0,
                         20.0,
                         theme,
+                        Some(self.compose_body_scroll.clone()),
                     )),
             ));
 
@@ -9590,12 +9700,7 @@ impl MailApp {
                                             })
                                             .flex()
                                             .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.active_input =
-                                                    ActiveInput::SettingsDisplayName;
-                                                cx.notify();
-                                            }))
+                                            .editor_pointer(ActiveInput::SettingsDisplayName, cx)
                                             .child(self.settings_name_buffer.render_content(
                                                 "Your name (empty = address only)",
                                                 field_active,
@@ -10216,6 +10321,7 @@ impl Render for MailApp {
             .id("filament-mail-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_text_drag_up))
             .size_full()
             .relative()
             // No background: `AppShell` paints it at `app_frame_bounds`, under the field.
@@ -10290,10 +10396,22 @@ impl Render for MailApp {
         if let Some(menu) = self.render_context_menu(&theme, cx) {
             app_frame = app_frame.child(menu);
         }
+        let text_drag_app = cx.entity().downgrade();
+        app_frame = app_frame.child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| Self::install_text_drag_listeners(window, text_drag_app),
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(0.0))
+            .h(px(0.0)),
+        );
         self.schedule_status_expiry(cx);
 
         match decorations {
-            Decorations::Server => app_frame,
+            Decorations::Server => app_frame.on_mouse_move(cx.listener(Self::on_text_drag_move)),
             Decorations::Client { tiling } => {
                 window.set_client_inset(resize_inset);
 
@@ -10301,6 +10419,10 @@ impl Render for MailApp {
                     .cursor(CursorStyle::Arrow)
                     .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Bubble runs later listeners first, so this still extends a
+                    // selection when the root is hovered. Dialogs occlude that
+                    // hitbox; the capture listener covers that case.
+                    .on_mouse_move(cx.listener(Self::on_text_drag_move))
                     .border_color(theme.line2)
                     .when(!tiling.top, |d| d.border_t_1())
                     .when(!tiling.bottom, |d| d.border_b_1())
@@ -10363,6 +10485,33 @@ impl Render for MailApp {
                     .child(app_frame)
             }
         }
+    }
+}
+
+/// Pointer behavior shared by every text field: I-beam, click-to-place,
+/// drag selection, and middle-button primary paste.
+trait EditorPointer: InteractiveElement + Styled + Sized {
+    fn editor_pointer(self, input: ActiveInput, cx: &mut Context<MailApp>) -> Self;
+}
+
+impl<T> EditorPointer for T
+where
+    T: InteractiveElement + Styled,
+{
+    fn editor_pointer(mut self, input: ActiveInput, cx: &mut Context<MailApp>) -> Self {
+        self = self.cursor(CursorStyle::IBeam);
+        self = self.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.editor_mouse_down(input, ev, cx);
+            }),
+        );
+        self.on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.editor_mouse_down(input, ev, cx);
+            }),
+        )
     }
 }
 
