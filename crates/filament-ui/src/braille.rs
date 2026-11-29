@@ -627,7 +627,7 @@ fn glow_at(x: f32, y: f32, px_t: f32, py_t: f32, strength: f32) -> f32 {
 }
 
 /// Per-column terms a row-shaded pattern keeps in `GeoCache::col_terms`.
-const COL_TERMS: usize = 6;
+const COL_TERMS: usize = 7;
 
 /// Lit threshold for patterns drawn without dithering (Rain, Stars): dithering would break
 /// up their thin strokes and single dots, and this way a star fades through the lit
@@ -663,6 +663,8 @@ const LAVA_BLOBS: [[f32; 5]; 7] = [
     [0.055, 5.2, 0.061, 3.1, 0.095],
     [0.033, 0.6, 0.139, 1.9, 0.062],
 ];
+
+const REFLECT: f32 = 1.0;
 
 /// Seconds between shooting stars, and how long one lasts.
 const METEOR_PERIOD: f32 = 9.0;
@@ -803,11 +805,14 @@ impl RowShader {
                     let (s2, c2) = (lx * 0.061 - t * 0.083).sin_cos();
                     let shimmer = (lx * 0.13 + 0.9 * (lx * 0.031 + t * 0.21).sin()).sin();
                     let rays = 0.55 + 0.225 * (1.0 + shimmer);
+                    // The hem sways low in the field, so the rays rise through most of
+                    // it; they fade out a little above the top edge.
                     let hem = h
-                        * (0.52
-                            + 0.1 * (lx * 0.0035 + t * 0.09).sin()
+                        * (0.8
+                            + 0.08 * (lx * 0.0035 + t * 0.09).sin()
                             + 0.04 * (lx * 0.009 - t * 0.16).sin());
-                    *out = [s1, c1, s2, c2, rays, hem];
+                    let inv_rise = 1.0 / (hem + 0.35 * h).max(1.0);
+                    *out = [s1, c1, s2, c2, rays, hem, inv_rise];
                 }
             }
             Self::Rain { t, h } => {
@@ -825,7 +830,7 @@ impl RowShader {
                     // The cycle is longer than the field, so one subtraction wraps a row.
                     let period = h * (1.05 + 1.0 * unit(hash32(seed ^ 2))) + tail;
                     let head = (t * speed + period * unit(hash32(seed ^ 3))).rem_euclid(period);
-                    *out = [head, period, tail, 1.0 / tail, bright, 0.0];
+                    *out = [head, period, tail, 1.0 / tail, bright, 0.0, 0.0];
                 }
             }
             Self::Lava { .. } | Self::Stars { .. } => {}
@@ -850,23 +855,29 @@ impl RowShader {
                     + 0.6 * (ly * 0.021 - t * 0.27).sin())
                 .sin_cos();
                 let (sb2, cb2) = (1.1 * (ly * 0.0071 - t * 0.23).sin()).sin_cos();
-                let inv_height = 1.0 / h.max(1.0);
+                // Below the hem a dim reflection, broken into drifting bands like light
+                // on water. Bands are whole Braille cell rows, which keeps the set of
+                // block sprites small.
+                let inv_reflect = 1.0 / (0.3 * h).max(1.0);
+                let band = ((gy / 4) as f32 * 1.9 - t * 1.3).sin();
+                let water = REFLECT * (0.3 + 0.7 * band * band);
                 for gx in 0..row.len() {
-                    let [sa1, ca1, sa2, ca2, rays, hem] = terms[gx];
-                    // Curtains hang from a bright hem and fade upwards; below the hem
-                    // they end within a few dots.
+                    let [sa1, ca1, sa2, ca2, rays, hem, inv_rise] = terms[gx];
+                    // Curtains hang from a bright hem and fade upwards.
                     let above = hem - ly;
                     let env = if above < 0.0 {
-                        (1.0 + above * (1.0 / 14.0)).max(0.0) * 1.7
+                        let edge = (1.0 + above * (1.0 / 14.0)).max(0.0) * 1.7;
+                        let k = (1.0 + above * inv_reflect).max(0.0);
+                        edge.max(k * k * water)
                     } else {
-                        let k = (1.0 - above * inv_height).max(0.0);
+                        let k = (1.0 - above * inv_rise).max(0.0);
                         k * (1.0 + 0.7 / (1.0 + above * (1.0 / 20.0)))
                     };
                     row[gx] = if env > 0.0 && mask[gx] > 0.0 {
                         let f1 = 0.5 + 0.5 * (sa1 * cb1 + ca1 * sb1);
                         let f2 = 0.5 + 0.5 * (sa2 * cb2 + ca2 * sb2);
                         any = true;
-                        (0.15 + 0.85 * f1 * f1 + 0.3 * f2 * f2) * rays * env * 1.2
+                        (0.15 + 0.85 * f1 * f1 + 0.3 * f2 * f2) * rays * env * 1.35
                     } else {
                         0.0
                     };
@@ -874,7 +885,7 @@ impl RowShader {
             }
             Self::Rain { .. } => {
                 for gx in 0..row.len() {
-                    let [head, period, tail, inv_tail, bright, _] = terms[gx];
+                    let [head, period, tail, inv_tail, bright, ..] = terms[gx];
                     row[gx] = if bright > 0.0 && mask[gx] > 0.0 {
                         let mut behind = head - ly;
                         if behind < 0.0 {
@@ -2412,7 +2423,16 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0);
-        let (w, h) = (880.0_f32, 560.0_f32);
+        let env_f32 = |name: &str, default: f32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(default)
+        };
+        let (w, h) = (
+            env_f32("BRAILLE_PREVIEW_W", 880.0),
+            env_f32("BRAILLE_PREVIEW_H", 560.0),
+        );
         let start: f32 = std::env::var("BRAILLE_PREVIEW_T")
             .ok()
             .and_then(|s| s.parse().ok())
