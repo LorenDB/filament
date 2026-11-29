@@ -73,6 +73,7 @@ pub(crate) enum AndroidEvent {
         pointer_id: i32,
         x_px: f32,
         y_px: f32,
+        event_time_ms: i64,
     },
     TextInput(String),
     KeyEvent {
@@ -207,13 +208,14 @@ pub fn send_surface_destroyed() {
     }
 }
 
-pub fn send_touch(action: u8, pointer_id: i32, x_px: f32, y_px: f32) {
+pub fn send_touch(action: u8, pointer_id: i32, x_px: f32, y_px: f32, event_time_ms: i64) {
     if let Some(tx) = EVENT_SENDER.lock().unwrap().clone() {
         let _ = tx.send(AndroidEvent::Touch {
             action,
             pointer_id,
             x_px,
             y_px,
+            event_time_ms,
         });
     }
 }

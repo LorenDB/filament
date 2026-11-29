@@ -141,7 +141,7 @@ impl AndroidWindow {
                 appearance,
                 display,
                 active: true,
-                mouse_position: point(px(0.0), px(0.0)),
+                mouse_position: super::touch::OFFSCREEN_MOUSE_POS,
                 modifiers: Modifiers::default(),
                 input_handler: None,
                 callbacks: WindowCallbacks::default(),
@@ -328,6 +328,9 @@ impl AndroidWindow {
                 self.inner.borrow_mut().mouse_position = ev.position;
             }
             PlatformInput::MouseUp(ev) => {
+                self.inner.borrow_mut().mouse_position = ev.position;
+            }
+            PlatformInput::MouseExited(ev) => {
                 self.inner.borrow_mut().mouse_position = ev.position;
             }
             PlatformInput::ScrollWheel(ev) => {

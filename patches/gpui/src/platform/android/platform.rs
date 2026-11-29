@@ -126,14 +126,26 @@ impl AndroidPlatform {
                 pointer_id,
                 x_px,
                 y_px,
+                event_time_ms,
             } => {
                 if let Some(win) = self.window.borrow().clone() {
                     let scale = win.scale_factor_val();
-                    let inputs = touch.on_touch(action, pointer_id, x_px / scale, y_px / scale);
-                    for input in inputs {
-                        win.dispatch_input(input);
+                    let inputs = touch.on_touch(
+                        action,
+                        pointer_id,
+                        x_px / scale,
+                        y_px / scale,
+                        event_time_ms,
+                    );
+                    if !inputs.is_empty() {
+                        for input in inputs {
+                            win.dispatch_input(input);
+                        }
+                        *frame_needed = true;
                     }
-                    *frame_needed = true;
+                    if touch.is_flinging() {
+                        super::request_vsync();
+                    }
                 }
             }
             AndroidEvent::TextInput(text) => {
@@ -315,7 +327,7 @@ impl Platform for AndroidPlatform {
 
             // Compute next wake deadline so we sleep cleanly at 0% CPU when idle.
             let next_deadline: Option<Instant> = if touch.is_flinging() {
-                Some(last_frame + Duration::from_millis(16))
+                Some(last_frame + Duration::from_millis(8))
             } else {
                 touch.long_press_deadline()
             };

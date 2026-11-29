@@ -41,21 +41,36 @@ class FilamentSurfaceView(context: Context) : SurfaceView(context), SurfaceHolde
         when (actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val id = event.getPointerId(0)
-                NativeBridge.nativeTouch(ACTION_DOWN, id, event.getX(0), event.getY(0))
+                NativeBridge.nativeTouch(ACTION_DOWN, id, event.getX(0), event.getY(0), event.eventTime)
             }
-            MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val id = event.getPointerId(actionIndex)
-                NativeBridge.nativeTouch(ACTION_UP, id, event.getX(actionIndex), event.getY(actionIndex))
+                NativeBridge.nativeTouch(
+                    ACTION_UP,
+                    id,
+                    event.getX(actionIndex),
+                    event.getY(actionIndex),
+                    event.eventTime,
+                )
             }
             MotionEvent.ACTION_MOVE -> {
                 if (event.pointerCount > 0) {
                     val id = event.getPointerId(0)
-                    NativeBridge.nativeTouch(ACTION_MOVE, id, event.getX(0), event.getY(0))
+                    for (h in 0 until event.historySize) {
+                        NativeBridge.nativeTouch(
+                            ACTION_MOVE,
+                            id,
+                            event.getHistoricalX(0, h),
+                            event.getHistoricalY(0, h),
+                            event.getHistoricalEventTime(h),
+                        )
+                    }
+                    NativeBridge.nativeTouch(ACTION_MOVE, id, event.getX(0), event.getY(0), event.eventTime)
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
                 val id = if (event.pointerCount > 0) event.getPointerId(0) else 0
-                NativeBridge.nativeTouch(ACTION_CANCEL, id, event.x, event.y)
+                NativeBridge.nativeTouch(ACTION_CANCEL, id, event.x, event.y, event.eventTime)
             }
             else -> return super.onTouchEvent(event)
         }

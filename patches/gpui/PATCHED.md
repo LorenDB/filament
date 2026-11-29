@@ -43,8 +43,9 @@ Changes from upstream:
   `ANativeWindow` (preserving `BladeAtlas` across surface recreation via
   `BladeRenderer::new_with_atlas` / `destroy_preserving_atlas`), pure-Rust
   `cosmic-text` + `swash` text rendering without `font-kit`/`fontconfig`, touch
-  gesture recognition (tap, drag scroll, momentum fling, long-press context
-  menu), safe-area/IME inset reporting, and a host callback bridge (`gpui::android_bridge`).
+  gesture recognition (tap with hover clearing on lift/drag, anchor-locked drag
+  scroll, timestamped inertial momentum fling, long-press context menu),
+  safe-area/IME inset reporting, and a host callback bridge (`gpui::android_bridge`).
 - `src/window.rs`: skip the 1-second post-input re-present loop on Android as
   well as Linux.
 

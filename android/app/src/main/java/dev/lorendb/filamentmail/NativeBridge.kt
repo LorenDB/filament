@@ -11,7 +11,7 @@ object NativeBridge {
     external fun nativeSurfaceCreated(surface: Surface, width: Int, height: Int, density: Float)
     external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     external fun nativeSurfaceDestroyed()
-    external fun nativeTouch(action: Int, pointerId: Int, x: Float, y: Float)
+    external fun nativeTouch(action: Int, pointerId: Int, x: Float, y: Float, eventTimeMs: Long)
     external fun nativeTextInput(text: String)
     external fun nativeKeyEvent(
         key: String,

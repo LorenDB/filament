@@ -3,7 +3,7 @@ use gpui::android_bridge::{self, AndroidCallbacks, AndroidInsets};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue},
-    sys::{jboolean, jfloat, jint},
+    sys::{jboolean, jfloat, jint, jlong},
 };
 use mail_core::secrets::SecretStore;
 use std::{
@@ -426,8 +426,9 @@ pub extern "system" fn Java_dev_lorendb_filamentmail_NativeBridge_nativeTouch<'l
     pointer_id: jint,
     x: jfloat,
     y: jfloat,
+    event_time_ms: jlong,
 ) {
-    android_bridge::send_touch(action as u8, pointer_id, x, y);
+    android_bridge::send_touch(action as u8, pointer_id, x, y, event_time_ms);
 }
 
 #[unsafe(no_mangle)]
