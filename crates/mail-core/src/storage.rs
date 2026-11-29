@@ -429,6 +429,25 @@ impl MailDb {
         Ok(refs)
     }
 
+    /// The server copies of `thread_id` that a move out of `source` acts on, as
+    /// `(account, mailbox, uid)`, without changing the cache.
+    pub fn thread_move_refs(
+        &self,
+        thread_id: &str,
+        source: &FolderSelection,
+    ) -> anyhow::Result<Vec<(String, String, u32)>> {
+        let Some((account_id, thread_key)) = thread_id.split_once("::") else {
+            return Ok(Vec::new());
+        };
+        let mut refs = Vec::new();
+        for copies in self.thread_copies(account_id, thread_key)? {
+            for i in copies_to_move(&copies, source, FolderRole::Custom) {
+                refs.extend(imap_ref(account_id, &copies[i]));
+            }
+        }
+        Ok(refs)
+    }
+
     /// The folder and unread state of every cached row of a thread, so a move
     /// (which also marks the messages read) can be put back by
     /// [`Self::restore_row_states`].

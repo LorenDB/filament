@@ -4,6 +4,7 @@ mod drafts;
 mod folders;
 mod links;
 mod mobile;
+mod moving;
 mod panes;
 mod shortcuts;
 mod source;
@@ -20,6 +21,7 @@ use crate::html_view::{
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use drafts::{ComposeKind, PendingSend, Unsent};
+use moving::{DragGhost, MoveTarget, ThreadDrag};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
@@ -384,6 +386,19 @@ enum UndoAction {
     },
     /// A sent message still held back: it returns to where it was written.
     Send { id: u64 },
+    /// Several at once (a bulk action): all are undone together.
+    Many(Vec<UndoAction>),
+}
+
+impl UndoAction {
+    /// Takes the held server commands out of this action (and any it holds).
+    fn take_held(&mut self, out: &mut Vec<(String, ImapCommand)>) {
+        match self {
+            Self::Move { held, .. } => out.append(held),
+            Self::Many(all) => all.iter_mut().for_each(|a| a.take_held(out)),
+            _ => {}
+        }
+    }
 }
 
 struct Toast {
@@ -789,6 +804,14 @@ pub struct MailApp {
     quit_when_idle: bool,
     /// "Quit without saving?" is open.
     quit_prompt: bool,
+    /// Conversations chosen with Ctrl or Shift click (two or more act together).
+    multi_selected: Vec<String>,
+    multi_anchor: Option<String>,
+    /// "Move to" dialog, for these conversations.
+    move_dialog: Option<Vec<String>>,
+    move_scroll: ScrollHandle,
+    /// Conversations moving to a folder on the server, hidden until it finishes.
+    moving_threads: HashSet<String>,
     /// The composer's footer asks "Discard this message?".
     compose_discard_prompt: bool,
     /// A conversation in Trash waiting for "Delete permanently?" to be confirmed,
@@ -1226,6 +1249,11 @@ impl MailApp {
             sends_in_flight: 0,
             quit_when_idle: false,
             quit_prompt: false,
+            multi_selected: Vec::new(),
+            multi_anchor: None,
+            move_dialog: None,
+            move_scroll: ScrollHandle::new(),
+            moving_threads: HashSet::new(),
             compose_discard_prompt: false,
             compose_error: None,
             pending_permanent_delete: None,
@@ -1562,7 +1590,7 @@ impl MailApp {
     }
 
     fn visible_thread_indices(&self) -> Vec<usize> {
-        self.store.filtered_threads_for_selection(
+        let mut shown = self.store.filtered_threads_for_selection(
             self.active_account.as_deref(),
             &self.folder_selection,
             self.filter_mode,
@@ -1572,7 +1600,11 @@ impl MailApp {
             } else {
                 self.fts_hits.as_ref()
             },
-        )
+        );
+        if !self.moving_threads.is_empty() {
+            shown.retain(|&i| !self.moving_threads.contains(&self.store.threads[i].id));
+        }
+        shown
     }
 
     fn cached_visible_thread_indices(&mut self) -> Arc<Vec<usize>> {
@@ -2322,6 +2354,10 @@ impl MailApp {
     /// folder, account, filter or search, or it left the folder), the reader closes;
     /// nothing is opened in its place. Its quick-reply draft is kept for later.
     fn ensure_valid_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.multi_selected.is_empty() {
+            let threads = &self.store.threads;
+            self.multi_selected.retain(|id| threads.iter().any(|t| t.id == *id));
+        }
         let listed = self.selected_thread_id.as_deref().is_none_or(|current| {
             self.visible_thread_indices()
                 .iter()
@@ -2546,13 +2582,17 @@ impl MailApp {
                 detail,
             } => {
                 let label = label_of(self, &account_id);
+                self.moving_threads.clear();
                 self.set_error(format!("Server update failed ({label}) · {action}: {detail}"));
             }
             WorkerEvent::Warning { account_id, detail } => {
                 let label = label_of(self, &account_id);
                 self.set_error(format!("{label}: {detail}"));
             }
-            WorkerEvent::CacheChanged { .. } => self.reload_store_from_db(cx),
+            WorkerEvent::CacheChanged { .. } => {
+                self.moving_threads.clear();
+                self.reload_store_from_db(cx);
+            }
             WorkerEvent::InboxChanged { account_id } => {
                 // A stopped watcher's last wait can still report.
                 if self.inbox_watchers.contains_key(&account_id) {
@@ -5041,6 +5081,10 @@ impl MailApp {
             cx.notify();
             return;
         }
+        if self.move_dialog.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.folder_dialog.is_some() {
             self.close_folder_dialog(cx);
             return;
@@ -5125,10 +5169,11 @@ impl MailApp {
 
     /// Sends a held server move; a flag change was already sent.
     fn finish_undo(&mut self, undo: Option<UndoAction>) {
-        if let Some(UndoAction::Move { held, .. }) = undo {
-            for (account_id, cmd) in held {
-                self.submit_imap(&account_id, cmd);
-            }
+        let Some(mut undo) = undo else { return };
+        let mut held = Vec::new();
+        undo.take_held(&mut held);
+        for (account_id, cmd) in held {
+            self.submit_imap(&account_id, cmd);
         }
     }
 
@@ -5137,8 +5182,10 @@ impl MailApp {
     fn flush_held_moves(&mut self) {
         let mut cmds = Vec::new();
         for toast in &mut self.toasts {
-            if let Some(UndoAction::Move { held, .. }) = &mut toast.undo {
-                cmds.append(held);
+            if let Some(undo) = &mut toast.undo
+                && !matches!(undo, UndoAction::Send { .. })
+            {
+                undo.take_held(&mut cmds);
                 toast.undo = None;
             }
         }
@@ -5174,13 +5221,26 @@ impl MailApp {
             return;
         };
         let toast = self.toasts.remove(pos);
-        match toast.undo {
-            Some(UndoAction::Move {
+        if let Some(undo) = toast.undo {
+            self.run_undo(undo, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reverses one undoable action.
+    fn run_undo(&mut self, undo: UndoAction, cx: &mut Context<Self>) {
+        match undo {
+            UndoAction::Many(all) => {
+                for undo in all {
+                    self.run_undo(undo, cx);
+                }
+            }
+            UndoAction::Move {
                 thread_id,
                 rows,
                 snapshot,
                 ..
-            }) => {
+            } => {
                 if let Some(snapshot) = snapshot {
                     if let Some(slot) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
                         *slot = *snapshot;
@@ -5197,21 +5257,19 @@ impl MailApp {
                     self.set_status("Undone");
                 }
             }
-            Some(UndoAction::Flags {
+            UndoAction::Flags {
                 thread_id,
                 unread,
                 flagged,
-            }) => {
+            } => {
                 self.store.set_thread_flags(&thread_id, unread, flagged);
                 if !self.demo_mode {
                     self.persist_and_push_flags(&thread_id, unread, flagged, cx);
                 }
                 self.set_status("Undone");
             }
-            Some(UndoAction::Send { id }) => self.cancel_send(id, cx),
-            None => {}
+            UndoAction::Send { id } => self.cancel_send(id, cx),
         }
-        cx.notify();
     }
 
     /// Starts a timer for every toast that has none, so each disappears (and releases
@@ -5452,6 +5510,7 @@ impl MailApp {
             || self.about_open
             || self.pending_permanent_delete.is_some()
             || self.quit_prompt
+            || self.move_dialog.is_some()
             || self.folder_dialog.is_some()
             || self.source_view.is_some()
     }
@@ -5928,6 +5987,10 @@ impl MailApp {
                 return;
             } else if self.compose_open && self.active_input.is_compose() {
                 self.request_close_compose(cx);
+                cx.stop_propagation();
+                return;
+            } else if self.multi_selected.len() > 1 && self.active_input == ActiveInput::None {
+                self.clear_multi(cx);
                 cx.stop_propagation();
                 return;
             } else if self.mobile_search_open {
@@ -6906,6 +6969,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = theme.hover;
+        let drop_bg = theme.sig.opacity(0.18);
         let mut folder_list = div().flex().flex_col();
         for role in self.rail_roles() {
             let active = self.folder_selection == FolderSelection::Role(role);
@@ -6933,6 +6997,10 @@ impl MailApp {
                     .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_folder(FolderSelection::Role(role), cx);
+                    }))
+                    .drag_over::<ThreadDrag>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop(cx.listener(move |this, drag: &ThreadDrag, _, cx| {
+                        this.drop_on_folder(drag, FolderSelection::Role(role), cx);
                     }))
                     .context_menu(ContextTarget::Folder(FolderSelection::Role(role)), cx)
                     .child(
@@ -7202,6 +7270,16 @@ impl MailApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_custom_folder(acc_id.clone(), mb_name.clone(), cx);
                     }))
+                    .drag_over::<ThreadDrag>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop({
+                        let selection = FolderSelection::Custom {
+                            account_id: mb.account_id.clone(),
+                            mailbox_name: mb.name.clone(),
+                        };
+                        cx.listener(move |this, drag: &ThreadDrag, _, cx| {
+                            this.drop_on_folder(drag, selection.clone(), cx);
+                        })
+                    })
                     .context_menu(
                         ContextTarget::Folder(FolderSelection::Custom {
                             account_id: mb.account_id.clone(),
@@ -7622,7 +7700,20 @@ impl MailApp {
                         let thread_idx = visible_indices[vis_idx];
                         let thread = &this.store.threads[thread_idx];
                         let thread_id = thread.id.clone();
-                        let is_selected = selected_id.as_deref() == Some(thread.id.as_str());
+                        let in_multi = this.multi_selected.len() > 1
+                            && this.multi_selected.contains(&thread.id);
+                        let is_selected = if this.multi_selected.len() > 1 {
+                            in_multi
+                        } else {
+                            selected_id.as_deref() == Some(thread.id.as_str())
+                        };
+                        let drag_ids: Vec<String> = if in_multi {
+                            this.multi_selected.clone()
+                        } else {
+                            vec![thread.id.clone()]
+                        };
+                        let drag_theme = theme_copy.clone();
+                        let drag_label = moving::drag_label(&drag_ids, &this.store);
                         let show_account_chip =
                             this.active_account.is_none() && this.store.accounts.len() > 1;
                         let account_badge = show_account_chip.then(|| {
@@ -7858,14 +7949,24 @@ impl MailApp {
                                     row.hover(|s| s.bg(theme_copy.hover))
                                 })
                                 .context_menu(ContextTarget::Thread(thread_id.clone()), cx)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .when(!this.mobile_layout, |row| {
+                                    row.on_drag(
+                                        ThreadDrag { ids: drag_ids },
+                                        move |_, _, _, cx| {
+                                            let label = drag_label.clone();
+                                            let theme = drag_theme.clone();
+                                            cx.new(|_| DragGhost::new(label, theme))
+                                        },
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                     if this.compose_open && !this.mobile_layout {
                                         // The editor holds the reading pane.
                                         this.set_status("Send, save or close your message to read other mail");
                                         cx.notify();
                                         return;
                                     }
-                                    this.select_thread(thread_id.clone(), cx);
+                                    this.click_thread_row(thread_id.clone(), ev, cx);
                                 }))
                                 .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(
                                     if is_selected {
@@ -8475,6 +8576,9 @@ impl MailApp {
         mobile: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.multi_selected.len() > 1 && !self.compose_open {
+            return self.render_bulk_pane(theme, cx);
+        }
         let Some(idx) = self.selected_thread_index() else {
             // Transparent: the shell paints the background and the field beneath.
             return div()
@@ -11914,6 +12018,12 @@ impl Render for MailApp {
             Some(("confirm-quit", false, self.render_quit_confirm(&theme, viewport_w, cx)))
         } else if self.pending_permanent_delete.is_some() {
             Some(("confirm-delete", false, self.render_delete_confirm(&theme, viewport_w, cx)))
+        } else if self.move_dialog.is_some() {
+            Some((
+                "move",
+                false,
+                self.render_move_dialog(&theme, viewport_w, viewport_h, cx),
+            ))
         } else if self.palette_open {
             Some((
                 "palette",

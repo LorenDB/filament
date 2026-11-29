@@ -40,6 +40,13 @@ pub enum ImapCommand {
         uids: Vec<u32>,
         target: FolderRole,
     },
+    /// Move to the named server mailbox (a folder without a role), then update the
+    /// cache like [`Self::Move`].
+    MoveToMailbox {
+        mailbox: String,
+        uids: Vec<u32>,
+        dest: String,
+    },
     /// Permanently delete (expunging only these UIDs).
     Delete { mailbox: String, uids: Vec<u32> },
     /// Add `\Seen` to these UIDs, leaving `\Flagged` as it is.
@@ -74,6 +81,9 @@ impl ImapCommand {
             ),
             Self::Move { uids, target, .. } => {
                 format!("move {} message(s) to {}", uids.len(), target.display_name())
+            }
+            Self::MoveToMailbox { uids, dest, .. } => {
+                format!("move {} message(s) to {dest}", uids.len())
             }
             Self::Delete { uids, .. } => format!("delete {} message(s)", uids.len()),
             Self::MarkRead { uids, .. } => format!("mark {} message(s) read", uids.len()),
@@ -496,6 +506,55 @@ impl ImapBackend {
         Ok(found)
     }
 
+    /// Moves `uids` from `mailbox` to `dest` on the server, then points the cache at
+    /// the copies (or drops the rows so the destination's sync refetches them).
+    /// `new_role` is the role the moved rows take when it isn't the one they carry.
+    fn move_uids(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        dest: &str,
+        new_role: Option<FolderRole>,
+    ) -> anyhow::Result<CommandOutcome> {
+        let account_id = self.cfg.id.clone();
+        let caps = self.caps;
+        if dest.eq_ignore_ascii_case(mailbox) {
+            return Ok(CommandOutcome::default());
+        }
+        self.select(mailbox)?;
+        let session = self.session.as_mut().expect("connected");
+        let outcome = imap_smtp::move_selected_uids(session, caps, uids, dest)?;
+
+        let db = self.db()?;
+        let stored_dest_validity = db.mailbox_sync_state(&account_id, dest)?.uid_validity;
+        let mapping = outcome
+            .copyuid
+            .filter(|c| stored_dest_validity.is_none_or(|v| v == c.dest_uid_validity));
+        let mut unmapped: Vec<u32> = uids.to_vec();
+        if let Some(copy) = &mapping {
+            db.relocate_local_uids(&account_id, mailbox, dest, &copy.mapping)?;
+            if let Some(role) = new_role {
+                let moved: Vec<u32> = copy.mapping.iter().map(|&(_, new)| new).collect();
+                db.set_folder_for_uids(&account_id, dest, &moved, role)?;
+            }
+            unmapped.retain(|u| !copy.mapping.iter().any(|(src, _)| src == u));
+        }
+        // Without COPYUID the cached rows would keep the old UID and
+        // mailbox; drop them so the destination sync refetches them.
+        db.delete_local_uids(&account_id, mailbox, &unmapped)?;
+
+        Ok(CommandOutcome {
+            warning: outcome.expunge_skipped_for_foreign.map(|n| {
+                format!(
+                    "Moved message(s) were copied to {dest} but the originals stay \
+                     flagged \\Deleted in {mailbox}: {n} other message(s) there are \
+                     marked deleted too and the server lacks UIDPLUS"
+                )
+            }),
+            cache_changed: true,
+        })
+    }
+
     /// Selects `mailbox` after checking its UIDVALIDITY; returns its message count.
     fn select(&mut self, mailbox: &str) -> anyhow::Result<u32> {
         let account_id = self.cfg.id.clone();
@@ -585,38 +644,13 @@ impl WorkerBackend for ImapBackend {
                 let Some(dest) = self.resolve_role(*target)? else {
                     anyhow::bail!("no {} folder found on the server", target.display_name());
                 };
-                if dest.eq_ignore_ascii_case(mailbox) {
-                    return Ok(CommandOutcome::default());
-                }
-                self.select(mailbox)?;
-                let session = self.session.as_mut().expect("connected");
-                let outcome = imap_smtp::move_selected_uids(session, caps, uids, &dest)?;
-
-                let db = self.db()?;
-                let stored_dest_validity = db.mailbox_sync_state(&account_id, &dest)?.uid_validity;
-                let mapping = outcome.copyuid.filter(|c| {
-                    stored_dest_validity.is_none_or(|v| v == c.dest_uid_validity)
-                });
-                let mut unmapped: Vec<u32> = uids.clone();
-                if let Some(copy) = &mapping {
-                    db.relocate_local_uids(&account_id, mailbox, &dest, &copy.mapping)?;
-                    unmapped.retain(|u| !copy.mapping.iter().any(|(src, _)| src == u));
-                }
-                // Without COPYUID the cached rows would keep the old UID and
-                // mailbox; drop them so the destination sync refetches them.
-                db.delete_local_uids(&account_id, mailbox, &unmapped)?;
-
-                Ok(CommandOutcome {
-                    warning: outcome.expunge_skipped_for_foreign.map(|n| {
-                        format!(
-                            "Moved message(s) were copied to {dest} but the originals stay \
-                             flagged \\Deleted in {mailbox}: {n} other message(s) there are \
-                             marked deleted too and the server lacks UIDPLUS"
-                        )
-                    }),
-                    cache_changed: true,
-                })
+                self.move_uids(mailbox, uids, &dest, None)
             }
+            ImapCommand::MoveToMailbox {
+                mailbox,
+                uids,
+                dest,
+            } => self.move_uids(mailbox, uids, dest, Some(FolderRole::Custom)),
             ImapCommand::AppendSent { raw, local_row_id } => {
                 let Some(sent) = self.resolve_role(FolderRole::Sent)? else {
                     anyhow::bail!("no Sent folder found on the server");

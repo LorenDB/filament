@@ -268,6 +268,27 @@ impl MailDb {
         Ok(removed)
     }
 
+    /// Sets the role of the cached rows at these UIDs (a move into a folder whose rows
+    /// should not keep the role they had).
+    pub fn set_folder_for_uids(
+        &mut self,
+        account_id: &str,
+        mailbox: &str,
+        uids: &[u32],
+        role: crate::model::FolderRole,
+    ) -> anyhow::Result<()> {
+        let tx = self.conn.transaction()?;
+        for &uid in uids {
+            tx.execute(
+                "UPDATE messages SET folder = ?1
+                 WHERE account_id = ?2 AND imap_mailbox = ?3 AND imap_uid = ?4",
+                params![role.as_db_str(), account_id, mailbox, uid as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Rewrites cached messages after a server-side MOVE/COPY that reported
     /// COPYUID: each `(src_uid, dest_uid)` row moves from `src_mailbox` to
     /// `dest_mailbox` with its new UID (and matching row id, FTS and
@@ -527,6 +548,25 @@ pub(crate) mod tests {
         assert_eq!(flags_of(&t.db, "a", "INBOX", 1), (false, false));
         assert_eq!(flags_of(&t.db, "a", "INBOX", 2), (true, false));
         assert_eq!(flags_of(&t.db, "a", "INBOX", 3), (false, false));
+    }
+
+    #[test]
+    fn set_folder_for_uids_retags_only_those_rows() {
+        let mut t = temp_db();
+        insert_msg(&mut t.db, "a", "Work", 1, false, false);
+        insert_msg(&mut t.db, "a", "Work", 2, false, false);
+        t.db.set_folder_for_uids("a", "Work", &[2], crate::model::FolderRole::Custom).unwrap();
+        let role = |uid: u32| -> String {
+            t.db.conn
+                .query_row(
+                    "SELECT folder FROM messages WHERE imap_mailbox = 'Work' AND imap_uid = ?1",
+                    [uid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(role(2), "custom");
+        assert_ne!(role(1), "custom");
     }
 
     #[test]

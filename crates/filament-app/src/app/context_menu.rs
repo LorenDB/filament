@@ -63,6 +63,8 @@ pub(super) enum ContextAction {
     Archive,
     ToggleFlag,
     ToggleRead,
+    MarkRead,
+    MarkUnread,
     Delete,
     OpenFolder,
     MarkFolderRead,
@@ -85,6 +87,7 @@ pub(super) enum ContextAction {
     CopyLink,
     ExportBugReport,
     ViewSource,
+    MoveTo,
     ToggleOriginalColors,
     FilterAll,
     FilterUnread,
@@ -469,6 +472,19 @@ impl MailApp {
                 let Some(thread) = self.store.threads.iter().find(|t| t.id == *id) else {
                     return m.finish();
                 };
+                if self.multi_selected.len() > 1 && self.multi_selected.contains(id) {
+                    // Several are chosen: the menu acts on all of them.
+                    m.item(format!("{} conversations", self.multi_selected.len()), None, A::OpenThread);
+                    m.separator();
+                    m.item("Archive", None, A::Archive);
+                    m.item("Mark read", None, A::MarkRead);
+                    m.item("Mark unread", None, A::MarkUnread);
+                    m.item("Flag / unflag", None, A::ToggleFlag);
+                    m.item("Move to…", None, A::MoveTo);
+                    m.separator();
+                    m.danger("Delete", None, A::Delete);
+                    return m.finish();
+                }
                 m.item("Open", None, A::OpenThread);
                 m.separator();
                 m.item("Reply", self.hint(Cmd::Reply), A::Reply);
@@ -482,6 +498,7 @@ impl MailApp {
                     A::Archive,
                     thread.folder != FolderRole::Archive,
                 );
+                m.item("Move to…", None, A::MoveTo);
                 m.item(
                     if thread.flagged { "Unflag" } else { "Flag" },
                     self.hint(Cmd::ToggleFlag),
@@ -818,6 +835,31 @@ impl MailApp {
                     self.open_folder_dialog(kind, account_id, cx);
                 }
             }
+            A::MoveTo => {
+                if let Some(id) = &thread_target {
+                    let ids = if self.multi_selected.len() > 1 && self.multi_selected.contains(id) {
+                        self.multi_selected.clone()
+                    } else {
+                        vec![id.clone()]
+                    };
+                    self.open_move_dialog(ids, cx);
+                }
+            }
+            A::Archive | A::ToggleFlag | A::Delete | A::MarkRead | A::MarkUnread
+                if thread_target
+                    .as_ref()
+                    .is_some_and(|id| self.multi_selected.len() > 1 && self.multi_selected.contains(id)) =>
+            {
+                let ids = self.multi_selected.clone();
+                match action {
+                    A::Archive => self.archive_threads(&ids, cx),
+                    A::ToggleFlag => self.flag_threads(&ids, cx),
+                    A::MarkRead => self.set_threads_unread(&ids, false, cx),
+                    A::MarkUnread => self.set_threads_unread(&ids, true, cx),
+                    _ => self.delete_threads(&ids, cx),
+                }
+            }
+            A::MarkRead | A::MarkUnread => {}
             A::Archive | A::ToggleFlag | A::ToggleRead | A::Delete => {
                 let run = |app: &mut Self, cx: &mut Context<Self>| match action {
                     A::Archive => app.archive_selected(cx),
