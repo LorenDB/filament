@@ -44,7 +44,6 @@ impl Render for DragGhost {
             .bg(self.theme.surf2)
             .border_1()
             .border_color(self.theme.line2)
-            .rounded(px(RADIUS_SM))
             .shadow_md()
             .text_color(self.theme.ink)
             .text_size(self.theme.sz(13.0))

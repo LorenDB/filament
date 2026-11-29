@@ -210,7 +210,6 @@ impl MailApp {
                 .bg(theme.surf)
                 .border_1()
                 .border_color(if active { theme.sig } else { theme.line })
-                .rounded(px(RADIUS_SM))
                 .flex()
                 .flex_row()
                 .items_center()

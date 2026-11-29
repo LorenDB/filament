@@ -1,6 +1,6 @@
 use crate::icons::{ICON_SIZE, Icon, fl_icon, paint_icon};
 use crate::tokens::{
-    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_4,
+    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4,
     SPACE_8, SPACE_12, SPACE_16,
 };
 use gpui::{
@@ -40,7 +40,7 @@ pub enum NoticeKind {
 }
 
 /// Adds Filament's 10px x 1px crop-mark corner brackets to a panel, inset just inside
-/// its rounded border. Resting brackets are `line2`; focused brackets are `sig`.
+/// its border. Resting brackets are `line2`; focused brackets are `sig`.
 ///
 /// The arms are painted from one canvas's bounds rather than laid out as eight
 /// `bottom: 0` / `right: 0` children. GPUI rounds a child's position relative to its
@@ -88,14 +88,9 @@ fn crop_bracket_arms(b: Bounds<Pixels>) -> [Bounds<Pixels>; 8] {
     ]
 }
 
-/// Basic Filament Panel (`surf` fill, 1px `line` border, soft corner radius, optional crop-mark brackets).
+/// Basic Filament Panel (`surf` fill, 1px `line` border, square corners, optional crop-mark brackets).
 pub fn fl_panel(theme: &FilamentTheme, brackets: bool, focused: bool) -> Div {
-    let radius = if brackets { RADIUS_MD } else { RADIUS_LG };
-    let base = div()
-        .bg(theme.surf)
-        .border_1()
-        .border_color(theme.line)
-        .rounded(px(radius));
+    let base = div().bg(theme.surf).border_1().border_color(theme.line);
     if brackets {
         let bracket_color = if focused { theme.sig } else { theme.line2 };
         with_crop_brackets(base, bracket_color)
@@ -111,7 +106,6 @@ pub fn fl_kbd(key: impl Into<SharedString>, theme: &FilamentTheme) -> Div {
         .bg(theme.surf)
         .border_1()
         .border_color(theme.line)
-        .rounded(px(RADIUS_SM))
         .text_color(theme.mute)
         .text_size(theme.sz(12.0))
         .line_height(theme.sz(14.0))
@@ -127,7 +121,6 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
         .h(theme.sp(24.0))
         .px(px(SPACE_8))
         .bg(theme.surf2)
-        .rounded(px(RADIUS_SM))
         .text_color(theme.mute)
         .text_size(theme.sz(12.0))
         .whitespace_nowrap();
@@ -138,7 +131,6 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
                 .flex_shrink_0()
                 .w(px(6.0))
                 .h(px(6.0))
-                .rounded_full()
                 .bg(theme.ink),
         );
     }
@@ -151,12 +143,11 @@ pub fn fl_status_square(kind: StatusKind, theme: &FilamentTheme) -> Div {
         StatusKind::Idle => div()
             .w(px(MARK))
             .h(px(MARK))
-            .rounded_full()
             .border_1()
             .border_color(theme.line2),
-        StatusKind::Active => div().w(px(MARK)).h(px(MARK)).rounded_full().bg(theme.ink),
-        StatusKind::Warning => div().w(px(MARK)).h(px(MARK)).rounded_full().bg(theme.warn),
-        StatusKind::Error => div().w(px(MARK)).h(px(MARK)).rounded_full().bg(theme.danger),
+        StatusKind::Active => div().w(px(MARK)).h(px(MARK)).bg(theme.ink),
+        StatusKind::Warning => div().w(px(MARK)).h(px(MARK)).bg(theme.warn),
+        StatusKind::Error => div().w(px(MARK)).h(px(MARK)).bg(theme.danger),
     }
 }
 
@@ -247,7 +238,6 @@ impl Render for FlTooltip {
             .bg(self.theme.surf)
             .border_1()
             .border_color(self.theme.line)
-            .rounded(px(RADIUS_MD))
             .text_color(self.theme.ink)
             .text_size(self.theme.sz(12.0))
             .line_height(self.theme.sz(16.0))
@@ -397,7 +387,6 @@ pub fn fl_icon_button_untipped_hover(
         .text_color(rest)
         .border_1()
         .border_color(border)
-        .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .hover(move |s| s.bg(h_bg).border_color(h_border))
         .child(
@@ -445,7 +434,6 @@ pub fn fl_square_button(
         .text_color(fg)
         .border_1()
         .border_color(border)
-        .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .child(glyph)
@@ -476,7 +464,6 @@ pub fn fl_button_with_leading(
         .text_color(fg)
         .border_1()
         .border_color(border)
-        .rounded(px(RADIUS_SM))
         .text_size(theme.sz(13.0))
         .line_height(theme.sz(BUTTON_LINE_HEIGHT))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -505,7 +492,6 @@ pub fn fl_button_with_leading(
                 .py(px(1.0))
                 .border_1()
                 .border_color(hint_border)
-                .rounded(px(RADIUS_SM))
                 .text_color(hint_fg)
                 .text_size(theme.sz(11.0))
                 .line_height(theme.sz(13.0))
@@ -543,7 +529,6 @@ pub fn fl_notice(
         .bg(theme.surf)
         .border_1()
         .border_color(border_color)
-        .rounded(px(RADIUS_MD))
         .child(
             div()
                 .flex()
@@ -556,7 +541,6 @@ pub fn fl_notice(
                     div()
                         .w(px(MARK))
                         .h(px(MARK))
-                        .rounded_full()
                         .bg(mark_color)
                         .flex_shrink_0(),
                 )

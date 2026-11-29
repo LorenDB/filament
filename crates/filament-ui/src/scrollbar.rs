@@ -9,9 +9,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Axis, BorderStyle, Bounds, Corners, DispatchPhase, Div, Edges, ElementId, Hitbox,
-    HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, Size, Stateful, canvas, div, point, px, quad, size,
+    Axis, Bounds, DispatchPhase, Div, ElementId, Hitbox, HitboxBehavior, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Size, Stateful,
+    canvas, div, point, px, size,
 };
 
 use crate::tokens::FilamentTheme;
@@ -306,14 +306,9 @@ pub fn fl_scrollbar(
                 if !track_color.is_transparent() {
                     window.paint_quad(gpui::fill(hit.track, track_color));
                 }
-                let radius = (hit.thumb.size.width.min(hit.thumb.size.height) * 0.5).max(px(2.0));
-                window.paint_quad(quad(
+                window.paint_quad(gpui::fill(
                     hit.thumb,
-                    Corners::all(radius),
                     if hot { hot_color } else { thumb_color },
-                    Edges::default(),
-                    gpui::transparent_black(),
-                    BorderStyle::default(),
                 ));
             }
             drag.borrow_mut().painted_hot = any_hot;

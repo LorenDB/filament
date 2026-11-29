@@ -30,7 +30,7 @@ use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
     DEFAULT_ZOOM_PERCENT, FONT_SANS, FieldSlot, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome,
-    MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, NoticeKind, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, NoticeKind,
     SCROLLBAR_SIZE, SPINNER_FRAME_COUNT, SelectableText, StatusKind, TextBuffer, ThemeMode,
     ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent, clamped_scroll_offset,
     fl_button, fl_button_with_icon, fl_chip, fl_divider_h, fl_icon,
@@ -5370,7 +5370,6 @@ impl MailApp {
                         .bg(theme.surf)
                         .border_1()
                         .border_color(theme.danger)
-                        .rounded(px(RADIUS_MD))
                         .flex()
                         .flex_row()
                         .items_start()
@@ -5383,7 +5382,6 @@ impl MailApp {
                                 .mt(px(5.0))
                                 .w(px(8.0))
                                 .h(px(8.0))
-                                .rounded_full()
                                 .bg(theme.danger),
                         )
                         .child(
@@ -5446,7 +5444,6 @@ impl MailApp {
                         .mt(px(5.0))
                         .w(px(8.0))
                         .h(px(8.0))
-                        .rounded_full()
                         .bg(theme.danger),
                 )
                 .child(
@@ -5506,7 +5503,6 @@ impl MailApp {
                 .bg(theme.surf2)
                 .border_1()
                 .border_color(theme.line2)
-                .rounded(px(RADIUS_MD))
                 .shadow_md()
                 .flex()
                 .flex_row()
@@ -6721,7 +6717,6 @@ impl MailApp {
                     .bg(theme.bg)
                     .border_1()
                     .border_color(theme.line)
-                    .rounded(px(RADIUS_SM))
                     .text_size(theme.sz(12.0))
                     .text_color(if active { theme.ink } else { theme.mute })
                     .child(binding.display())
@@ -6730,7 +6725,6 @@ impl MailApp {
                             .id(SharedString::from(format!("sc-rm-{id}-{ix}")))
                             .w(px(18.0))
                             .h(px(18.0))
-                            .rounded(px(RADIUS_SM - 1.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -6756,7 +6750,6 @@ impl MailApp {
                     .items_center()
                     .border_1()
                     .border_color(theme.sig)
-                    .rounded(px(RADIUS_SM))
                     .text_color(theme.sig)
                     .text_size(theme.sz(12.0))
                     .cursor_pointer()
@@ -7151,14 +7144,12 @@ impl MailApp {
                     .w(px(8.0))
                     .h(px(8.0))
                     .flex_shrink_0()
-                    .rounded_full()
                     .bg(acc_color)
                     .into_any_element(),
                 AccountStatus::Syncing => div()
                     .w(px(8.0))
                     .h(px(8.0))
                     .flex_shrink_0()
-                    .rounded_full()
                     .border_1()
                     .border_color(acc_color)
                     .into_any_element(),
@@ -7291,7 +7282,6 @@ impl MailApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(RADIUS_SM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .tooltip(fl_tooltip(
@@ -7464,7 +7454,6 @@ impl MailApp {
                             .items_center()
                             .gap(px(2.0))
                             .px(px(4.0))
-                            .rounded(px(RADIUS_SM))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -7565,7 +7554,6 @@ impl MailApp {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(if filter_active { theme.sig } else { theme.line })
             .bg(if filter_menu_open { theme.selected } else { theme.surf })
@@ -7601,7 +7589,6 @@ impl MailApp {
                     .bg(theme.surf)
                     .border_1()
                     .border_color(search_border)
-                    .rounded(px(RADIUS_SM))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -7854,7 +7841,6 @@ impl MailApp {
                                                 div()
                                                     .w(px(6.0))
                                                     .h(px(6.0))
-                                                    .rounded_full()
                                                     .flex_shrink_0()
                                                     .bg(if unread {
                                                         theme_copy.ink
@@ -7879,7 +7865,6 @@ impl MailApp {
                                                         .flex_shrink_0()
                                                         .px(px(5.0))
                                                         .py(px(1.0))
-                                                        .rounded(px(RADIUS_SM))
                                                         .bg(theme_copy.surf2)
                                                         .text_color(theme_copy.mute)
                                                         .text_size(theme_copy.sz(11.0))
@@ -7957,13 +7942,11 @@ impl MailApp {
                                                         .gap(px(5.0))
                                                         .px(px(6.0))
                                                         .py(px(1.5))
-                                                        .rounded(px(RADIUS_SM))
                                                         .bg(theme_copy.surf2)
                                                         .child(
                                                             div()
                                                                 .w(px(6.0))
                                                                 .h(px(6.0))
-                                                                .rounded_full()
                                                                 .flex_shrink_0()
                                                                 .bg(acc_color),
                                                         )
@@ -8107,7 +8090,6 @@ impl MailApp {
             .id(SharedString::from(format!("msg-collapsed-{}", msg.id)))
             .py(px(10.0))
             .px(px(8.0))
-            .rounded(px(RADIUS_SM))
             .border_b_1()
             .border_color(theme.line.opacity(0.45))
             .cursor_pointer()
@@ -8215,7 +8197,6 @@ impl MailApp {
             .min_w_0()
             .when(!pinned, |d| {
                 d.cursor_pointer()
-                    .rounded(px(RADIUS_SM))
                     .hover(|s| s.bg(theme.hover))
                     .tooltip(fl_tooltip(
                         if expanded { "Hide details" } else { "Show details" },
@@ -8280,7 +8261,6 @@ impl MailApp {
                 .mt(px(4.0))
                 .px(px(12.0))
                 .py(px(8.0))
-                .rounded(px(RADIUS_SM))
                 .bg(theme.surf)
                 .border_1()
                 .border_color(theme.line.opacity(0.6))
@@ -8480,7 +8460,6 @@ impl MailApp {
                                 .bg(theme.surf)
                                 .border_1()
                                 .border_color(theme.line)
-                                .rounded(px(RADIUS_SM))
                                 .child(node),
                         );
                     }
@@ -8843,7 +8822,6 @@ impl MailApp {
 
         let reader_pad_x = if mobile { 12.0 } else { READER_PAD_X };
         let header_panel = fl_panel(theme, false, false)
-            .rounded(px(RADIUS_MD))
             .p(px(if mobile { 14.0 } else { 20.0 }))
             .flex()
             .flex_col()
@@ -9046,7 +9024,6 @@ impl MailApp {
         let composer = if reply_focused {
             let mut panel = fl_panel(theme, false, true)
                 .id("quick-reply-panel")
-                .rounded(px(RADIUS_MD))
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -9188,7 +9165,6 @@ impl MailApp {
                         .bg(theme.surf)
                         .border_1()
                         .border_color(theme.line)
-                        .rounded(px(RADIUS_SM))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -9395,7 +9371,6 @@ impl MailApp {
                         .bg(theme.bg)
                         .border_1()
                         .border_color(if name_active { theme.sig } else { theme.line })
-                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .editor_pointer(ActiveInput::AddDisplayName, cx)
@@ -9424,7 +9399,6 @@ impl MailApp {
                         .bg(theme.bg)
                         .border_1()
                         .border_color(if email_active { theme.sig } else { theme.line })
-                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .editor_pointer(ActiveInput::AddEmail, cx)
@@ -9467,7 +9441,6 @@ impl MailApp {
                         .bg(theme.bg)
                         .border_1()
                         .border_color(if secret_active { theme.sig } else { theme.line })
-                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .editor_pointer(
@@ -9530,7 +9503,6 @@ impl MailApp {
                                 .bg(theme.bg)
                                 .border_1()
                                 .border_color(if imap_active { theme.sig } else { theme.line })
-                                .rounded(px(RADIUS_SM))
                                 .flex()
                                 .items_center()
                                 .editor_pointer(ActiveInput::AddImapHost, cx)
@@ -9569,7 +9541,6 @@ impl MailApp {
                                 .bg(theme.bg)
                                 .border_1()
                                 .border_color(if smtp_active { theme.sig } else { theme.line })
-                                .rounded(px(RADIUS_SM))
                                 .flex()
                                 .items_center()
                                 .editor_pointer(ActiveInput::AddSmtpHost, cx)
@@ -9772,7 +9743,6 @@ impl MailApp {
                         .mx(px(6.0))
                         .pl(px(8.0))
                         .pr(px(12.0))
-                        .rounded(px(RADIUS_SM))
                         .bg(if selected {
                             theme.selected
                         } else {
@@ -9798,7 +9768,6 @@ impl MailApp {
                                     div()
                                         .w(px(3.0))
                                         .h(theme.sp(18.0))
-                                        .rounded_full()
                                         .bg(if selected {
                                             theme.sig
                                         } else {
@@ -9824,7 +9793,6 @@ impl MailApp {
             .bg(theme.surf)
             .border_1()
             .border_color(theme.line)
-            .rounded(px(RADIUS_LG))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -10105,7 +10073,6 @@ impl MailApp {
                             } else {
                                 theme.line
                             })
-                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .editor_pointer(ActiveInput::ComposeTo, cx)
@@ -10145,7 +10112,6 @@ impl MailApp {
                             } else {
                                 theme.line
                             })
-                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .editor_pointer(ActiveInput::ComposeCc, cx)
@@ -10186,7 +10152,6 @@ impl MailApp {
                             } else {
                                 theme.line
                             })
-                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .editor_pointer(ActiveInput::ComposeBcc, cx)
@@ -10313,7 +10278,6 @@ impl MailApp {
                             .bg(theme.bg)
                             .border_1()
                             .border_color(if subj_active { theme.sig } else { theme.line })
-                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .editor_pointer(ActiveInput::ComposeSubject, cx)
@@ -10350,7 +10314,6 @@ impl MailApp {
                     } else {
                         theme.line
                     })
-                    .rounded(px(RADIUS_SM))
                     .editor_pointer(ActiveInput::ComposeBody, cx)
                     .context_menu(ContextTarget::Input(ActiveInput::ComposeBody), cx)
                     .child(self.compose_body.render_in(
@@ -10387,7 +10350,7 @@ impl MailApp {
         let panel = fl_panel(theme, false, true)
             .id("compose-modal-panel")
             .occlude()
-            .when(page, |p| p.w_full().flex_1().min_h_0().rounded_none().border_0())
+            .when(page, |p| p.w_full().flex_1().min_h_0().border_0())
             .when(!page, |p| p.w(responsive_modal_width(viewport_w, 680.0)))
             .flex()
             .flex_col()
@@ -10949,7 +10912,6 @@ impl MailApp {
                             .bg(theme.bg)
                             .border_1()
                             .border_color(theme.line)
-                            .rounded(px(RADIUS_MD))
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
@@ -10980,7 +10942,6 @@ impl MailApp {
                                             } else {
                                                 theme.line
                                             })
-                                            .rounded(px(RADIUS_SM))
                                             .flex()
                                             .items_center()
                                             .editor_pointer(ActiveInput::SettingsDisplayName, cx)
@@ -11370,7 +11331,6 @@ impl MailApp {
                                         .bg(theme.bg)
                                         .border_1()
                                         .border_color(if active { theme.sig } else { theme.line })
-                                        .rounded(px(RADIUS_SM))
                                         .editor_pointer(ActiveInput::SettingsSignature, cx)
                                         .child(self.signature_buffer.render_content(
                                             "Signature text",

@@ -9,7 +9,7 @@
 //! [`menu_last_selectable`], and reacts to the `on_select` / `on_highlight` callbacks.
 
 use crate::tokens::{
-    CONTROL_MD, FilamentTheme, RADIUS_MD, RADIUS_SM, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
+    CONTROL_MD, FilamentTheme, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
 };
 use gpui::{
     App, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px,
@@ -127,7 +127,6 @@ pub fn fl_menu(
         .bg(theme.surf)
         .border_1()
         .border_color(theme.line)
-        .rounded(px(RADIUS_MD))
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
 
@@ -161,7 +160,6 @@ pub fn fl_menu(
             .items_center()
             .justify_between()
             .gap(px(SPACE_16))
-            .rounded(px(RADIUS_SM))
             .text_size(theme.sz(14.0))
             .line_height(theme.sz(20.0))
             .font_weight(FontWeight::NORMAL)
@@ -183,7 +181,6 @@ pub fn fl_menu(
                     .py(px(1.0))
                     .border_1()
                     .border_color(theme.line)
-                    .rounded(px(RADIUS_SM))
                     .text_color(theme.mute)
                     .text_size(theme.sz(12.0))
                     .line_height(theme.sz(14.0))

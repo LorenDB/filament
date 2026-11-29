@@ -116,7 +116,6 @@ impl MailApp {
             .border_1()
             .border_color(theme.line2)
             .bg(theme.surf2)
-            .rounded(px(RADIUS_SM))
             .flex()
             .flex_col();
         for (i, pick) in picks.iter().enumerate() {

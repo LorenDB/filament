@@ -487,7 +487,6 @@ impl MailApp {
                         .bg(theme.bg)
                         .border_1()
                         .border_color(if search_focused { theme.sig } else { theme.line })
-                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .overflow_hidden()
@@ -684,7 +683,6 @@ impl MailApp {
                     .id(SharedString::from(format!("mobile-seg-{}", mode.label())))
                     .flex_1()
                     .h_full()
-                    .rounded(px(RADIUS_SM))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -774,7 +772,6 @@ impl MailApp {
             .bg(theme.sig)
             .border_1()
             .border_color(theme.sig)
-            .rounded(px(RADIUS_LG))
             .text_color(theme.on_sig)
             .flex()
             .flex_row()
@@ -898,7 +895,6 @@ impl MailApp {
                     div()
                         .w(px(8.0))
                         .h(px(8.0))
-                        .rounded_full()
                         .bg(if all_active {
                             theme.ink
                         } else {
@@ -975,7 +971,6 @@ impl MailApp {
                                 div()
                                     .w(px(8.0))
                                     .h(px(8.0))
-                                    .rounded_full()
                                     .flex_shrink_0()
                                     .bg(dot_color),
                             )

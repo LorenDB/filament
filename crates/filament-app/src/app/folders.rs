@@ -479,7 +479,6 @@ impl MailApp {
                         } else {
                             theme.line
                         })
-                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .editor_pointer(ActiveInput::FolderName, cx)
