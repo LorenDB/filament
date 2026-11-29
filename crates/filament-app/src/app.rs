@@ -17,7 +17,7 @@ use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
     FieldSlot, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome, NoticeKind, SCROLLBAR_SIZE,
-    SPINNER_FRAMES, SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
+    SPINNER_FRAME_COUNT, SelectableText, StatusKind, TextBuffer, ThemeMode, fl_button, fl_button_with_icon,
     fl_button_with_leading, fl_chip, fl_divider_h, fl_icon, fl_icon_button, fl_icon_button_untipped,
     fl_kbd, fl_notice, fl_square_button,
     clamped_scroll_offset, fl_panel, fl_scrollbar, fl_spinner, fl_status_square, fl_tooltip,
@@ -164,7 +164,7 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
 ];
 
-/// Fits "⠋ Syncing" at the 13px label size with room for font fallback differences.
+/// Fits the spinner and "Syncing" at the 13px label size, with room for font differences.
 const SYNC_BUTTON_MIN_WIDTH: f32 = 108.0;
 /// A quiet full sync (every folder) runs this often; INBOX changes arrive
 /// sooner through the per-account IDLE watchers.
@@ -2112,7 +2112,7 @@ impl MailApp {
                             app.spinner_running = false;
                             return false;
                         }
-                        app.spinner_frame = (app.spinner_frame + 1) % SPINNER_FRAMES.len();
+                        app.spinner_frame = (app.spinner_frame + 1) % SPINNER_FRAME_COUNT;
                         cx.notify();
                         true
                     })

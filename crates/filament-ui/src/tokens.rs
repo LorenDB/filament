@@ -16,7 +16,6 @@ pub const BRACKET_LEN: f32 = 10.0;
 
 pub const FONT_SANS: &str = "Geist";
 pub const FONT_MONO: &str = "Geist Mono";
-pub const FONT_BRAILLE: &str = "DejaVu Sans Mono";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {

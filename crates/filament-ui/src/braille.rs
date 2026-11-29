@@ -2,7 +2,7 @@ use crate::tokens::{FilamentTheme, ThemeMode};
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, DispatchPhase, Hitbox, HitboxBehavior, Hsla,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, Point, Render,
-    RenderImage, Rgba, Task, WeakEntity, Window, canvas, div, point, prelude::*, px, size,
+    RenderImage, Rgba, Task, WeakEntity, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const BAYER_4X4: [f32; 16] = [
     0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0,
@@ -74,26 +73,47 @@ const BLOCK_DOT_ROWS: u32 = 4;
 /// reclaims space when every sprite in a texture is dropped.
 const MAX_BLOCK_SPRITES: usize = 4096;
 
-/// Encodes a `[0.0, 1.0]` progress ratio as Unicode Braille cells (2 steps per cell),
-/// matching Filament's `braille.progress()` helper.
-pub fn braille_progress(ratio: f32, cells: usize) -> (String, String) {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let cols = (clamped * (cells * 2) as f32).round() as usize;
-    let mut filled = String::new();
-    let mut rest = String::new();
-    for i in 0..cells {
-        let left = i * 2 < cols;
-        let right = i * 2 + 1 < cols;
-        if left || right {
-            let bits = if left { 0x47u32 } else { 0 } + if right { 0xB8u32 } else { 0 };
-            if let Some(ch) = char::from_u32(0x2800 + bits) {
-                filled.push(ch);
-            }
-        } else {
-            rest.push('⣿');
+/// Steps in one turn of the spinner: once around the eight dots of a Braille cell.
+pub const SPINNER_FRAME_COUNT: usize = 8;
+
+/// The cell's dots in the order the spinner visits them, as (column, row): clockwise
+/// from the top left. Every step moves one dot, including the wrap from the last
+/// back to the first, so the loop has no seam.
+const SPINNER_PATH: [(u32, u32); SPINNER_FRAME_COUNT] =
+    [(0, 0), (1, 0), (1, 1), (1, 2), (1, 3), (0, 3), (0, 2), (0, 1)];
+
+/// Opacity of each dot of `SPINNER_PATH` in `frame`: a head at the field's brightest
+/// lit level trailed by its two dimmer ones, the rest at the unlit level.
+fn spinner_alphas(frame: usize) -> [f32; SPINNER_FRAME_COUNT] {
+    let head = frame % SPINNER_FRAME_COUNT;
+    std::array::from_fn(|i| {
+        let behind = (head + SPINNER_FRAME_COUNT - i) % SPINNER_FRAME_COUNT;
+        match behind {
+            0..=2 => ALPHA_LIT[2 - behind],
+            _ => ALPHA_UNLIT,
         }
+    })
+}
+
+/// Paints spinner `frame` as one Braille cell centred in `bounds`, with the field's
+/// dot size and pitch snapped to whole device pixels, so it matches the field at
+/// every scale whatever fonts are installed.
+pub fn paint_spinner(bounds: Bounds<Pixels>, frame: usize, color: Hsla, window: &mut Window) {
+    let scale = sanitize_scale(window.scale_factor());
+    let geom = DeviceGeometry::for_scale(scale);
+    let cell_w = geom.pitch + geom.dot;
+    let cell_h = 3 * geom.pitch + geom.dot;
+    let center = bounds.center();
+    let ox = (f32::from(center.x) * scale - cell_w as f32 / 2.0).round();
+    let oy = (f32::from(center.y) * scale - cell_h as f32 / 2.0).round();
+    let dot = px(geom.dot as f32 / scale);
+    for ((col, row), alpha) in SPINNER_PATH.into_iter().zip(spinner_alphas(frame)) {
+        let origin = point(
+            px((ox + (col * geom.pitch) as f32) / scale),
+            px((oy + (row * geom.pitch) as f32) / scale),
+        );
+        window.paint_quad(fill(Bounds::new(origin, size(dot, dot)), color.opacity(alpha)));
     }
-    (filled, rest)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2845,9 +2865,35 @@ mod tests {
     }
 
     #[test]
-    fn progress_bar_fills_two_steps_per_cell() {
-        let (filled, rest) = braille_progress(0.5, 4);
-        assert_eq!(filled.chars().count(), 2);
-        assert_eq!(rest.chars().count(), 2);
+    fn spinner_moves_one_dot_per_frame_through_the_wrap() {
+        let lit = |frame: usize| -> Vec<usize> {
+            let a = spinner_alphas(frame);
+            (0..SPINNER_FRAME_COUNT).filter(|&i| a[i] > ALPHA_UNLIT).collect()
+        };
+        let head = |frame: usize| {
+            let a = spinner_alphas(frame);
+            (0..SPINNER_FRAME_COUNT).find(|&i| a[i] == ALPHA_LIT[2]).unwrap()
+        };
+        for frame in 0..SPINNER_FRAME_COUNT * 2 {
+            assert_eq!(lit(frame).len(), 3, "frame {frame}");
+            assert_eq!(
+                head(frame + 1),
+                (head(frame) + 1) % SPINNER_FRAME_COUNT,
+                "frame {frame} to the next"
+            );
+        }
+        assert_eq!(spinner_alphas(SPINNER_FRAME_COUNT), spinner_alphas(0));
+    }
+
+    #[test]
+    fn spinner_path_visits_every_dot_of_the_cell_between_neighbours() {
+        let mut seen = SPINNER_PATH.to_vec();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 8);
+        for i in 0..SPINNER_FRAME_COUNT {
+            let (a, b) = (SPINNER_PATH[i], SPINNER_PATH[(i + 1) % SPINNER_FRAME_COUNT]);
+            assert_eq!(a.0.abs_diff(b.0) + a.1.abs_diff(b.1), 1, "{a:?} -> {b:?}");
+        }
     }
 }

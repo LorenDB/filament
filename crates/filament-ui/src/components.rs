@@ -1,7 +1,5 @@
 use crate::icons::{ICON_SIZE, Icon, fl_icon};
-use crate::tokens::{
-    BRACKET_LEN, FONT_BRAILLE, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
-};
+use crate::tokens::{BRACKET_LEN, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, Hsla, Pixels, Render, SharedString, Stateful,
     Window, canvas, div, fill, point, prelude::*, px, size,
@@ -11,8 +9,8 @@ use gpui::{
 /// same box height so they centre on the label instead of shifting it.
 pub const BUTTON_LINE_HEIGHT: f32 = 16.0;
 
-/// Width of the box a Braille spinner glyph sits in, so the glyph can change frame
-/// without the label beside it moving.
+/// Width of the box the Braille spinner's cell is painted in, so a label beside it
+/// keeps its place.
 pub const SPINNER_BOX_WIDTH: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,23 +132,25 @@ pub fn fl_status_square(kind: StatusKind, theme: &FilamentTheme) -> Div {
     }
 }
 
-/// A Braille spinner frame (Filament `Spinner`): one glyph in the Braille font, in `ink`
-/// (running work is not attention), centred in a fixed `SPINNER_BOX_WIDTH` x `line_height`
-/// box so it never nudges neighbouring text whichever fallback font draws it.
+/// A Braille spinner frame (Filament `Spinner`): one Braille cell painted with the
+/// field's dots, never a font glyph, in `ink` (running work is not attention), centred
+/// in a fixed `SPINNER_BOX_WIDTH` x `line_height` box. `frame` advances one step per
+/// tick; [`crate::SPINNER_FRAME_COUNT`] steps make one seamless turn.
 pub fn fl_spinner(frame: usize, line_height: f32, theme: &FilamentTheme) -> Div {
-    let glyph = crate::braille::SPINNER_FRAMES[frame % crate::braille::SPINNER_FRAMES.len()];
+    let color = theme.ink;
     div()
         .flex_shrink_0()
         .w(px(SPINNER_BOX_WIDTH))
         .h(px(line_height))
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(FONT_BRAILLE)
-        .text_size(px(14.0))
-        .line_height(px(line_height))
-        .text_color(theme.ink)
-        .child(glyph)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    crate::braille::paint_spinner(bounds, frame, color, window)
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// (fill, text, border, hover fill, hover border) for a button variant.
