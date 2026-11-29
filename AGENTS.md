@@ -34,6 +34,9 @@ Keep `mail-core` free of GPUI and `filament-ui` free of mail logic.
 - Prefer `FilamentTheme` tokens and `fl_*` helpers over hardcoded styling; both light and dark themes must work.
 - Adding a shortcut means updating `Command` (`ALL`, `id`, `label`, `scope`, `default_bindings`) in `app/shortcuts.rs` and, if user-facing, `PALETTE_COMMANDS` in `app.rs`. User overrides live in `config.toml` under `[shortcuts]`.
 
+- Drafts (`mail-core/src/drafts.rs`, `app/drafts.rs`): the composer autosaves to the cache as a draft with a stable Message-ID, and every save queues `ImapCommand::SaveDraft`, which makes the worker upload the newest cached row and delete the server copies it replaces. Sent mail waits out the undo-send window in `pending_sends`; every way of quitting goes through `MailApp::request_quit`, which sends held mail and saves unsaved work first. Unsent quick replies live in the `reply_drafts` table.
+- Text fields are `TextBuffer`s (undo history, IME marked text); the focused one is exposed to the platform's input method by `app/ime.rs`. Register new fields in `ActiveInput` and `buffer_for`/`buffer_for_mut`.
+
 ## Data and storage
 
 - SQLite schema is versioned with `PRAGMA user_version` and `MIGRATIONS` in `mail-core/src/storage.rs`. Append a new migration; never edit an applied one. Add a migration test when changing the schema.
