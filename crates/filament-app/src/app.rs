@@ -635,6 +635,8 @@ pub struct MailApp {
     thread_list_scroll: UniformListScrollHandle,
     rail_scroll: ScrollHandle,
     reader_scroll: ScrollHandle,
+    /// The thread `reader_scroll` belongs to; another thread starts at the top.
+    reader_scroll_thread: Option<String>,
     reply_scroll: ScrollHandle,
     compose_body_scroll: ScrollHandle,
     compose_fields_scroll: ScrollHandle,
@@ -1019,6 +1021,7 @@ impl MailApp {
             thread_list_scroll: UniformListScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
             reader_scroll: ScrollHandle::new(),
+            reader_scroll_thread: None,
             reply_scroll: ScrollHandle::new(),
             compose_body_scroll: ScrollHandle::new(),
             compose_fields_scroll: ScrollHandle::new(),
@@ -7252,6 +7255,10 @@ impl MailApp {
 
         self.ensure_thread_views(idx, theme, cx);
         let thread = &self.store.threads[idx];
+        if self.reader_scroll_thread.as_deref() != Some(thread.id.as_str()) {
+            self.reader_scroll_thread = Some(thread.id.clone());
+            self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
         let account_label = self
             .store
             .account_by_id(&thread.account_id)
