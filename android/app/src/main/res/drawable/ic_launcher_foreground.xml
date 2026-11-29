@@ -1,16 +1,143 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Crisp architectural envelope with vermilion filament accent -->
-    <path
-        android:pathData="M28,36h52v36h-52z"
-        android:strokeWidth="3.5"
-        android:strokeColor="#ECEBE7" />
-    <path
-        android:pathData="M28,36L54,56L80,36"
-        android:strokeWidth="3.5"
-        android:strokeColor="#FF5B37" />
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Foreground from assets/icons/filamentmail.svg scaled into adaptive safe zone -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <!-- Crop-mark corner brackets -->
+        <path
+            android:pathData="M70,132L70,96L106,96 M406,96L442,96L442,132 M70,380L70,416L106,416 M406,416L442,416L442,380"
+            android:strokeWidth="5"
+            android:strokeColor="#62666E"
+            android:strokeLineCap="square" />
+
+        <!-- Envelope interior -->
+        <path
+            android:pathData="M101,153h310v206h-310z"
+            android:fillColor="#0A0A0B"
+            android:fillAlpha="0.86" />
+
+        <!-- Pale Braille field dots -->
+        <path
+            android:pathData="M127,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M148,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M148,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M148,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M160,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M160,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M160,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M160,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M181,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M181,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M181,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M181,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M193,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M193,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M193,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M193,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M214,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M313,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M313,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M313,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M313,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M325,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M325,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M325,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M325,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M346,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M346,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M346,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M346,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M358,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M358,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M358,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M379,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M181,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M193,274a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M313,274a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M325,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#ECEBE7"
+            android:fillAlpha="0.16" />
+
+        <!-- Lit vermilion Braille field dots under vertex -->
+        <path
+            android:pathData="M193,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M313,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.43" />
+        <path
+            android:pathData="M226,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M280,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.44" />
+        <path
+            android:pathData="M214,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.46" />
+        <path
+            android:pathData="M247,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M259,343a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.50" />
+        <path
+            android:pathData="M226,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M280,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.54" />
+        <path
+            android:pathData="M214,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M214,262a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,262a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.55" />
+        <path
+            android:pathData="M214,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.61" />
+        <path
+            android:pathData="M247,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M259,331a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M214,274a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,274a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.62" />
+        <path
+            android:pathData="M226,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M280,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.64" />
+        <path
+            android:pathData="M214,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M292,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.65" />
+        <path
+            android:pathData="M226,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M280,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M226,274a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M280,274a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.72" />
+        <path
+            android:pathData="M247,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M259,319a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.74" />
+        <path
+            android:pathData="M226,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M280,286a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.76" />
+        <path
+            android:pathData="M247,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0 M259,307a3,3 0 1,0 6,0a3,3 0 1,0 -6,0"
+            android:fillColor="#FF5B37"
+            android:fillAlpha="0.83" />
+
+        <!-- Lower fold lines -->
+        <path
+            android:pathData="M101,359L215,239.4 M411,359L297,239.4"
+            android:strokeWidth="8"
+            android:strokeColor="#ECEBE7"
+            android:strokeLineCap="butt" />
+
+        <!-- Filament V: soft glow, gradient filament, hot core -->
+        <path
+            android:pathData="M110.4,160.6L256.0,278.0L401.6,160.6"
+            android:strokeWidth="22"
+            android:strokeColor="#FF5B37"
+            android:strokeAlpha="0.20"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="miter" />
+        <path
+            android:pathData="M96.0,149.0L256.0,278.0L416.0,149.0"
+            android:strokeWidth="11"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="miter">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:startX="96"
+                    android:startY="213.5"
+                    android:endX="416"
+                    android:endY="213.5"
+                    android:type="linear">
+                    <item android:color="#E6FF5B37" android:offset="0.0" />
+                    <item android:color="#FFFF8566" android:offset="0.5" />
+                    <item android:color="#E6FF5B37" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:pathData="M96.0,149.0L256.0,278.0L416.0,149.0"
+            android:strokeWidth="6"
+            android:strokeColor="#FF5B37"
+            android:strokeLineCap="butt"
+            android:strokeLineJoin="miter" />
+
+        <!-- Attention square at the vertex -->
+        <path
+            android:pathData="M242,264h28v28h-28z"
+            android:fillColor="#FF5B37" />
+
+        <!-- Envelope frame -->
+        <path
+            android:pathData="M96,148h320v216h-320z"
+            android:strokeWidth="10"
+            android:strokeColor="#ECEBE7"
+            android:strokeLineJoin="miter" />
+    </group>
 </vector>

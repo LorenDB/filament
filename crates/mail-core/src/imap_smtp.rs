@@ -162,6 +162,13 @@ impl imap::extensions::idle::SetReadTimeout for RustlsImapStream {
     }
 }
 
+/// Installs the process-default `rustls` crypto provider on Android so `lettre`,
+/// `ureq`, and `imap` all share `ring` without panicking on a missing provider.
+#[cfg(target_os = "android")]
+pub fn init_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[cfg(target_os = "android")]
 fn connect_tls_imap(host: &str, tcp: TcpStream) -> anyhow::Result<Connection> {
     use std::sync::{Arc, OnceLock};

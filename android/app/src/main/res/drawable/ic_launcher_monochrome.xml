@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Monochrome themed icon (Android 13+) derived from assets/icons/filamentmail.svg -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <!-- Crop-mark corner brackets -->
+        <path
+            android:pathData="M70,132L70,96L106,96 M406,96L442,96L442,132 M70,380L70,416L106,416 M406,416L442,416L442,380"
+            android:strokeWidth="6"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="square" />
+        <!-- Lower fold lines -->
+        <path
+            android:pathData="M101,359L215,239.4 M411,359L297,239.4"
+            android:strokeWidth="8"
+            android:strokeColor="#FFFFFFFF" />
+        <!-- Filament V -->
+        <path
+            android:pathData="M96,149L256,278L416,149"
+            android:strokeWidth="12"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineJoin="miter" />
+        <!-- Vertex square -->
+        <path
+            android:pathData="M242,264h28v28h-28z"
+            android:fillColor="#FFFFFFFF" />
+        <!-- Envelope frame -->
+        <path
+            android:pathData="M96,148h320v216h-320z"
+            android:strokeWidth="12"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineJoin="miter" />
+    </group>
+</vector>

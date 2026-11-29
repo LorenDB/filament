@@ -121,7 +121,7 @@ GRADLE_TASK="assembleDebug"
 APK_PATH="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 if [[ "$PROFILE" == "release" ]]; then
     GRADLE_TASK="assembleRelease"
-    APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release-unsigned.apk"
+    APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
 fi
 
 echo "==> Running Gradle :app:$GRADLE_TASK..."

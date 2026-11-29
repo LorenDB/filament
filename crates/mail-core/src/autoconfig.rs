@@ -595,7 +595,22 @@ fn query_encode(s: &str) -> String {
     out
 }
 
+fn parse_nameservers_env(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn system_nameservers() -> Vec<String> {
+    if let Ok(env_servers) = std::env::var("FILAMENT_DNS_SERVERS") {
+        let servers = parse_nameservers_env(&env_servers);
+        if !servers.is_empty() {
+            return servers;
+        }
+    }
     let mut servers = Vec::new();
     if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in text.lines() {
@@ -610,7 +625,15 @@ fn system_nameservers() -> Vec<String> {
         }
     }
     if servers.is_empty() {
-        servers.push("127.0.0.53".to_string());
+        #[cfg(target_os = "android")]
+        {
+            servers.push("1.1.1.1".to_string());
+            servers.push("8.8.8.8".to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            servers.push("127.0.0.53".to_string());
+        }
     }
     servers
 }
@@ -1296,5 +1319,18 @@ mod tests {
         assert_eq!(chosen.target, "imap.example.com");
         assert_eq!(chosen.priority, 0);
         assert_eq!(chosen.port, 993);
+    }
+
+    #[test]
+    fn parse_nameservers_env_splits_commas_and_whitespace() {
+        assert_eq!(
+            parse_nameservers_env(" 192.168.1.1, 2001:4860:4860::8888  1.1.1.1 , "),
+            vec![
+                "192.168.1.1".to_string(),
+                "2001:4860:4860::8888".to_string(),
+                "1.1.1.1".to_string(),
+            ]
+        );
+        assert!(parse_nameservers_env(" ,  \n ").is_empty());
     }
 }

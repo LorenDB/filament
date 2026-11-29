@@ -339,6 +339,7 @@ pub extern "system" fn Java_dev_lorendb_filamentmail_NativeBridge_nativeInit<'lo
     });
     let _ = HOST.set(Arc::clone(&host));
 
+    mail_core::imap_smtp::init_tls();
     android_bridge::set_initial_dark_mode(dark_mode != 0);
     let callbacks: Arc<dyn AndroidCallbacks> = Arc::clone(&host) as Arc<dyn AndroidCallbacks>;
     android_bridge::set_android_callbacks(callbacks);

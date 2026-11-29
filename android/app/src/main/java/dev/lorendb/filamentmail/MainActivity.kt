@@ -6,11 +6,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.system.Os
+import android.util.Log
 import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -33,6 +35,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         configureStorageEnvironment()
+        configureDnsEnvironment()
         secrets = FilamentSecrets(applicationContext)
 
         surfaceView = FilamentSurfaceView(this)
@@ -49,6 +52,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        configureDnsEnvironment()
         NativeBridge.nativeAppLifecycle(true)
     }
 
@@ -109,7 +113,8 @@ class MainActivity : Activity() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 startActivity(intent)
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                Log.e("FilamentMail", "openUrl failed for $url", err)
             }
         }
     }
@@ -218,6 +223,20 @@ class MainActivity : Activity() {
         Os.setenv("XDG_STATE_HOME", stateDir, true)
         Os.setenv("XDG_CACHE_HOME", cache, true)
         Os.setenv("XDG_DOWNLOAD_DIR", downloadsDir, true)
+    }
+
+    private fun configureDnsEnvironment() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val active = cm.activeNetwork ?: return
+            val props = cm.getLinkProperties(active) ?: return
+            val servers = props.dnsServers.mapNotNull { it.hostAddress }.filter { it.isNotBlank() }
+            if (servers.isNotEmpty()) {
+                Os.setenv("FILAMENT_DNS_SERVERS", servers.joinToString(","), true)
+            }
+        } catch (err: Throwable) {
+            Log.w("FilamentMail", "configureDnsEnvironment failed", err)
+        }
     }
 
     private fun configureEdgeToEdge() {

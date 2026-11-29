@@ -28,6 +28,6 @@ native-tls = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 imap = { version = "3.0.0-alpha.15", default-features = false }
-lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "pool", "rustls-tls", "hostname", "builder"] }
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "pool", "rustls-tls", "ring", "hostname", "builder"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"

@@ -4050,6 +4050,8 @@ impl MailApp {
             } else {
                 "Fill in email, password/app-password, IMAP host, and SMTP host.".to_string()
             });
+            self.onboard_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.add_account_scroll.set_offset(point(px(0.0), px(0.0)));
             cx.notify();
             return;
         }
@@ -4181,8 +4183,12 @@ impl MailApp {
                         }
                     }
                     Err(err) => {
+                        #[cfg(target_os = "android")]
+                        log::warn!("Account connection failed: {err}");
                         app.add_oauth_url = None;
                         app.add_error = Some(err);
+                        app.onboard_scroll.set_offset(point(px(0.0), px(0.0)));
+                        app.add_account_scroll.set_offset(point(px(0.0), px(0.0)));
                         app.set_error("Account verification failed");
                     }
                 }
@@ -4341,6 +4347,8 @@ impl MailApp {
     /// that arrives while a dialog is open also floats above the dialog.
     fn set_error(&mut self, text: impl Into<String>) {
         self.status_toast = text.into();
+        #[cfg(target_os = "android")]
+        log::warn!("UI error: {}", self.status_toast);
         self.status_level = StatusLevel::Error;
         self.status_set_at = Instant::now();
         self.status_gen += 1;
@@ -9056,6 +9064,7 @@ impl MailApp {
             "Connect & Save"
         };
 
+        let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
         let panel = fl_panel(theme, true, true)
             .w(responsive_modal_width(viewport_w, 600.0))
             .flex()
@@ -9077,7 +9086,7 @@ impl MailApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Add mail account"),
                     )
-                    .child(if viewport_w < MOBILE_BREAKPOINT_WIDTH {
+                    .child(if mobile {
                         fl_icon_button_untipped(
                             "btn-compose-close-x",
                             Icon::Close,
@@ -9116,7 +9125,7 @@ impl MailApp {
                         fl_button(
                             "btn-add-cancel",
                             "Cancel",
-                            Some("Esc".into()),
+                            if mobile { None } else { Some("Esc".into()) },
                             ButtonVariant::Secondary,
                             theme,
                         )
@@ -9130,7 +9139,11 @@ impl MailApp {
                         fl_button(
                             "btn-add-submit",
                             connect_label,
-                            Some("Ctrl+Enter".into()),
+                            if mobile {
+                                None
+                            } else {
+                                Some("Ctrl+Enter".into())
+                            },
                             ButtonVariant::Signal,
                             theme,
                         )
