@@ -1072,6 +1072,7 @@ impl MailApp {
         })
         .detach();
         app.track_window_state(window, cx);
+        crate::html_view::prewarm();
 
         if !app.demo_mode && !app.config.accounts.is_empty() {
             app.trigger_sync(cx);

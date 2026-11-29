@@ -17,6 +17,7 @@ mod worker;
 mod bench;
 
 pub use cache::{HtmlViewCache, HtmlViewKey};
+pub use worker::prewarm;
 
 use blitz_dom::{BaseDocument, DocumentConfig, UserAgentStylesheet};
 use blitz_html::DocumentHtmlParser;

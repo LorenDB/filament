@@ -1,9 +1,15 @@
 //! Headless tests of the worker pipeline, plus a before/after benchmark.
 //!
 //! `cargo test -p filament-app html_view::bench -- --ignored --nocapture`
-//! runs the benchmark on a heavy fixture (many large data: images, ~20 000 px
-//! tall body) and prints timings for the old synchronous pipeline (replicated
-//! below) and the new worker/tiled one.
+//! runs the benchmarks:
+//!
+//! * a heavy fixture (many large data: images, ~20 000 px tall body), with
+//!   timings for the old synchronous pipeline (replicated below) and the new
+//!   worker/tiled one;
+//! * a typical newsletter opened several times in a row (per-email cost once
+//!   the render threads are warm);
+//! * the same newsletter with 30 remote photos from a loopback server, with
+//!   and without unresponsive tracking-pixel hosts.
 
 use super::{
     HtmlPalette, HtmlRenderOptions,
@@ -503,4 +509,135 @@ fn bench_heavy_page() {
         visible: Some((vis.0 + 1.0, vis.1 + 1.0)),
     });
     println!("AFTER per-frame UI cost of a scroll (viewport message): {}", ms(t.elapsed()));
+}
+
+/// A typical marketing newsletter: nested layout tables, several font stacks,
+/// emoji and a little non-Latin text, no images.
+fn newsletter_html(seed: usize) -> String {
+    let mut rows = String::new();
+    for i in 0..40 {
+        rows.push_str(&format!(
+            r#"<tr><td style="padding:16px 24px;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:15px;line-height:22px;color:#333">
+            <h2 style="font-family:Georgia,'Times New Roman',serif;font-size:22px;margin:0 0 8px">Story {seed}-{i}: something happened 🎉</h2>
+            <p style="margin:0 0 12px">Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Café — naïve “quotes” ✓ → ★</p>
+            <table role="presentation" width="100%"><tr>
+              <td width="50%" style="font-family:'Segoe UI',Roboto,Ubuntu,sans-serif;font-size:13px;color:#666">Ελληνικά · Русский · 日本語 {i}</td>
+              <td width="50%" align="right"><a href="https://example.com/{seed}/{i}" style="background:#0a66c2;color:#fff;padding:8px 14px;border-radius:4px;text-decoration:none;font-family:Arial,sans-serif;font-weight:bold">Read more</a></td>
+            </tr></table></td></tr>"#
+        ));
+    }
+    format!(
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html><head><meta charset="utf-8"><style>
+  body {{ margin:0; background:#f4f4f4; }}
+  .wrap {{ max-width:600px; margin:0 auto; background:#fff; }}
+  @media (max-width:600px) {{ .wrap {{ width:100% !important; }} }}
+</style></head><body>
+<table role="presentation" class="wrap" width="600" align="center" cellpadding="0" cellspacing="0">
+<tr><td style="padding:24px;font-family:Verdana,Geneva,sans-serif;font-size:28px;font-weight:bold">Weekly digest</td></tr>
+{rows}
+<tr><td style="padding:24px;font-family:Tahoma,sans-serif;font-size:11px;color:#999">You are receiving this because you signed up. Unsubscribe.</td></tr>
+</table></body></html>"#
+    )
+}
+
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn bench_newsletter_open() {
+    let key = LayoutKey::new(820.0, 2.0);
+    let visible = (0.0, 900.0);
+    for n in 0..6 {
+        let html = newsletter_html(n);
+        let bytes = html.len();
+        let t = Instant::now();
+        let (mut h, _) = Harness::new(html);
+        h.viewport(820.0, 2.0, visible);
+        let first = h
+            .wait_covered(key, visible, Duration::from_secs(120))
+            .expect("tiles never arrived");
+        h.settle(Duration::from_millis(400), Duration::from_secs(30));
+        println!(
+            "newsletter #{n} ({} KiB): first screen {} (total incl. settle {})",
+            bytes / 1024,
+            ms(first),
+            ms(t.elapsed()),
+        );
+    }
+}
+
+/// Loopback image server: every request sleeps `latency`, then answers with a
+/// PNG. Paths ending in `/slow` sleep `slow` instead (a stalled tracker host).
+fn image_server(latency: Duration, slow: Duration) -> u16 {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let png = Arc::new(noisy_png(600, 300, 7));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let png = png.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                std::thread::sleep(if path.ends_with("/slow") { slow } else { latency });
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png.len()
+                );
+                let _ = stream.write_all(&png);
+            });
+        }
+    });
+    port
+}
+
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn bench_newsletter_remote_images() {
+    let key = LayoutKey::new(820.0, 2.0);
+    let visible = (0.0, 900.0);
+    let port = image_server(Duration::from_millis(250), Duration::from_secs(8));
+    // Trackers live on their own host, as in real newsletters.
+    let tracker_port = image_server(Duration::from_millis(250), Duration::from_secs(8));
+    for (label, trackers) in [("no stalled hosts", 0), ("6 stalled trackers", 6)] {
+        let mut imgs = String::new();
+        for i in 0..trackers {
+            imgs.push_str(&format!(
+                r#"<img src="http://127.0.0.1:{tracker_port}/t{i}/slow" width="1" height="1">"#
+            ));
+        }
+        for i in 0..30 {
+            imgs.push_str(&format!(
+                r#"<p><img src="http://127.0.0.1:{port}/c{trackers}/img{i}.png" style="display:block;width:100%"></p>"#
+            ));
+        }
+        let html = newsletter_html(100 + trackers).replace(
+            "<tr><td style=\"padding:24px;font-family:Verdana",
+            &format!("<tr><td>{imgs}</td></tr><tr><td style=\"padding:24px;font-family:Verdana"),
+        );
+        let mut o = opts();
+        o.allow_remote_images = true;
+        o.adapt_dark = true;
+        let t = Instant::now();
+        let (mut h, _) = Harness::new_with_opts(html, o);
+        h.viewport(820.0, 2.0, visible);
+        let first = h
+            .wait_covered(key, visible, Duration::from_secs(120))
+            .expect("tiles never arrived");
+        // All 30 photos laid out (each ~276 css px tall).
+        while h.content_h.unwrap_or(0.0) < 15_000.0 && t.elapsed() < Duration::from_secs(60) {
+            h.pump(Duration::from_millis(50));
+        }
+        let images_in = t.elapsed();
+        let images_visible = h.wait_covered(key, visible, Duration::from_secs(60));
+        println!(
+            "remote images, {label}: first screen {} ; all images laid out {} ; repainted +{}",
+            ms(first),
+            ms(images_in),
+            images_visible.map(ms).unwrap_or_else(|| "never".into()),
+        );
+    }
 }

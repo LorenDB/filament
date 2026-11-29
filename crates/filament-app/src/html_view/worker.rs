@@ -19,7 +19,9 @@ use crate::html_dark;
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use atomic_refcell::AtomicRefCell;
-use blitz_dom::{BaseDocument, Document, DocumentConfig, UserAgentStylesheet, local_name};
+use blitz_dom::{
+    BaseDocument, Document, DocumentConfig, FontContext, UserAgentStylesheet, local_name,
+};
 use blitz_traits::{
     events::{
         BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, Point as BlitzPoint,
@@ -29,6 +31,7 @@ use blitz_traits::{
     net::Url,
     shell::{ClipboardError, ColorScheme, ShellProvider, Viewport},
 };
+use fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use gpui::{CursorStyle, Pixels, Point, RenderImage};
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
@@ -190,7 +193,14 @@ pub fn assign() -> (flume::Sender<Cmd>, Arc<AtomicUsize>) {
     (w.tx.clone(), w.load.clone())
 }
 
+/// Starts the render threads and loads their fonts ahead of the first email.
+pub fn prewarm() {
+    workers();
+}
+
 fn worker_main(rx: flume::Receiver<Cmd>, self_tx: flume::Sender<Cmd>) {
+    // Font setup is the bulk of a first document's cost; pay it before one exists.
+    drop(document_fonts());
     let mut docs: HashMap<ViewId, DocSlot> = HashMap::new();
     loop {
         let deadline = docs.values().filter_map(DocSlot::deadline).min();
@@ -289,6 +299,31 @@ fn handle_cmd(docs: &mut HashMap<ViewId, DocSlot>, cmd: Cmd, self_tx: &flume::Se
             docs.remove(&id);
         }
     }
+}
+
+/// A copy of this render thread's system font collection, for one document.
+///
+/// Left to itself, Blitz builds a new collection for every document: it loads a
+/// fresh fontconfig configuration, builds its font list and family-name map, and
+/// starts with empty font file and fallback caches, for every email opened. Here
+/// that happens once per render thread. Copies share the system font list and
+/// the loaded font files; fonts an email registers (`@font-face`) stay in its
+/// own copy.
+fn document_fonts() -> FontContext {
+    thread_local! {
+        static FONTS: FontContext = {
+            let mut collection = Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: true,
+            });
+            collection.register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT)), None);
+            FontContext {
+                source_cache: SourceCache::new_shared(),
+                collection,
+            }
+        };
+    }
+    FONTS.with(FontContext::clone)
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +446,7 @@ impl DocSlot {
             shell_provider: Some(Arc::new(EmailShellProvider {
                 events: args.events.clone(),
             })),
+            font_ctx: Some(document_fonts()),
             ..Default::default()
         };
         let adapt_pending = args
@@ -751,16 +787,17 @@ impl DocSlot {
             visible
         };
         let (first, last) = tiles_for_range(range.0, range.1, scale, total)?;
+        let stale = |i: &u32| self.sent.get(i) != Some(&self.paint_gen);
+        if !allow_margin {
+            // On screen: top down, the order the email is read in.
+            return (first..=last).find(stale);
+        }
         let center = (visible.0 + visible.1) * 0.5 * scale / TILE_PX as f32;
-        let mut candidates: Vec<u32> = (first..=last)
-            .filter(|i| self.sent.get(i) != Some(&self.paint_gen))
-            .collect();
-        candidates.sort_by(|a, b| {
+        (first..=last).filter(stale).min_by(|a, b| {
             let da = (*a as f32 + 0.5 - center).abs();
             let db = (*b as f32 + 0.5 - center).abs();
             da.total_cmp(&db)
-        });
-        candidates.first().copied()
+        })
     }
 
     fn render_tile(&mut self, index: u32) {

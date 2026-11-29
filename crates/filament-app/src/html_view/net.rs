@@ -4,8 +4,10 @@
 //! UI thread nor the document workers ever block on I/O or image decoding:
 //!
 //! * a *local* pool (data: URIs, cid: parts from SQLite, cache hits), and
-//! * a *remote* pool capped at [`REMOTE_THREADS`] concurrent requests
-//!   app-wide, sharing a single `ureq` agent.
+//! * a *remote* pool of [`REMOTE_THREADS`] fetchers sharing a single `ureq`
+//!   agent, with at most [`PER_HOST`] requests to one host at a time, so a
+//!   slow or unresponsive host (often a tracking pixel's) only ever holds its
+//!   own slots while images from other hosts keep loading.
 //!
 //! Remote responses (and cid parts) are kept in a byte-bounded LRU keyed by
 //! URL so re-renders (theme toggles, "Load images", going back to a thread)
@@ -17,20 +19,25 @@ use base64::{
     alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
-use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
 use mail_core::MailDb;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::Cursor,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-pub const REMOTE_THREADS: usize = 6;
+/// Remote requests in flight app-wide.
+pub const REMOTE_THREADS: usize = 16;
+/// Remote requests in flight to one host (what browsers allow over HTTP/1.1).
+pub const PER_HOST: usize = 6;
+/// A host that hasn't accepted the connection by then is given up on.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub const LOCAL_THREADS: usize = 2;
 pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const REMOTE_BODY_LIMIT: u64 = 8 * 1024 * 1024;
@@ -201,9 +208,99 @@ fn local_pool() -> &'static Pool {
     POOL.get_or_init(|| Pool::new(LOCAL_THREADS, "html-local"))
 }
 
-fn remote_pool() -> &'static Pool {
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new(REMOTE_THREADS, "html-fetch"))
+/// Remote fetch queue: requests start oldest first, skipping any whose host is
+/// already at [`PER_HOST`].
+#[derive(Default)]
+struct FetchQueue {
+    waiting: VecDeque<(String, String)>,
+    per_host: HashMap<String, usize>,
+}
+
+impl FetchQueue {
+    /// Takes the oldest request whose host has a free slot, and counts it.
+    fn take(&mut self) -> Option<(String, String)> {
+        let pos = self
+            .waiting
+            .iter()
+            .position(|(host, _)| self.per_host.get(host).copied().unwrap_or(0) < PER_HOST)?;
+        let (host, url) = self.waiting.remove(pos)?;
+        *self.per_host.entry(host.clone()).or_default() += 1;
+        Some((host, url))
+    }
+
+    fn finish(&mut self, host: &str) {
+        if let Some(n) = self.per_host.get_mut(host) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_host.remove(host);
+            }
+        }
+    }
+}
+
+struct RemotePool {
+    queue: Mutex<FetchQueue>,
+    ready: Condvar,
+}
+
+fn remote_pool() -> &'static RemotePool {
+    static POOL: OnceLock<RemotePool> = OnceLock::new();
+    let mut created = false;
+    let pool = POOL.get_or_init(|| {
+        created = true;
+        RemotePool {
+            queue: Mutex::new(FetchQueue::default()),
+            ready: Condvar::new(),
+        }
+    });
+    if created {
+        for i in 0..REMOTE_THREADS {
+            let _ = std::thread::Builder::new()
+                .name(format!("html-fetch-{i}"))
+                .spawn(move || pool.run());
+        }
+    }
+    pool
+}
+
+impl RemotePool {
+    fn push(&self, url: String) {
+        let host = url_host(&url);
+        if let Ok(mut q) = self.queue.lock() {
+            q.waiting.push_back((host, url));
+        }
+        self.ready.notify_one();
+    }
+
+    fn run(&self) {
+        loop {
+            let Ok(mut q) = self.queue.lock() else { return };
+            let (host, url) = loop {
+                if let Some(job) = q.take() {
+                    break job;
+                }
+                q = match self.ready.wait(q) {
+                    Ok(q) => q,
+                    Err(_) => return,
+                };
+            };
+            drop(q);
+            run_remote(url);
+            if let Ok(mut q) = self.queue.lock() {
+                q.finish(&host);
+            }
+            // A slot on `host` opened: a request held back for it may start.
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// The host (and port) a URL connects to; the whole URL if it has none.
+fn url_host(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+        .unwrap_or_else(|| url.to_string())
 }
 
 fn agent() -> &'static ureq::Agent {
@@ -211,6 +308,7 @@ fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .build()
             .into()
     })
@@ -265,7 +363,7 @@ fn fetch_remote(url: String, handler: Box<dyn NetHandler>, ctx: Arc<DocNet>) {
         }
         map.insert(url.clone(), vec![Waiter { handler, ctx }]);
     }
-    remote_pool().spawn(Box::new(move || run_remote(url)));
+    remote_pool().push(url);
 }
 
 fn run_remote(url: String) {
@@ -636,6 +734,33 @@ mod tests {
         // Non-images pass through untouched.
         let css = Bytes::from_static(b"body { color: red }");
         assert_eq!(constrain_image(css.clone()).unwrap(), css);
+    }
+
+    #[test]
+    fn fetch_queue_caps_each_host_and_lets_other_hosts_pass() {
+        let mut q = FetchQueue::default();
+        for i in 0..PER_HOST + 2 {
+            q.waiting
+                .push_back((url_host("https://slow.example/p"), format!("https://slow.example/{i}")));
+        }
+        q.waiting
+            .push_back((url_host("https://cdn.example/a.png"), "https://cdn.example/a.png".into()));
+        for _ in 0..PER_HOST {
+            assert!(q.take().unwrap().1.starts_with("https://slow.example/"));
+        }
+        // The slow host is full: the later request to another host goes first.
+        assert_eq!(q.take().unwrap().1, "https://cdn.example/a.png");
+        assert!(q.take().is_none());
+        q.finish(&url_host("https://slow.example/"));
+        assert_eq!(q.take().unwrap().1, format!("https://slow.example/{PER_HOST}"));
+        assert!(q.take().is_none());
+    }
+
+    #[test]
+    fn url_host_includes_the_port() {
+        assert_eq!(url_host("https://a.example/x.png"), "a.example:443");
+        assert_eq!(url_host("http://a.example/x.png"), "a.example:80");
+        assert_eq!(url_host("http://127.0.0.1:8080/x"), "127.0.0.1:8080");
     }
 
     #[test]
