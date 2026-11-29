@@ -48,5 +48,10 @@ Changes from upstream:
   safe-area/IME inset reporting, and a host callback bridge (`gpui::android_bridge`).
 - `src/window.rs`: skip the 1-second post-input re-present loop on Android as
   well as Linux.
+- `src/app.rs`, `src/platform.rs`, `src/platform/linux/{platform,wayland/client,x11/client}.rs`:
+  `App::set_quit_when_last_window_closes(false)` keeps the Linux run loop going
+  after the last window closes (upstream always stops it), so the app can stay
+  in the tray and reopen a window later. The `Platform` method defaults to a
+  no-op, so other platforms are unchanged.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

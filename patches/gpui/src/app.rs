@@ -750,6 +750,13 @@ impl App {
         self.platform.quit();
     }
 
+    /// Whether the application quits when its last window closes (the default on
+    /// Linux). Pass `false` to keep running with no windows, for example in a tray,
+    /// until [`App::quit`] is called.
+    pub fn set_quit_when_last_window_closes(&self, quit: bool) {
+        self.platform.set_quit_when_last_window_closes(quit);
+    }
+
     /// Schedules all windows in the application to be redrawn. This can be called
     /// multiple times in an update cycle and still result in a single redraw.
     pub fn refresh_windows(&mut self) {

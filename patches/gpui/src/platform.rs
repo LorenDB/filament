@@ -178,6 +178,9 @@ pub(crate) trait Platform: 'static {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
     fn quit(&self);
+    /// Whether closing the last window ends the run loop (the default). Only the
+    /// Linux platforms quit on their own; elsewhere this does nothing.
+    fn set_quit_when_last_window_closes(&self, _quit: bool) {}
     fn restart(&self, binary_path: Option<PathBuf>);
     fn activate(&self, ignoring_other_apps: bool);
     fn hide(&self);

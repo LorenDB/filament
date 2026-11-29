@@ -102,6 +102,8 @@ pub(crate) struct LinuxCommon {
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
+    /// Stop the run loop once no windows are left.
+    pub(crate) quit_when_last_window_closes: bool,
 }
 
 impl LinuxCommon {
@@ -128,6 +130,7 @@ impl LinuxCommon {
             callbacks,
             signal,
             menus: Vec::new(),
+            quit_when_last_window_closes: true,
         };
 
         (common, main_receiver)
@@ -172,6 +175,10 @@ impl<P: LinuxClient + 'static> Platform for P {
 
     fn quit(&self) {
         self.with_common(|common| common.signal.stop());
+    }
+
+    fn set_quit_when_last_window_closes(&self, quit: bool) {
+        self.with_common(|common| common.quit_when_last_window_closes = quit);
     }
 
     fn compositor_name(&self) -> &'static str {
