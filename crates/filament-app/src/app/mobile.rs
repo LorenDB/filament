@@ -55,10 +55,74 @@ pub(super) fn sync_system_bars(dark: bool) {
     }
 }
 
+pub(super) fn trigger_haptic() {
+    #[cfg(target_os = "android")]
+    {
+        gpui::android_bridge::haptic_feedback();
+    }
+}
+
 /// Width threshold below which the app switches from the multi-pane desktop
 /// layout to the single-pane mobile navigation layout.
 pub(super) const MOBILE_BREAKPOINT_WIDTH: f32 = 720.0;
 pub(super) const MOBILE_TOP_BAR_HEIGHT: f32 = 52.0;
+pub(super) const PULL_REFRESH_THRESHOLD_PX: f32 = 56.0;
+pub(super) const PULL_REFRESH_MAX_PX: f32 = 88.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PullOutcome {
+    Idle,
+    Pulling,
+    ArmedJustNow,
+    TriggerSync,
+    Released,
+}
+
+/// Pure step function for mobile pull-to-refresh overscroll.
+pub(super) fn pull_refresh_step(
+    current_px: &mut f32,
+    armed: &mut bool,
+    at_top: bool,
+    dy: f32,
+    ended: bool,
+    is_syncing: bool,
+) -> PullOutcome {
+    if ended {
+        if *current_px <= 0.0 {
+            *armed = false;
+            return PullOutcome::Idle;
+        }
+        let should_sync = *current_px >= PULL_REFRESH_THRESHOLD_PX && !is_syncing;
+        *current_px = 0.0;
+        *armed = false;
+        return if should_sync {
+            PullOutcome::TriggerSync
+        } else {
+            PullOutcome::Released
+        };
+    }
+
+    if at_top && dy > 0.0 {
+        let ratio = (*current_px / PULL_REFRESH_MAX_PX).clamp(0.0, 1.0);
+        let resistance = 0.58 * (1.0 - ratio * 0.55);
+        *current_px = (*current_px + dy * resistance).clamp(0.0, PULL_REFRESH_MAX_PX);
+        if *current_px >= PULL_REFRESH_THRESHOLD_PX && !*armed {
+            *armed = true;
+            return PullOutcome::ArmedJustNow;
+        }
+        return PullOutcome::Pulling;
+    }
+
+    if *current_px > 0.0 && dy < 0.0 {
+        *current_px = (*current_px + dy * 0.75).max(0.0);
+        if *current_px < PULL_REFRESH_THRESHOLD_PX {
+            *armed = false;
+        }
+        return PullOutcome::Pulling;
+    }
+
+    PullOutcome::Idle
+}
 
 pub(super) fn responsive_modal_width(viewport_w: f32, desktop_w: f32) -> Pixels {
     px(desktop_w.min((viewport_w - 16.0).max(280.0)))
@@ -950,5 +1014,175 @@ impl MailApp {
                     ),
             )
             .into_any_element()
+    }
+
+    pub(super) fn handle_mobile_pull_scroll(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let base_handle = self.thread_list_scroll.0.borrow().base_handle.clone();
+        let at_top = base_handle.offset().y >= px(-1.0);
+        let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
+        let ended = matches!(event.touch_phase, gpui::TouchPhase::Ended);
+
+        let outcome = pull_refresh_step(
+            &mut self.pull_refresh_px,
+            &mut self.pull_refresh_armed,
+            at_top,
+            dy,
+            ended,
+            self.is_syncing,
+        );
+
+        match outcome {
+            PullOutcome::Idle => {}
+            PullOutcome::Pulling => {
+                if self.pull_refresh_px > 0.0 {
+                    base_handle.set_offset(point(px(0.0), px(0.0)));
+                }
+                cx.notify();
+            }
+            PullOutcome::ArmedJustNow => {
+                base_handle.set_offset(point(px(0.0), px(0.0)));
+                trigger_haptic();
+                cx.notify();
+            }
+            PullOutcome::TriggerSync => {
+                self.trigger_sync(cx);
+                cx.notify();
+            }
+            PullOutcome::Released => {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn render_mobile_pull_indicator(
+        &self,
+        theme: &FilamentTheme,
+        width: f32,
+    ) -> Option<AnyElement> {
+        if self.pull_refresh_px <= 0.5 {
+            return None;
+        }
+        let progress = (self.pull_refresh_px / PULL_REFRESH_THRESHOLD_PX).clamp(0.0, 1.0);
+        let ready = progress >= 1.0;
+        let label = if self.is_syncing {
+            "Syncing…"
+        } else if ready {
+            "Release to refresh"
+        } else {
+            "Pull to refresh"
+        };
+        let accent = if ready || self.is_syncing {
+            theme.sig
+        } else {
+            theme.mute
+        };
+        let bar_w = (width * progress).max(0.0);
+
+        Some(
+            div()
+                .id("mobile-pull-refresh")
+                .relative()
+                .w_full()
+                .h(px(self.pull_refresh_px))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .bg(theme.surf)
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(if self.is_syncing {
+                    fl_spinner(self.spinner_frame, 14.0, theme).into_any_element()
+                } else {
+                    fl_icon(Icon::Sync, 14.0, accent)
+                })
+                .child(
+                    div()
+                        .text_color(accent)
+                        .text_size(px(12.0))
+                        .font_weight(if ready {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .h(px(2.0))
+                        .w(px(bar_w))
+                        .bg(accent),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_refresh_arms_triggers_and_resets() {
+        let mut pull = 0.0;
+        let mut armed = false;
+
+        // Pulling down while scrolled away from top does nothing.
+        assert_eq!(
+            pull_refresh_step(&mut pull, &mut armed, false, 40.0, false, false),
+            PullOutcome::Idle
+        );
+        assert_eq!(pull, 0.0);
+
+        // Pulling down at top accumulates with resistance, then arms at threshold.
+        assert_eq!(
+            pull_refresh_step(&mut pull, &mut armed, true, 40.0, false, false),
+            PullOutcome::Pulling
+        );
+        assert!(pull > 0.0 && pull < PULL_REFRESH_THRESHOLD_PX);
+        assert!(!armed);
+
+        let mut hit_armed = false;
+        for _ in 0..8 {
+            if pull_refresh_step(&mut pull, &mut armed, true, 30.0, false, false)
+                == PullOutcome::ArmedJustNow
+            {
+                hit_armed = true;
+            }
+        }
+        assert!(hit_armed);
+        assert!(armed);
+        assert!(pull >= PULL_REFRESH_THRESHOLD_PX && pull <= PULL_REFRESH_MAX_PX);
+
+        // Releasing triggers sync and resets pull state.
+        assert_eq!(
+            pull_refresh_step(&mut pull, &mut armed, true, 0.0, true, false),
+            PullOutcome::TriggerSync
+        );
+        assert_eq!(pull, 0.0);
+        assert!(!armed);
+    }
+
+    #[test]
+    fn pull_refresh_cancels_when_pushed_back_or_released_early() {
+        let mut pull = 0.0;
+        let mut armed = false;
+
+        pull_refresh_step(&mut pull, &mut armed, true, 30.0, false, false);
+        assert!(pull > 0.0 && pull < PULL_REFRESH_THRESHOLD_PX);
+        assert_eq!(
+            pull_refresh_step(&mut pull, &mut armed, true, 0.0, true, false),
+            PullOutcome::Released
+        );
+        assert_eq!(pull, 0.0);
     }
 }

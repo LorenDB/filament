@@ -316,7 +316,7 @@ pub(crate) fn finish_activity() {
     }
 }
 
-pub(crate) fn haptic_feedback() {
+pub fn haptic_feedback() {
     if let Some(cb) = CALLBACKS.get() {
         cb.haptic_feedback();
     }

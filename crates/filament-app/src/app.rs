@@ -690,6 +690,10 @@ pub struct MailApp {
     mobile_drawer_open: bool,
     /// Mobile top-bar inline search visibility.
     mobile_search_open: bool,
+    /// Current pull-to-refresh drag height on the mobile thread list (dp).
+    pull_refresh_px: f32,
+    /// Whether the current pull-to-refresh gesture has crossed the trigger threshold.
+    pull_refresh_armed: bool,
     /// Last soft-keyboard visibility sent to Android IME.
     last_soft_keyboard: bool,
     /// Last status/nav bar dark-mode state sent to Android.
@@ -1041,6 +1045,8 @@ impl MailApp {
             cached_visible: None,
             mobile_drawer_open: false,
             mobile_search_open: false,
+            pull_refresh_px: 0.0,
+            pull_refresh_armed: false,
             last_soft_keyboard: false,
             last_system_bars_dark: None,
         };
@@ -6634,11 +6640,21 @@ impl MailApp {
         };
 
         let mut container = div()
+            .id("thread-list-container")
             .bg(theme.bg)
             .flex()
             .flex_col();
         if mobile {
-            container = container.flex_1().w_full().min_h_0();
+            container = container
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .on_scroll_wheel(cx.listener(|this, event, _, cx| {
+                    this.handle_mobile_pull_scroll(event, cx);
+                }));
+            if let Some(pull) = self.render_mobile_pull_indicator(theme, width) {
+                container = container.child(pull);
+            }
         } else {
             container = container
                 .w(px(width))
