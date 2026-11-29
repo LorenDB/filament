@@ -141,6 +141,11 @@ impl SelectableText {
         self.current_match_bg = current_color;
     }
 
+    /// Which of the marked matches is `range`.
+    pub fn match_index_for(&self, range: &Range<usize>) -> Option<usize> {
+        self.matches.iter().position(|m| m == range)
+    }
+
     pub fn clear_matches(&mut self) {
         self.matches.clear();
         self.current_match = None;

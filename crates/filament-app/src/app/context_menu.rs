@@ -445,7 +445,7 @@ impl MailApp {
             .find(|m| m.id == message_id)
     }
 
-    fn plain_body_views(&self, message_id: &str) -> Option<&Vec<Entity<SelectableText>>> {
+    pub(super) fn plain_body_views(&self, message_id: &str) -> Option<&Vec<Entity<SelectableText>>> {
         self.plain_views
             .get(&format!("{}|{:?}|{}", message_id, self.theme_mode, self.zoom_percent))
     }

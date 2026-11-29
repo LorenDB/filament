@@ -1,6 +1,7 @@
 mod account_edit;
 mod context_menu;
 mod drafts;
+mod find;
 mod folders;
 mod links;
 mod mobile;
@@ -85,6 +86,7 @@ enum ActiveInput {
     AddSmtpHost,
     SettingsDisplayName,
     SettingsSignature,
+    Find,
     FolderName,
 }
 
@@ -133,6 +135,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Compose new message",
         command: Command::Compose,
+    },
+    PaletteCommand {
+        label: "Find in conversation",
+        command: Command::FindInMessage,
     },
     PaletteCommand {
         label: "Close open conversation",
@@ -808,6 +814,13 @@ pub struct MailApp {
     quit_prompt: bool,
     /// People from cached mail, for completing recipients; rebuilt after the cache changes.
     contacts_cache: RefCell<Option<Arc<Vec<mail_core::contacts::Contact>>>>,
+    /// Find in message: the bar, its text, the matches in the open conversation, and the
+    /// message headers' child positions in the reader (to scroll to).
+    find_open: bool,
+    find_query: TextBuffer,
+    find_matches: Vec<find::FindMatch>,
+    find_current: usize,
+    reader_header_children: Vec<(String, usize)>,
     /// The highlighted recipient suggestion, and whether Esc put the list away.
     suggest_index: usize,
     suggest_hidden: bool,
@@ -1259,6 +1272,11 @@ impl MailApp {
             quit_when_idle: false,
             quit_prompt: false,
             contacts_cache: RefCell::new(None),
+            find_open: false,
+            find_query: TextBuffer::new(),
+            find_matches: Vec::new(),
+            find_current: 0,
+            reader_header_children: Vec::new(),
             suggest_index: 0,
             suggest_hidden: false,
             multi_selected: Vec::new(),
@@ -2023,6 +2041,11 @@ impl MailApp {
         }
 
         self.selected_thread_id = Some(thread_id.clone());
+        self.find_open = false;
+        self.find_matches.clear();
+        if self.active_input == ActiveInput::Find {
+            self.active_input = ActiveInput::None;
+        }
         self.hovered_link = None;
         self.allow_remote_images_once = false;
         self.refresh_html_views(cx);
@@ -2074,6 +2097,8 @@ impl MailApp {
     fn close_selected_thread(&mut self, cx: &mut Context<Self>) {
         self.stash_quick_reply();
         self.selected_thread_id = None;
+        self.find_open = false;
+        self.find_matches.clear();
         self.hovered_link = None;
         self.allow_remote_images_once = false;
         self.collapsed_messages.clear();
@@ -5581,6 +5606,7 @@ impl MailApp {
             Command::Delete => self.act_and_advance(cx, Self::delete_selected),
             Command::ToggleFlag => self.act_and_advance(cx, Self::toggle_flag_selected),
             Command::ToggleUnread => self.toggle_unread_selected(cx),
+            Command::FindInMessage => self.open_find(cx),
             Command::Search => {
                 self.active_input = ActiveInput::Search;
                 cx.notify();
@@ -5689,6 +5715,7 @@ impl MailApp {
             ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&self.settings_name_buffer),
             ActiveInput::SettingsSignature => Some(&self.signature_buffer),
+            ActiveInput::Find => Some(&self.find_query),
             ActiveInput::FolderName => Some(&self.folder_name),
             ActiveInput::None => None,
         }
@@ -5712,6 +5739,7 @@ impl MailApp {
             ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&mut self.settings_name_buffer),
             ActiveInput::SettingsSignature => Some(&mut self.signature_buffer),
+            ActiveInput::Find => Some(&mut self.find_query),
             ActiveInput::FolderName => Some(&mut self.folder_name),
             ActiveInput::None => None,
         }
@@ -5726,6 +5754,7 @@ impl MailApp {
                 self.ensure_valid_selection(cx);
             }
             ActiveInput::Palette => self.palette_index = 0,
+            ActiveInput::Find => self.recompute_find(cx),
             ActiveInput::ComposeTo
             | ActiveInput::ComposeCc
             | ActiveInput::ComposeBcc
@@ -6009,6 +6038,10 @@ impl MailApp {
                 self.close_dialogs(cx);
                 cx.stop_propagation();
                 return;
+            } else if self.find_open {
+                self.close_find(cx);
+                cx.stop_propagation();
+                return;
             } else if self.compose_open && self.active_input.is_compose() {
                 self.request_close_compose(cx);
                 cx.stop_propagation();
@@ -6164,6 +6197,7 @@ impl MailApp {
                     }
                     ActiveInput::SettingsDisplayName => self.save_settings_display_name(cx),
                     ActiveInput::SettingsSignature => self.save_signature(cx),
+                    ActiveInput::Find => self.find_step(if ks.modifiers.shift { -1 } else { 1 }, cx),
                     ActiveInput::FolderName => self.submit_folder_dialog(cx),
                     ActiveInput::Palette | ActiveInput::None => {}
                 },
@@ -8968,6 +9002,10 @@ impl MailApp {
             }
         }
 
+        self.reader_header_children = spans
+            .iter()
+            .map(|s| (thread.messages[s.msg_index].id.clone(), s.header_child))
+            .collect();
         let pinned = pinned_reader_header(&self.reader_scroll, &spans);
         let mut scroll_port =
             fl_yscroll(&self.reader_scroll, theme, "reader-sb", thread_scroll).flex_1();
@@ -9229,6 +9267,7 @@ impl MailApp {
                     .pb(px(if mobile { 6.0 } else { 8.0 }))
                     .child(header_panel),
             )
+            .children(self.render_find_bar(theme, cx))
             .child(scroll_port)
             .child(composer)
             .into_any_element()

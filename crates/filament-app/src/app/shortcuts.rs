@@ -35,6 +35,7 @@ pub(super) enum Command {
     ToggleFlag,
     ToggleUnread,
     Search,
+    FindInMessage,
     Sync,
     ToggleHtml,
     AddAccount,
@@ -50,7 +51,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 28] = [
+    pub(super) const ALL: [Self; 29] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -71,6 +72,7 @@ impl Command {
         Self::ToggleFlag,
         Self::ToggleUnread,
         Self::Search,
+        Self::FindInMessage,
         Self::Sync,
         Self::ToggleHtml,
         Self::AddAccount,
@@ -100,6 +102,7 @@ impl Command {
             Self::ToggleFlag => "toggle_flag",
             Self::ToggleUnread => "toggle_unread",
             Self::Search => "search",
+            Self::FindInMessage => "find_in_message",
             Self::Sync => "sync",
             Self::ToggleHtml => "toggle_html",
             Self::AddAccount => "add_account",
@@ -134,6 +137,7 @@ impl Command {
             Self::ToggleFlag => "Flag / unflag",
             Self::ToggleUnread => "Mark read / unread",
             Self::Search => "Search",
+            Self::FindInMessage => "Find in the open conversation",
             Self::Sync => "Sync all accounts",
             Self::ToggleHtml => "Toggle HTML / plain text",
             Self::AddAccount => "Add mail account",
@@ -181,7 +185,8 @@ impl Command {
             Self::Delete => &["delete"],
             Self::ToggleFlag => &[],
             Self::ToggleUnread => &[],
-            Self::Search => &["ctrl-f"],
+            Self::Search => &["ctrl-shift-f"],
+            Self::FindInMessage => &["ctrl-f"],
             Self::Sync => &["f5"],
             Self::ToggleHtml => &[],
             Self::AddAccount => &[],
@@ -538,7 +543,8 @@ mod tests {
         assert_eq!(map.hint(Command::Compose), Some("Ctrl+N".into()));
         assert_eq!(map.hint(Command::Reply), Some("Ctrl+R".into()));
         assert_eq!(map.hint(Command::ReplyAll), Some("Ctrl+Shift+R".into()));
-        assert_eq!(map.hint(Command::Search), Some("Ctrl+F".into()));
+        assert_eq!(map.hint(Command::Search), Some("Ctrl+Shift+F".into()));
+        assert_eq!(map.hint(Command::FindInMessage), Some("Ctrl+F".into()));
         assert_eq!(map.hint(Command::Sync), Some("F5".into()));
         assert_eq!(map.hint(Command::Delete), Some("Delete".into()));
         assert_eq!(map.hint(Command::CommandPalette), Some("Ctrl+K".into()));
