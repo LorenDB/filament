@@ -179,7 +179,10 @@ fn build_app_menu(
 
 impl ActiveInput {
     pub(super) fn is_multiline(self) -> bool {
-        matches!(self, ActiveInput::QuickReply | ActiveInput::ComposeBody)
+        matches!(
+            self,
+            ActiveInput::QuickReply | ActiveInput::ComposeBody | ActiveInput::SettingsSignature
+        )
     }
 
     /// One of the composer's fields.
@@ -287,7 +290,12 @@ impl MailApp {
         self.compose_bcc.set_text(link.bcc.join(", "));
         self.compose_show_bcc = !link.bcc.is_empty();
         self.compose_subject.set_text(link.subject);
-        self.compose_body.set_text(link.body);
+        let body = match self.signature_block(&self.compose_account_id) {
+            Some(sig) if link.body.is_empty() => format!("\n\n{sig}"),
+            Some(sig) => format!("{}\n\n{sig}", link.body),
+            None => link.body,
+        };
+        self.compose_body.set_text(body);
         self.compose_attachments.clear();
         self.compose_in_reply_to = None;
         self.compose_references.clear();

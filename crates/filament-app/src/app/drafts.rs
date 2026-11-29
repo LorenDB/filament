@@ -234,6 +234,38 @@ impl MailApp {
         }
     }
 
+    // ---- signatures and quoting ---------------------------------------------------
+
+    /// The account's signature as it ends a message: the `-- ` marker line, then the text.
+    pub(super) fn signature_block(&self, account_id: &str) -> Option<String> {
+        let sig = self
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)?
+            .signature_text()?;
+        Some(format!("-- \n{sig}"))
+    }
+
+    /// What a reply typed in the reading pane sends: the text, the signature, and the
+    /// message it answers quoted below.
+    pub(super) fn quick_reply_outgoing_body(&self, thread_id: &str, typed: &str) -> String {
+        let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id) else {
+            return typed.to_string();
+        };
+        let mut body = typed.to_string();
+        if let Some(sig) = self.signature_block(&thread.account_id) {
+            body.push_str("\n\n");
+            body.push_str(&sig);
+        }
+        let self_emails = self.store.self_emails(&thread.account_id);
+        if let Some(quote) = thread.reply_quote(&self_emails) {
+            body.push_str("\n\n");
+            body.push_str(&quote);
+        }
+        body
+    }
+
     // ---- quick reply -----------------------------------------------------------
 
     pub(super) fn quick_reply_account(&self, thread_id: &str) -> String {

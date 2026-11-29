@@ -1,3 +1,4 @@
+mod account_edit;
 mod context_menu;
 mod drafts;
 mod folders;
@@ -79,6 +80,7 @@ enum ActiveInput {
     AddImapHost,
     AddSmtpHost,
     SettingsDisplayName,
+    SettingsSignature,
     FolderName,
 }
 
@@ -302,6 +304,18 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (860.0, 560.0);
 /// Top edge of a modal dialog. Dialogs hang from a fixed line instead of being
 /// centered, so a dialog that grows (a provider notice, Cc fields, another
 /// settings tab) extends downward and its tabs and buttons stay put.
+/// The field after (or, going back, before) `current` in `order`, wrapping around. A
+/// field outside the order starts at its first (or last) one.
+fn step_in_order(order: &[ActiveInput], current: ActiveInput, forward: bool) -> ActiveInput {
+    let n = order.len();
+    match order.iter().position(|i| *i == current) {
+        Some(at) if forward => order[(at + 1) % n],
+        Some(at) => order[(at + n - 1) % n],
+        None if forward => order[0],
+        None => order[n - 1],
+    }
+}
+
 fn dialog_top(viewport_h: Pixels) -> Pixels {
     (viewport_h * 0.1).clamp(px(TITLEBAR_HEIGHT + 12.0), px(96.0))
 }
@@ -784,6 +798,8 @@ pub struct MailApp {
     compose_error: Option<ComposeError>,
     add_account_open: bool,
     add_preset: ProviderKind,
+    /// The account the form edits (its servers, password, name) rather than adds.
+    add_editing: Option<String>,
     add_email: TextBuffer,
     add_password: TextBuffer,
     add_client_id: TextBuffer,
@@ -886,6 +902,9 @@ pub struct MailApp {
     /// Account whose display name is being edited in Settings → Accounts.
     settings_name_edit: Option<String>,
     settings_name_buffer: TextBuffer,
+    /// Account whose signature is being edited in Settings → Writing.
+    signature_edit: Option<String>,
+    signature_buffer: TextBuffer,
     /// Keys in effect, from defaults plus `config.shortcuts`.
     keymap: Keymap,
     /// Settings → Shortcuts is waiting for a key to add to this command.
@@ -1212,6 +1231,7 @@ impl MailApp {
             pending_permanent_delete: None,
             add_account_open: false,
             add_preset: ProviderKind::Imap,
+            add_editing: None,
             add_email: TextBuffer::new(),
             add_password: TextBuffer::new(),
             add_client_id: TextBuffer::new(),
@@ -1290,6 +1310,8 @@ impl MailApp {
             older_error: None,
             settings_name_edit: None,
             settings_name_buffer: TextBuffer::new(),
+            signature_edit: None,
+            signature_buffer: TextBuffer::new(),
             keymap,
             shortcut_recording: None,
             window_state: None,
@@ -3535,7 +3557,7 @@ impl MailApp {
                 cc: Vec::new(),
                 bcc: Vec::new(),
                 subject,
-                body_text: body.clone(),
+                body_text: self.quick_reply_outgoing_body(&id, &body),
                 body_html: None,
                 attachments: attachments.clone(),
                 references,
@@ -3643,13 +3665,18 @@ impl MailApp {
         self.add_account_open = false;
         self.about_open = false;
         self.close_settings();
-        if !self.compose_open {
+        let fresh = !self.compose_open;
+        if fresh {
             self.clear_compose();
             self.compose_kind = ComposeKind::New;
         }
         self.compose_open = true;
         if let Some(acc) = &self.active_account {
             self.compose_account_id = acc.clone();
+        }
+        if fresh && let Some(sig) = self.signature_block(&self.compose_account_id) {
+            self.compose_body.set_text(format!("\n\n{sig}"));
+            self.compose_body.place_cursor(0, false);
         }
         self.mark_compose_baseline();
         self.active_input = ActiveInput::ComposeTo;
@@ -3745,6 +3772,7 @@ impl MailApp {
         };
         let (in_reply_to, references) = t.reply_headers();
         let account_id = t.account_id.clone();
+        let quote = t.reply_quote(&self_emails);
 
         self.park_open_compose(cx);
         self.palette_open = false;
@@ -3760,7 +3788,17 @@ impl MailApp {
         self.compose_bcc.clear();
         self.compose_show_bcc = false;
         self.compose_subject.set_text(subj);
-        self.compose_body.clear();
+        // Reply above the signature, with the message it answers quoted below.
+        let mut body = String::from("\n\n");
+        if let Some(sig) = self.signature_block(&self.compose_account_id) {
+            body.push_str(&sig);
+            body.push_str("\n\n");
+        }
+        if let Some(quote) = quote {
+            body.push_str(&quote);
+        }
+        self.compose_body.set_text(body);
+        self.compose_body.place_cursor(0, false);
         self.compose_attachments.clear();
         self.compose_in_reply_to = in_reply_to;
         self.compose_references = references;
@@ -3890,7 +3928,12 @@ impl MailApp {
         self.compose_show_cc = false;
         self.compose_show_bcc = false;
         self.compose_subject.set_text(subject);
+        let body = match self.signature_block(&self.compose_account_id) {
+            Some(sig) => format!("\n\n{sig}{body}"),
+            None => body,
+        };
         self.compose_body = TextBuffer::from_text(body);
+        self.compose_body.place_cursor(0, false);
         self.compose_attachments = attachments;
         self.compose_in_reply_to = None;
         self.compose_references.clear();
@@ -4474,9 +4517,13 @@ impl MailApp {
         self.about_open = false;
         self.close_settings();
         self.add_account_open = true;
+        self.add_editing = None;
         self.add_connecting = false;
         self.add_error = None;
         self.add_oauth_url = None;
+        self.add_email.clear();
+        self.add_password.clear();
+        self.add_display_name.clear();
         self.apply_add_preset(ProviderKind::Imap);
         self.active_input = ActiveInput::AddEmail;
         cx.notify();
@@ -4616,23 +4663,45 @@ impl MailApp {
         .detach();
     }
 
-    fn next_add_input(&self, current: ActiveInput) -> ActiveInput {
-        let secret = if self.add_preset.oauth_only() {
-            ActiveInput::AddClientId
-        } else {
-            ActiveInput::AddPassword
-        };
-        match current {
-            ActiveInput::AddEmail => secret,
-            ActiveInput::AddPassword | ActiveInput::AddClientId => ActiveInput::AddImapHost,
-            ActiveInput::AddImapHost => ActiveInput::AddSmtpHost,
-            ActiveInput::AddSmtpHost => ActiveInput::AddDisplayName,
-            _ => ActiveInput::AddEmail,
+    /// The account form's fields in the order Tab visits them.
+    fn add_tab_order(&self) -> Vec<ActiveInput> {
+        vec![
+            ActiveInput::AddEmail,
+            if self.add_preset.oauth_only() {
+                ActiveInput::AddClientId
+            } else {
+                ActiveInput::AddPassword
+            },
+            ActiveInput::AddImapHost,
+            ActiveInput::AddSmtpHost,
+            ActiveInput::AddDisplayName,
+        ]
+    }
+
+    /// The composer's visible fields in the order Tab visits them.
+    fn compose_tab_order(&self) -> Vec<ActiveInput> {
+        let mut order = vec![ActiveInput::ComposeTo];
+        if self.compose_show_cc {
+            order.push(ActiveInput::ComposeCc);
         }
+        if self.compose_show_bcc {
+            order.push(ActiveInput::ComposeBcc);
+        }
+        order.push(ActiveInput::ComposeSubject);
+        order.push(ActiveInput::ComposeBody);
+        order
+    }
+
+    fn next_add_input(&self, current: ActiveInput) -> ActiveInput {
+        step_in_order(&self.add_tab_order(), current, true)
     }
 
     fn submit_add_account(&mut self, cx: &mut Context<Self>) {
         if self.add_connecting {
+            return;
+        }
+        if self.add_editing.is_some() {
+            self.submit_edit_account(cx);
             return;
         }
 
@@ -4840,6 +4909,48 @@ impl MailApp {
                 Err(err) => {
                     self.set_error(format!("Sender name changed for this session only: {err:#}"))
                 }
+            }
+        }
+        cx.notify();
+    }
+
+    fn begin_edit_signature(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let current = self
+            .config
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.signature.clone())
+            .unwrap_or_default();
+        self.signature_buffer.set_text(current);
+        self.signature_edit = Some(account_id);
+        self.active_input = ActiveInput::SettingsSignature;
+        cx.notify();
+    }
+
+    fn cancel_edit_signature(&mut self, cx: &mut Context<Self>) {
+        self.signature_edit = None;
+        self.signature_buffer.clear();
+        if self.active_input == ActiveInput::SettingsSignature {
+            self.active_input = ActiveInput::None;
+        }
+        cx.notify();
+    }
+
+    fn save_signature(&mut self, cx: &mut Context<Self>) {
+        let Some(account_id) = self.signature_edit.take() else {
+            return;
+        };
+        let text = self.signature_buffer.as_str().trim().to_string();
+        self.signature_buffer.clear();
+        if self.active_input == ActiveInput::SettingsSignature {
+            self.active_input = ActiveInput::None;
+        }
+        if let Some(acc) = self.config.accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.signature = (!text.is_empty()).then_some(text);
+            match self.config.save() {
+                Ok(_) => self.set_status("Saved signature"),
+                Err(err) => self.set_error(format!("Signature changed for this session only: {err:#}")),
             }
         }
         cx.notify();
@@ -5501,6 +5612,7 @@ impl MailApp {
             ActiveInput::AddImapHost => Some(&self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&self.settings_name_buffer),
+            ActiveInput::SettingsSignature => Some(&self.signature_buffer),
             ActiveInput::FolderName => Some(&self.folder_name),
             ActiveInput::None => None,
         }
@@ -5523,6 +5635,7 @@ impl MailApp {
             ActiveInput::AddImapHost => Some(&mut self.add_imap_host),
             ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&mut self.settings_name_buffer),
+            ActiveInput::SettingsSignature => Some(&mut self.signature_buffer),
             ActiveInput::FolderName => Some(&mut self.folder_name),
             ActiveInput::None => None,
         }
@@ -5865,35 +5978,18 @@ impl MailApp {
             }
 
             if key == "tab" && self.compose_open {
-                self.active_input = match self.active_input {
-                    ActiveInput::ComposeTo => {
-                        if self.compose_show_cc {
-                            ActiveInput::ComposeCc
-                        } else if self.compose_show_bcc {
-                            ActiveInput::ComposeBcc
-                        } else {
-                            ActiveInput::ComposeSubject
-                        }
-                    }
-                    ActiveInput::ComposeCc => {
-                        if self.compose_show_bcc {
-                            ActiveInput::ComposeBcc
-                        } else {
-                            ActiveInput::ComposeSubject
-                        }
-                    }
-                    ActiveInput::ComposeBcc => ActiveInput::ComposeSubject,
-                    ActiveInput::ComposeSubject => ActiveInput::ComposeBody,
-                    _ => ActiveInput::ComposeTo,
-                };
+                // Shift+Tab goes back a field.
+                let order = self.compose_tab_order();
+                self.active_input = step_in_order(&order, self.active_input, !ks.modifiers.shift);
                 cx.notify();
                 return;
             }
 
             if key == "tab" && (self.add_account_open || self.show_onboarding) {
                 let leaving_email = self.active_input == ActiveInput::AddEmail;
-                self.active_input = self.next_add_input(self.active_input);
-                if leaving_email {
+                let order = self.add_tab_order();
+                self.active_input = step_in_order(&order, self.active_input, !ks.modifiers.shift);
+                if leaving_email && !ks.modifiers.shift {
                     self.maybe_lookup_add_servers(cx);
                 }
                 cx.notify();
@@ -5976,6 +6072,7 @@ impl MailApp {
                         }
                     }
                     ActiveInput::SettingsDisplayName => self.save_settings_display_name(cx),
+                    ActiveInput::SettingsSignature => self.save_signature(cx),
                     ActiveInput::FolderName => self.submit_folder_dialog(cx),
                     ActiveInput::Palette | ActiveInput::None => {}
                 },
@@ -9050,18 +9147,16 @@ impl MailApp {
         let imap_active = self.active_input == ActiveInput::AddImapHost;
         let smtp_active = self.active_input == ActiveInput::AddSmtpHost;
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
+        let mut body = div().flex().flex_col().gap(px(14.0)).when(self.add_editing.is_none(), |d| {
+            d.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
                     .child(div().text_color(theme.mute).text_size(px(13.0)).child("Provider"))
                     .child(preset_row),
-            );
+            )
+        });
 
         if oauth {
             body = body.child(fl_notice(
@@ -9183,6 +9278,8 @@ impl MailApp {
                         .text_size(theme.sz(13.0))
                         .child(if oauth {
                             "OAuth client ID (optional — KMail's client if blank)"
+                        } else if self.add_editing.is_some() {
+                            "New password / app password (blank keeps the saved one)"
                         } else {
                             "Password / App Password (stored in OS keyring)"
                         }),
@@ -9360,7 +9457,9 @@ impl MailApp {
         viewport_h: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let connect_label = if self.add_connecting {
+        let connect_label = if self.add_editing.is_some() {
+            if self.add_connecting { "Checking…" } else { "Check & Save" }
+        } else if self.add_connecting {
             if self.add_preset.oauth_only() {
                 "Waiting for browser…"
             } else {
@@ -10385,7 +10484,11 @@ impl MailApp {
                             .text_color(theme.ink)
                             .text_size(theme.sz(16.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Add mail account"),
+                            .child(if self.add_editing.is_some() {
+                                "Edit mail account"
+                            } else {
+                                "Add mail account"
+                            }),
                     )
                     .child(
                         fl_icon_button(
@@ -10491,7 +10594,7 @@ impl MailApp {
             );
         }
 
-        let setting_row = |title: &'static str, desc: &'static str, control: AnyElement| {
+        let setting_row_owned = |title: SharedString, desc: SharedString, control: AnyElement| {
             let label = div()
                 .flex()
                 .flex_col()
@@ -10529,6 +10632,9 @@ impl MailApp {
                     .child(label.flex_1().min_w_0())
                     .child(control)
             }
+        };
+        let setting_row = |title: &'static str, desc: &'static str, control: AnyElement| {
+            setting_row_owned(title.into(), desc.into(), control)
         };
 
         let tab_body: AnyElement = match self.settings_tab {
@@ -10618,6 +10724,19 @@ impl MailApp {
                                     .flex()
                                     .flex_row()
                                     .gap(px(6.0))
+                                    .child({
+                                        let id = acc.id.clone();
+                                        fl_button(
+                                            SharedString::from(format!("edit-acc-{}", acc.id)),
+                                            "Edit account",
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_edit_account(id.clone(), cx);
+                                        }))
+                                    })
                                     .when(!editing, |d| {
                                         d.child(
                                             fl_button(
@@ -11033,15 +11152,81 @@ impl MailApp {
                         })),
                     );
                 }
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(setting_row(
-                        "Undo send",
-                        "Hold a sent message this long, so Undo can bring it back to the composer.",
-                        delay_btns.into_any_element(),
-                    ))
-                    .into_any_element()
+                let mut col = div().flex().flex_col().child(setting_row(
+                    "Undo send",
+                    "Hold a sent message this long, so Undo can bring it back to the composer.",
+                    delay_btns.into_any_element(),
+                ));
+                for acc in &self.config.accounts {
+                    let id = acc.id.clone();
+                    let editing = self.signature_edit.as_deref() == Some(acc.id.as_str());
+                    let summary = acc
+                        .signature_text()
+                        .map(|t| t.lines().next().unwrap_or("").to_string())
+                        .unwrap_or_else(|| "None".to_string());
+                    let mut block = div().flex().flex_col().child(setting_row_owned(
+                        format!("Signature · {}", acc.label).into(),
+                        format!("Added to new messages, replies and forwards. Now: {summary}").into(),
+                        fl_button(
+                            SharedString::from(format!("edit-sig-{}", acc.id)),
+                            "Edit",
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.begin_edit_signature(id.clone(), cx)
+                        }))
+                        .into_any_element(),
+                    ));
+                    if editing {
+                        let active = self.active_input == ActiveInput::SettingsSignature;
+                        block = block.child(
+                            div()
+                                .pb(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("set-signature-field")
+                                        .min_h(theme.sp(96.0))
+                                        .p(px(10.0))
+                                        .bg(theme.bg)
+                                        .border_1()
+                                        .border_color(if active { theme.sig } else { theme.line })
+                                        .rounded(px(RADIUS_SM))
+                                        .editor_pointer(ActiveInput::SettingsSignature, cx)
+                                        .child(self.signature_buffer.render_content(
+                                            "Signature text",
+                                            active,
+                                            true,
+                                            false,
+                                            13.0,
+                                            18.0,
+                                            theme,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(
+                                            fl_button("set-sig-cancel", "Cancel", None, ButtonVariant::Ghost, theme)
+                                                .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_signature(cx))),
+                                        )
+                                        .child(
+                                            fl_button("set-sig-save", "Save", None, ButtonVariant::Primary, theme)
+                                                .on_click(cx.listener(|this, _, _, cx| this.save_signature(cx))),
+                                        ),
+                                ),
+                        );
+                    }
+                    col = col.child(block);
+                }
+                col.into_any_element()
             }
             SettingsTab::Shortcuts => self.render_shortcut_settings(theme, cx),
             SettingsTab::Desktop => {
@@ -11933,6 +12118,17 @@ where
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn shift_tab_walks_the_fields_backwards_and_wraps() {
+        use ActiveInput::*;
+        let order = [ComposeTo, ComposeSubject, ComposeBody];
+        assert_eq!(step_in_order(&order, ComposeTo, true), ComposeSubject);
+        assert_eq!(step_in_order(&order, ComposeBody, true), ComposeTo);
+        assert_eq!(step_in_order(&order, ComposeSubject, false), ComposeTo);
+        assert_eq!(step_in_order(&order, ComposeTo, false), ComposeBody);
+        assert_eq!(step_in_order(&order, AddEmail, false), ComposeBody);
+    }
 
     #[test]
     fn compose_needs_a_recipient_then_valid_addresses_then_a_body() {

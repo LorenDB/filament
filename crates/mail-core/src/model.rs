@@ -414,7 +414,44 @@ pub struct Message {
     pub copies: Vec<MessageCopy>,
 }
 
+/// Longest reply quote, so a huge message doesn't freeze the composer.
+const MAX_QUOTE_CHARS: usize = 20_000;
+
 impl Message {
+    /// The message as plain text, quoted passages marked with `> `.
+    pub fn plain_text(&self) -> String {
+        let mut out: Vec<String> = Vec::new();
+        for block in &self.body_blocks {
+            match block {
+                BodyBlock::Heading(s) | BodyBlock::Paragraph(s) | BodyBlock::Code(s) => {
+                    out.push(s.clone())
+                }
+                BodyBlock::Quote(s) => out.push(prefix_lines(s, "> ")),
+                BodyBlock::BulletList(items) => {
+                    out.push(items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"))
+                }
+                BodyBlock::Divider => out.push("---".to_string()),
+            }
+        }
+        out.join("\n\n")
+    }
+
+    /// Attribution line and quoted body, for the end of a reply.
+    pub fn quoted_for_reply(&self, now: &jiff::Zoned) -> String {
+        let when = format_full_date(self.sort_epoch, now);
+        let who = self.from.display_full();
+        let head = if when.is_empty() {
+            format!("{who} wrote:")
+        } else {
+            format!("On {when}, {who} wrote:")
+        };
+        let mut body = self.plain_text();
+        if body.chars().count() > MAX_QUOTE_CHARS {
+            body = body.chars().take(MAX_QUOTE_CHARS).collect::<String>() + "\n[…]";
+        }
+        format!("{head}\n{}", prefix_lines(&body, "> "))
+    }
+
     fn locations(&self) -> Vec<(FolderRole, Option<&str>)> {
         if self.copies.is_empty() {
             vec![(self.folder, self.imap_mailbox.as_deref())]
@@ -701,6 +738,13 @@ impl Thread {
             .find(|m| !m.is_from_any(self_emails))
     }
 
+    /// The text a reply quotes: "On <date>, <sender> wrote:" and the answered message
+    /// with each line marked `> `. `None` when the conversation has no message.
+    pub fn reply_quote(&self, self_emails: &[String]) -> Option<String> {
+        let parent = self.reply_parent(self_emails).or_else(|| self.messages.last())?;
+        Some(parent.quoted_for_reply(&jiff::Zoned::now()))
+    }
+
     /// Who a plain reply goes to: the latest message not sent by us, via its
     /// Reply-To if present, else its From. If every message is ours, the
     /// first To of the latest message.
@@ -823,6 +867,20 @@ pub fn format_message_timestamp(epoch: i64, now: &jiff::Zoned) -> String {
         Recency::ThisYear => format!("{} {} {}", t.strftime("%b"), t.day(), t.strftime("%H:%M")),
         Recency::Older => t.strftime("%Y-%m-%d %H:%M").to_string(),
     }
+}
+
+/// Puts `prefix` at the start of every line (`>` alone on blank lines).
+fn prefix_lines(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                prefix.trim_end().to_string()
+            } else {
+                format!("{prefix}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// [`format_full_date`] in the current time zone.
@@ -1483,6 +1541,21 @@ mod tests {
         t.messages.insert(1, second);
         // Latest non-self message is bob's (our own reply comes after it).
         assert_eq!(t.reply_target(&me()).unwrap().email, "bob@example.com");
+    }
+
+    #[test]
+    fn replies_quote_the_message_they_answer() {
+        let mut first = msg("1", "alice@example.com", &[ME], &[], FolderRole::Inbox);
+        first.body_blocks = vec![
+            BodyBlock::Paragraph("Hello there.".into()),
+            BodyBlock::Quote("older text".into()),
+        ];
+        first.sort_epoch = 1_800_000_000;
+        let t = thread(vec![first]);
+        let quote = t.reply_quote(&me()).unwrap();
+        assert!(quote.starts_with("On "), "{quote}");
+        assert!(quote.contains("alice@example.com> wrote:") || quote.contains("wrote:\n"));
+        assert!(quote.contains("\n> Hello there.\n>\n> > older text"), "{quote}");
     }
 
     #[test]
