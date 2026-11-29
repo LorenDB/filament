@@ -4,7 +4,7 @@ mod mobile;
 mod shortcuts;
 
 use mobile::{
-    MOBILE_BREAKPOINT_WIDTH, SafeInsets, responsive_modal_width, sync_soft_keyboard,
+    MOBILE_BREAKPOINT_WIDTH, SafeInsets, UiTransition, responsive_modal_width, sync_soft_keyboard,
     sync_system_bars,
 };
 
@@ -688,12 +688,20 @@ pub struct MailApp {
     cached_visible: Option<(u64, Arc<Vec<usize>>)>,
     /// Mobile navigation drawer visibility.
     mobile_drawer_open: bool,
+    /// Animated drawer progress (0.0 closed .. 1.0 open).
+    mobile_drawer_anim: UiTransition,
     /// Mobile top-bar inline search visibility.
     mobile_search_open: bool,
     /// Current pull-to-refresh drag height on the mobile thread list (dp).
     pull_refresh_px: f32,
     /// Whether the current pull-to-refresh gesture has crossed the trigger threshold.
     pull_refresh_armed: bool,
+    /// Animated pull-to-refresh indicator height (tracks finger drag, eases back on release).
+    pull_refresh_anim: UiTransition,
+    /// Subtle slide-in progress (0.0 .. 1.0) when opening a thread on mobile.
+    mobile_reader_anim: UiTransition,
+    /// True while the shared mobile UI animation loop is running.
+    ui_anim_running: bool,
     /// Last soft-keyboard visibility sent to Android IME.
     last_soft_keyboard: bool,
     /// Last status/nav bar dark-mode state sent to Android.
@@ -1044,9 +1052,13 @@ impl MailApp {
             render_rev: 0,
             cached_visible: None,
             mobile_drawer_open: false,
+            mobile_drawer_anim: UiTransition::settled(0.0),
             mobile_search_open: false,
             pull_refresh_px: 0.0,
             pull_refresh_armed: false,
+            pull_refresh_anim: UiTransition::settled(0.0),
+            mobile_reader_anim: UiTransition::settled(1.0),
+            ui_anim_running: false,
             last_soft_keyboard: false,
             last_system_bars_dark: None,
         };
@@ -1551,11 +1563,15 @@ impl MailApp {
     }
 
     fn select_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let was_none = self.selected_thread_id.is_none();
         if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
             self.stash_quick_reply();
             self.restore_quick_reply(&thread_id);
             if self.active_input == ActiveInput::QuickReply {
                 self.active_input = ActiveInput::None;
+            }
+            if was_none {
+                self.animate_mobile_reader_in(cx);
             }
         }
         let was_unread = self
@@ -4792,9 +4808,8 @@ impl MailApp {
         // Escape always unwinds overlays / active inputs / selection
         if key == "escape" {
             if self.mobile_drawer_open {
-                self.mobile_drawer_open = false;
+                self.set_mobile_drawer(false, cx);
                 cx.stop_propagation();
-                cx.notify();
                 return;
             } else if self.dialog_open() {
                 self.close_dialogs(cx);
@@ -9926,13 +9941,25 @@ impl Render for MailApp {
             self.render_onboarding(&theme, viewport_w, viewport_h, cx)
         } else if layout.mobile {
             if self.selected_thread_id.is_some() {
+                let reader_slide_x = 28.0 * (1.0 - self.mobile_reader_anim.value().clamp(0.0, 1.0));
                 div()
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(self.render_reading_pane(&theme, true, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(reader_slide_x))
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_reading_pane(&theme, true, cx)),
+                    )
                     .into_any_element()
             } else {
                 let mut list_col = div()
@@ -9989,7 +10016,7 @@ impl Render for MailApp {
                     .flex_col()
                     .child(top_bar)
                     .child(body_area)
-                    .when(layout.mobile && self.mobile_drawer_open && !self.show_onboarding, |d| {
+                    .when(layout.mobile && self.mobile_drawer_visible() && !self.show_onboarding, |d| {
                         d.child(self.render_mobile_drawer(&theme, viewport_w, cx))
                     }),
             )

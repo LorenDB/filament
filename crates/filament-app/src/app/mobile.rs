@@ -68,6 +68,86 @@ pub(super) const MOBILE_BREAKPOINT_WIDTH: f32 = 720.0;
 pub(super) const MOBILE_TOP_BAR_HEIGHT: f32 = 52.0;
 pub(super) const PULL_REFRESH_THRESHOLD_PX: f32 = 56.0;
 pub(super) const PULL_REFRESH_MAX_PX: f32 = 88.0;
+const DRAWER_OPEN_DURATION: Duration = Duration::from_millis(210);
+const DRAWER_CLOSE_DURATION: Duration = Duration::from_millis(180);
+const PULL_SNAP_DURATION: Duration = Duration::from_millis(180);
+const READER_SLIDE_DURATION: Duration = Duration::from_millis(170);
+const UI_ANIM_STEP: Duration = Duration::from_millis(8);
+
+/// Lightweight ease-out cubic scalar transition for crisp mobile UI motion.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UiTransition {
+    start: f32,
+    target: f32,
+    current: f32,
+    started_at: Instant,
+    duration: Duration,
+}
+
+impl UiTransition {
+    pub fn settled(value: f32) -> Self {
+        Self {
+            start: value,
+            target: value,
+            current: value,
+            started_at: Instant::now(),
+            duration: Duration::ZERO,
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.current
+    }
+
+    pub fn is_active(&self) -> bool {
+        (self.current - self.target).abs() > 0.001
+    }
+
+    pub fn jump_to(&mut self, value: f32) {
+        self.start = value;
+        self.target = value;
+        self.current = value;
+        self.duration = Duration::ZERO;
+    }
+
+    pub fn animate_to(&mut self, target: f32, duration: Duration) {
+        self.animate_to_at(target, duration, Instant::now());
+    }
+
+    pub fn animate_to_at(&mut self, target: f32, duration: Duration, now: Instant) {
+        if (self.current - target).abs() <= 0.001 || duration.is_zero() {
+            self.jump_to(target);
+            return;
+        }
+        self.start = self.current;
+        self.target = target;
+        self.started_at = now;
+        self.duration = duration;
+    }
+
+    /// Advances the transition to `now`; returns `true` while still in motion.
+    pub fn step(&mut self, now: Instant) -> bool {
+        if !self.is_active() {
+            self.current = self.target;
+            return false;
+        }
+        let dur_s = self.duration.as_secs_f32();
+        if dur_s <= 0.0 {
+            self.current = self.target;
+            return false;
+        }
+        let t = (now.saturating_duration_since(self.started_at).as_secs_f32() / dur_s)
+            .clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.current = self.start + (self.target - self.start) * eased;
+        if t >= 1.0 {
+            self.current = self.target;
+            false
+        } else {
+            true
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PullOutcome {
@@ -129,6 +209,68 @@ pub(super) fn responsive_modal_width(viewport_w: f32, desktop_w: f32) -> Pixels 
 }
 
 impl MailApp {
+    pub(super) fn mobile_drawer_visible(&self) -> bool {
+        self.mobile_drawer_open || self.mobile_drawer_anim.value() > 0.005
+    }
+
+    pub(super) fn set_mobile_drawer(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.mobile_drawer_open == open
+            && ((open && self.mobile_drawer_anim.value() >= 0.999)
+                || (!open && self.mobile_drawer_anim.value() <= 0.001))
+        {
+            return;
+        }
+        self.mobile_drawer_open = open;
+        if open {
+            self.active_input = ActiveInput::None;
+            self.mobile_drawer_anim.animate_to(1.0, DRAWER_OPEN_DURATION);
+        } else {
+            self.mobile_drawer_anim.animate_to(0.0, DRAWER_CLOSE_DURATION);
+        }
+        self.ensure_ui_anim_loop(cx);
+        cx.notify();
+    }
+
+    pub(super) fn animate_mobile_reader_in(&mut self, cx: &mut Context<Self>) {
+        self.mobile_reader_anim.jump_to(0.0);
+        self.mobile_reader_anim.animate_to(1.0, READER_SLIDE_DURATION);
+        self.ensure_ui_anim_loop(cx);
+    }
+
+    pub(super) fn ensure_ui_anim_loop(&mut self, cx: &mut Context<Self>) {
+        if self.ui_anim_running {
+            return;
+        }
+        let any_active = self.mobile_drawer_anim.is_active()
+            || self.pull_refresh_anim.is_active()
+            || self.mobile_reader_anim.is_active();
+        if !any_active {
+            return;
+        }
+        self.ui_anim_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UI_ANIM_STEP).await;
+                let keep_going = this.update(cx, |app, cx| {
+                    let now = Instant::now();
+                    let a = app.mobile_drawer_anim.step(now);
+                    let b = app.pull_refresh_anim.step(now);
+                    let c = app.mobile_reader_anim.step(now);
+                    let still_active = a || b || c;
+                    if !still_active {
+                        app.ui_anim_running = false;
+                    }
+                    cx.notify();
+                    still_active
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn enter_demo_mode(&mut self, cx: &mut Context<Self>) {
         self.demo_mode = true;
         self.show_onboarding = false;
@@ -430,9 +572,7 @@ impl MailApp {
                         .w(px(40.0))
                         .h(px(40.0))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.mobile_drawer_open = true;
-                            this.active_input = ActiveInput::None;
-                            cx.notify();
+                            this.set_mobile_drawer(true, cx);
                         })),
                     )
                     .child(
@@ -678,7 +818,7 @@ impl MailApp {
                     .justify_between()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mobile_drawer_open = false;
+                        this.set_mobile_drawer(false, cx);
                         this.selected_thread_id = None;
                         this.open_folder(FolderSelection::Role(role), cx);
                     }))
@@ -736,7 +876,7 @@ impl MailApp {
                 .gap(px(10.0))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.mobile_drawer_open = false;
+                    this.set_mobile_drawer(false, cx);
                     this.selected_thread_id = None;
                     this.open_account(None, cx);
                 }))
@@ -793,7 +933,7 @@ impl MailApp {
                     .gap(px(8.0))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mobile_drawer_open = false;
+                        this.set_mobile_drawer(false, cx);
                         this.selected_thread_id = None;
                         this.open_account(Some(acc_id.clone()), cx);
                     }))
@@ -896,25 +1036,60 @@ impl MailApp {
                         )
                         .h(px(28.0))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.mobile_drawer_open = false;
+                            this.set_mobile_drawer(false, cx);
                             this.open_add_account(cx);
                         })),
                     ),
             )
             .child(account_list);
 
+        let progress = self.mobile_drawer_anim.value().clamp(0.0, 1.0);
+        let slide_x = -drawer_w * (1.0 - progress);
+        let scrim_color = gpui::Hsla {
+            a: theme.scrim.a * progress,
+            ..theme.scrim
+        };
+
         div()
             .id("mobile-drawer-overlay")
             .absolute()
             .inset_0()
+            .overflow_hidden()
             .occlude()
-            .flex()
-            .flex_row()
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                // Swipe left on the open drawer to dismiss it smoothly.
+                if this.mobile_drawer_open
+                    && !matches!(event.touch_phase, gpui::TouchPhase::Ended)
+                {
+                    let delta = event.delta.pixel_delta(px(20.0));
+                    let dx = f32::from(delta.x);
+                    let dy = f32::from(delta.y);
+                    if dx < -24.0 && dx.abs() > dy.abs() * 1.4 {
+                        this.set_mobile_drawer(false, cx);
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .id("mobile-drawer-scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(scrim_color)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_mobile_drawer(false, cx);
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .id("mobile-drawer-panel")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(slide_x))
                     .w(px(drawer_w))
-                    .h_full()
                     .bg(theme.surf)
                     .border_r_1()
                     .border_color(theme.line2)
@@ -949,8 +1124,7 @@ impl MailApp {
                                 .w(px(36.0))
                                 .h(px(36.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mobile_drawer_open = false;
-                                    cx.notify();
+                                    this.set_mobile_drawer(false, cx);
                                 })),
                             ),
                     )
@@ -974,7 +1148,7 @@ impl MailApp {
                             .gap(px(10.0))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.mobile_drawer_open = false;
+                                this.set_mobile_drawer(false, cx);
                                 this.open_settings(cx);
                             }))
                             .child(fl_icon(Icon::Settings, 16.0, theme.mute))
@@ -998,20 +1172,6 @@ impl MailApp {
                                 .child("Sample inbox · tap + Add to connect a real account"),
                         )
                     }),
-            )
-            .child(
-                div()
-                    .id("mobile-drawer-scrim")
-                    .flex_1()
-                    .h_full()
-                    .bg(theme.scrim)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.mobile_drawer_open = false;
-                            cx.notify();
-                        }),
-                    ),
             )
             .into_any_element()
     }
@@ -1038,21 +1198,27 @@ impl MailApp {
         match outcome {
             PullOutcome::Idle => {}
             PullOutcome::Pulling => {
+                self.pull_refresh_anim.jump_to(self.pull_refresh_px);
                 if self.pull_refresh_px > 0.0 {
                     base_handle.set_offset(point(px(0.0), px(0.0)));
                 }
                 cx.notify();
             }
             PullOutcome::ArmedJustNow => {
+                self.pull_refresh_anim.jump_to(self.pull_refresh_px);
                 base_handle.set_offset(point(px(0.0), px(0.0)));
                 trigger_haptic();
                 cx.notify();
             }
             PullOutcome::TriggerSync => {
+                self.pull_refresh_anim.animate_to(0.0, PULL_SNAP_DURATION);
+                self.ensure_ui_anim_loop(cx);
                 self.trigger_sync(cx);
                 cx.notify();
             }
             PullOutcome::Released => {
+                self.pull_refresh_anim.animate_to(0.0, PULL_SNAP_DURATION);
+                self.ensure_ui_anim_loop(cx);
                 cx.notify();
             }
         }
@@ -1063,11 +1229,12 @@ impl MailApp {
         theme: &FilamentTheme,
         width: f32,
     ) -> Option<AnyElement> {
-        if self.pull_refresh_px <= 0.5 {
+        let height = self.pull_refresh_anim.value();
+        if height <= 0.5 {
             return None;
         }
-        let progress = (self.pull_refresh_px / PULL_REFRESH_THRESHOLD_PX).clamp(0.0, 1.0);
-        let ready = progress >= 1.0;
+        let progress = (height / PULL_REFRESH_THRESHOLD_PX).clamp(0.0, 1.0);
+        let ready = self.pull_refresh_armed || progress >= 1.0;
         let label = if self.is_syncing {
             "Syncing…"
         } else if ready {
@@ -1087,7 +1254,7 @@ impl MailApp {
                 .id("mobile-pull-refresh")
                 .relative()
                 .w_full()
-                .h(px(self.pull_refresh_px))
+                .h(px(height))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .bg(theme.surf)
@@ -1184,5 +1351,24 @@ mod tests {
             PullOutcome::Released
         );
         assert_eq!(pull, 0.0);
+    }
+
+    #[test]
+    fn ui_transition_eases_and_settles() {
+        let t0 = Instant::now();
+        let mut anim = UiTransition::settled(0.0);
+        assert!(!anim.is_active());
+
+        anim.animate_to_at(1.0, Duration::from_millis(200), t0);
+        assert!(anim.is_active());
+
+        // Midpoint of ease-out cubic is 1 - (0.5)^3 = 0.875.
+        assert!(anim.step(t0 + Duration::from_millis(100)));
+        assert!((anim.value() - 0.875).abs() < 0.01, "got {}", anim.value());
+
+        // Settles cleanly at target when duration completes.
+        assert!(!anim.step(t0 + Duration::from_millis(200)));
+        assert_eq!(anim.value(), 1.0);
+        assert!(!anim.is_active());
     }
 }
