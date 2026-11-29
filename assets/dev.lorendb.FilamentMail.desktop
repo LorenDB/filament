@@ -3,10 +3,16 @@ Type=Application
 Name=Filament Mail
 GenericName=Email Client
 Comment=A fast, native email client for Linux
-Exec=filament-app
+Exec=filament-app %u
 Icon=dev.lorendb.FilamentMail
 Terminal=false
 Categories=Network;Email;
 Keywords=email;mail;imap;smtp;
 StartupNotify=true
 StartupWMClass=dev.lorendb.FilamentMail
+MimeType=x-scheme-handler/mailto;
+Actions=NewMessage;
+
+[Desktop Action NewMessage]
+Name=New message
+Exec=filament-app --compose

@@ -26,9 +26,14 @@ impl Instance {
     fn activate(&self) {
         let _ = self.events.send(DesktopEvent::ShowWindow);
     }
+
+    /// Opens the composer: blank for an empty string, else from a `mailto:` link.
+    fn compose(&self, url: &str) {
+        let _ = self.events.send(DesktopEvent::Compose(url.to_string()));
+    }
 }
 
-pub fn claim(events: flume::Sender<DesktopEvent>) -> Claim {
+pub fn claim(events: flume::Sender<DesktopEvent>, compose: Option<&str>) -> Claim {
     let Ok(conn) = Connection::session() else {
         return Claim::NoBus;
     };
@@ -37,7 +42,10 @@ pub fn claim(events: flume::Sender<DesktopEvent>) -> Claim {
     }
     match conn.request_name_with_flags(APP_ID, RequestNameFlags::DoNotQueue.into()) {
         Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => {
-            let shown = conn.call_method(Some(APP_ID), PATH, Some(APP_ID), "Activate", &());
+            let shown = match compose {
+                Some(url) => conn.call_method(Some(APP_ID), PATH, Some(APP_ID), "Compose", &(url,)),
+                None => conn.call_method(Some(APP_ID), PATH, Some(APP_ID), "Activate", &()),
+            };
             // An owner that doesn't answer (stuck, or an older build without
             // `Activate`) shouldn't keep the app from starting.
             if shown.is_ok() {

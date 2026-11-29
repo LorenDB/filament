@@ -244,9 +244,11 @@ impl Item {
 }
 
 /// Menu entries: (id, label). Id 0 is the root; a `None` label is a separator.
-const MENU: [(i32, Option<&str>); 4] = [
+const MENU: [(i32, Option<&str>); 6] = [
     (1, Some("Open Filament Mail")),
+    (5, Some("New message")),
     (2, Some("Check for new mail")),
+    (6, Some("About Filament Mail")),
     (3, None),
     (4, Some("Quit")),
 ];
@@ -256,6 +258,8 @@ fn menu_event(id: i32) -> Option<DesktopEvent> {
         1 => Some(DesktopEvent::ShowWindow),
         2 => Some(DesktopEvent::SyncNow),
         4 => Some(DesktopEvent::Quit),
+        5 => Some(DesktopEvent::Compose(String::new())),
+        6 => Some(DesktopEvent::About),
         _ => None,
     }
 }
@@ -444,12 +448,12 @@ mod tests {
         assert!(props.contains_key("children-display"));
         assert_eq!(children.len(), MENU.len());
 
-        let quit: Structure = children[3].try_clone().unwrap().try_into().unwrap();
+        let quit: Structure = children[5].try_clone().unwrap().try_into().unwrap();
         let fields = quit.fields();
         assert_eq!(fields[0], Value::from(4i32));
         let quit_props: HashMap<String, OwnedValue> = fields[1].try_clone().unwrap().try_into().unwrap();
         assert_eq!(String::try_from(quit_props["label"].try_clone().unwrap()).unwrap(), "Quit");
-        let separator: Structure = children[2].try_clone().unwrap().try_into().unwrap();
+        let separator: Structure = children[4].try_clone().unwrap().try_into().unwrap();
         let separator_props: HashMap<String, OwnedValue> =
             separator.fields()[1].try_clone().unwrap().try_into().unwrap();
         assert_eq!(
@@ -464,12 +468,18 @@ mod tests {
         let menu = Menu { events: tx };
         let data = || OwnedValue::from(0i32);
         menu.event(1, "clicked", data(), 0);
+        menu.event(5, "clicked", data(), 0);
         menu.event(2, "hovered", data(), 0);
         menu.event_group(vec![(2, "clicked".into(), data(), 0), (4, "clicked".into(), data(), 0)]);
         let got: Vec<_> = rx.try_iter().collect();
         assert_eq!(
             got,
-            [DesktopEvent::ShowWindow, DesktopEvent::SyncNow, DesktopEvent::Quit]
+            [
+                DesktopEvent::ShowWindow,
+                DesktopEvent::Compose(String::new()),
+                DesktopEvent::SyncNow,
+                DesktopEvent::Quit
+            ]
         );
     }
 }

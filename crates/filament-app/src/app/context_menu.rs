@@ -262,6 +262,21 @@ impl MailApp {
         cx.notify();
     }
 
+    /// Opens the composer for a launch from the desktop: blank for an empty string,
+    /// else from the `mailto:` link.
+    pub(crate) fn open_launch_compose(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.show_onboarding || self.config.accounts.is_empty() && !self.demo_mode {
+            return;
+        }
+        match links::parse_mailto(url) {
+            Some(link) => self.open_mailto_compose(link, cx),
+            None => {
+                self.park_open_compose(cx);
+                self.open_compose(cx);
+            }
+        }
+    }
+
     fn open_mailto_compose(&mut self, link: MailtoLink, cx: &mut Context<Self>) {
         self.close_context_menu(cx);
         self.park_open_compose(cx);

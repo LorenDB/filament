@@ -37,6 +37,9 @@ pub enum DesktopEvent {
     /// Show the window with this conversation open (a notification was clicked).
     OpenThread(String),
     SyncNow,
+    /// Open the composer: blank for an empty string, else filled in from a `mailto:` link.
+    Compose(String),
+    About,
     Quit,
 }
 
@@ -52,8 +55,11 @@ pub struct BackgroundSettings {
 /// Claims this session's instance. `None` means another instance was running and
 /// has been asked to show its window: exit.
 #[cfg(target_os = "linux")]
-pub fn claim_instance(events: flume::Sender<DesktopEvent>) -> Option<Option<zbus::blocking::Connection>> {
-    match instance::claim(events) {
+pub fn claim_instance(
+    events: flume::Sender<DesktopEvent>,
+    compose: Option<&str>,
+) -> Option<Option<zbus::blocking::Connection>> {
+    match instance::claim(events, compose) {
         Claim::First(conn) => Some(Some(conn)),
         Claim::NoBus => Some(None),
         Claim::AlreadyRunning => None,
@@ -142,6 +148,14 @@ fn handle_event(event: DesktopEvent, cx: &mut App) {
             app.update(cx, |app, cx| app.open_notified_thread(thread_id, cx));
         }
         DesktopEvent::SyncNow => app.update(cx, |app, cx| app.sync_now(cx)),
+        DesktopEvent::Compose(url) => {
+            show_window(cx);
+            app.update(cx, |app, cx| app.open_launch_compose(&url, cx));
+        }
+        DesktopEvent::About => {
+            show_window(cx);
+            app.update(cx, |app, cx| app.open_about(cx));
+        }
         DesktopEvent::Quit => quit(cx),
     }
 }

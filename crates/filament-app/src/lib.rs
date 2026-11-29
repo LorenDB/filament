@@ -16,14 +16,37 @@ use gpui::{
 };
 use shell::AppShell;
 
-pub fn run_desktop(demo_mode: bool) {
+/// What the command line asks the window to do on launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// Open the composer: empty for a blank message, else a `mailto:` link.
+    pub compose: Option<String>,
+}
+
+impl Launch {
+    /// Reads `--compose` and a `mailto:` link (how a desktop opens an address) from the
+    /// arguments.
+    pub fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut launch = Self::default();
+        for arg in args {
+            if arg == "--compose" {
+                launch.compose.get_or_insert_with(String::new);
+            } else if arg.len() >= 7 && arg[..7].eq_ignore_ascii_case("mailto:") {
+                launch.compose = Some(arg);
+            }
+        }
+        launch
+    }
+}
+
+pub fn run_desktop(demo_mode: bool, launch: Launch) {
     let (events_tx, events_rx) = flume::unbounded();
     // One instance per session: launching again shows the running one's window.
     #[cfg(target_os = "linux")]
     let bus = if demo_mode {
         None
     } else {
-        match desktop::claim_instance(events_tx.clone()) {
+        match desktop::claim_instance(events_tx.clone(), launch.compose.as_deref()) {
             Some(bus) => bus,
             None => return,
         }
@@ -32,6 +55,9 @@ pub fn run_desktop(demo_mode: bool) {
         let _ = filament_ui::register_bundled_fonts(cx);
         let app = cx.new(|cx| MailApp::new(cx, demo_mode));
         let settings = app.read(cx).background_settings();
+        if let Some(url) = launch.compose {
+            let _ = events_tx.send(desktop::DesktopEvent::Compose(url));
+        }
         desktop::start(
             cx,
             app,
@@ -96,4 +122,24 @@ pub(crate) fn run_android(demo_mode: bool) {
         .expect("failed to open Filament Mail Android window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Launch;
+
+    fn launch(args: &[&str]) -> Launch {
+        Launch::from_args(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn launch_arguments_ask_for_a_composer() {
+        assert_eq!(launch(&[]).compose, None);
+        assert_eq!(launch(&["--demo"]).compose, None);
+        assert_eq!(launch(&["--compose"]).compose.as_deref(), Some(""));
+        assert_eq!(
+            launch(&["MAILTO:a@example.com?subject=Hi"]).compose.as_deref(),
+            Some("MAILTO:a@example.com?subject=Hi")
+        );
+    }
 }
