@@ -3,6 +3,7 @@ mod context_menu;
 mod drafts;
 mod find;
 mod folders;
+mod ime;
 mod links;
 mod mobile;
 mod moving;
@@ -12150,10 +12151,23 @@ impl Render for MailApp {
             app_frame = app_frame.child(menu);
         }
         let text_drag_app = cx.entity().downgrade();
+        // Composed text (input methods) goes to the focused field through the window's
+        // input handler, which exists only while a field has focus.
+        let ime_entity = (self.active_input != ActiveInput::None).then(|| cx.entity());
+        let ime_focus = self.focus_handle.clone();
         app_frame = app_frame.child(
             canvas(
-                |_, _, _| (),
-                move |_, _, window, _| Self::install_text_drag_listeners(window, text_drag_app),
+                |bounds, _, _| bounds,
+                move |bounds, _, window, cx| {
+                    Self::install_text_drag_listeners(window, text_drag_app);
+                    if let Some(entity) = ime_entity {
+                        window.handle_input(
+                            &ime_focus,
+                            gpui::ElementInputHandler::new(bounds, entity),
+                            cx,
+                        );
+                    }
+                },
             )
             .absolute()
             .top_0()

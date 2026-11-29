@@ -72,7 +72,7 @@ impl MailApp {
         }
         text.push_str(&pick.as_recipient());
         text.push_str(", ");
-        buffer.set_text(text);
+        buffer.replace_text(text);
         self.suggest_index = 0;
         self.after_input_edit(input, cx);
     }

@@ -36,8 +36,35 @@ pub fn canonical_key(key: &str) -> String {
     }
 }
 
+/// What an edit was, so a run of typing (or of backspaces) undoes as one step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    Deleting,
+    Other,
+}
+
+/// The text and caret as they were before an edit.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+}
+
+/// Undo history is kept to this many steps and bytes.
+const HISTORY_STEPS: usize = 200;
+const HISTORY_BYTES: usize = 4 * 1024 * 1024;
+
 pub struct TextBuffer {
     text: String,
+    /// Steps Undo walks back through, and those Redo walks forward through.
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The last edit and where the caret ended, to merge a run of the same kind.
+    last_edit: Option<(EditKind, usize)>,
+    /// Text an input method is composing (not yet committed), as a byte range.
+    marked: Option<Range<usize>>,
     cursor: usize,
     anchor: usize,
     /// Window x kept stable while moving vertically through wrapped lines.
@@ -61,6 +88,10 @@ impl Default for TextBuffer {
     fn default() -> Self {
         Self {
             text: String::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_edit: None,
+            marked: None,
             cursor: 0,
             anchor: 0,
             preferred_x: None,
@@ -106,14 +137,89 @@ impl TextBuffer {
         self.text.clear();
         self.cursor = 0;
         self.anchor = 0;
+        self.forget_history();
         self.mark_dirty();
     }
 
+    /// Replaces the text (and forgets earlier edits: it is a new document).
     pub fn set_text(&mut self, s: impl Into<String>) {
         self.text = s.into();
         let len = self.text.len();
         self.cursor = len;
         self.anchor = len;
+        self.forget_history();
+        self.mark_dirty();
+    }
+
+    /// Replaces the text as an edit the person can undo.
+    pub fn replace_text(&mut self, s: impl Into<String>) {
+        self.begin_edit(EditKind::Other);
+        self.text = s.into();
+        let len = self.text.len();
+        self.cursor = len;
+        self.anchor = len;
+        self.end_edit(EditKind::Other);
+        self.mark_dirty();
+    }
+
+    fn forget_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.last_edit = None;
+        self.marked = None;
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { text: self.text.clone(), cursor: self.cursor, anchor: self.anchor }
+    }
+
+    /// Called before text changes: remembers how things were, unless this continues a
+    /// run of the same kind of edit at the caret.
+    fn begin_edit(&mut self, kind: EditKind) {
+        let continues = kind != EditKind::Other
+            && self.last_edit == Some((kind, self.cursor))
+            && self.selection().is_none();
+        if continues {
+            return;
+        }
+        self.undo.push(self.snapshot());
+        self.redo.clear();
+        let mut bytes: usize = self.undo.iter().map(|s| s.text.len()).sum();
+        while self.undo.len() > HISTORY_STEPS || (bytes > HISTORY_BYTES && self.undo.len() > 1) {
+            bytes -= self.undo.remove(0).text.len();
+        }
+    }
+
+    fn end_edit(&mut self, kind: EditKind) {
+        self.last_edit = Some((kind, self.cursor));
+    }
+
+    /// Steps back one edit. Returns whether anything changed.
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(previous);
+        true
+    }
+
+    /// Steps forward again after an undo.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(next);
+        true
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.text = s.text;
+        self.cursor = self.clamp_boundary(s.cursor);
+        self.anchor = self.clamp_boundary(s.anchor);
+        self.last_edit = None;
+        self.marked = None;
         self.mark_dirty();
     }
 
@@ -228,6 +334,122 @@ impl TextBuffer {
             pasted.replace(['\r', '\n'], " ")
         };
         self.insert_str(&cleaned);
+    }
+
+    // ---- input methods (UTF-16 offsets, as the platform reports them) ----------------
+
+    fn utf16_to_byte(&self, offset: usize) -> usize {
+        let mut units = 0;
+        for (i, ch) in self.text.char_indices() {
+            if units >= offset {
+                return i;
+            }
+            units += ch.len_utf16();
+        }
+        self.text.len()
+    }
+
+    fn byte_to_utf16(&self, byte: usize) -> usize {
+        let byte = self.clamp_boundary(byte);
+        self.text[..byte].chars().map(char::len_utf16).sum()
+    }
+
+    fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end)
+    }
+
+    fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        self.utf16_to_byte(r.start)..self.utf16_to_byte(r.end)
+    }
+
+    /// The selection, and whether its caret end comes first.
+    pub fn selection_utf16(&self) -> (Range<usize>, bool) {
+        let range = self.cursor.min(self.anchor)..self.cursor.max(self.anchor);
+        (self.range_to_utf16(&range), self.cursor < self.anchor)
+    }
+
+    pub fn marked_utf16(&self) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|m| self.range_to_utf16(m))
+    }
+
+    /// The text in a UTF-16 range, and the range actually available.
+    pub fn text_for_utf16(&self, range: Range<usize>) -> (String, Range<usize>) {
+        let bytes = self.range_from_utf16(&range);
+        let adjusted = self.range_to_utf16(&bytes);
+        (self.text[bytes].to_string(), adjusted)
+    }
+
+    /// Ends composition, keeping what was typed.
+    pub fn unmark(&mut self) {
+        self.marked = None;
+    }
+
+    /// An input method replaced `range` (default: the composing text, else the selection)
+    /// with `new_text`. `mark` leaves it as text still being composed; `selected` is the
+    /// selection inside `new_text` in UTF-16 units.
+    pub fn replace_utf16(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        mark: bool,
+        selected: Option<Range<usize>>,
+    ) {
+        let range = range
+            .map(|r| self.range_from_utf16(&r))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.cursor.min(self.anchor)..self.cursor.max(self.anchor));
+        let range = self.clamp_boundary(range.start)..self.clamp_boundary(range.end);
+        // Each composition is one undo step: only its first change is remembered.
+        if self.marked.is_none() {
+            self.begin_edit(EditKind::Other);
+        }
+        self.text.replace_range(range.clone(), new_text);
+        let end = range.start + new_text.len();
+        self.marked = (mark && !new_text.is_empty()).then_some(range.start..end);
+        match selected {
+            Some(sel) => {
+                let to_byte = |off: usize| -> usize {
+                    let mut units = 0;
+                    for (i, ch) in new_text.char_indices() {
+                        if units >= off {
+                            return i;
+                        }
+                        units += ch.len_utf16();
+                    }
+                    new_text.len()
+                };
+                self.anchor = range.start + to_byte(sel.start);
+                self.cursor = range.start + to_byte(sel.end);
+            }
+            None => {
+                self.cursor = end;
+                self.anchor = end;
+            }
+        }
+        self.end_edit(EditKind::Other);
+        self.last_edit = None;
+        self.mark_dirty();
+    }
+
+    /// The UTF-16 offset nearest a window point, once the text has been laid out.
+    pub fn utf16_index_for_point(&self, pos: Point<Pixels>) -> Option<usize> {
+        self.index_for_point(pos).map(|b| self.byte_to_utf16(b))
+    }
+
+    /// Where a UTF-16 range was painted, for placing the input method's candidate window.
+    pub fn bounds_for_utf16(&self, range: Range<usize>) -> Option<Bounds<Pixels>> {
+        if !self.layout_ready.get() {
+            return None;
+        }
+        let bytes = self.range_from_utf16(&range);
+        let layout = self.layout.borrow();
+        let start = layout.position_for_index(self.display_index(bytes.start))?;
+        let end = layout
+            .position_for_index(self.display_index(bytes.end))
+            .unwrap_or(start);
+        let h = layout.line_height();
+        let width = if (end.y - start.y).abs() < px(1.0) { (end.x - start.x).max(px(1.0)) } else { px(1.0) };
+        Some(Bounds { origin: start, size: size(width, h) })
     }
 
     fn mark_dirty(&mut self) {
@@ -458,6 +680,16 @@ impl TextBuffer {
     }
 
     pub fn delete_selection(&mut self) -> bool {
+        if self.selection().is_none() {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.delete_selection_raw();
+        self.end_edit(EditKind::Other);
+        true
+    }
+
+    fn delete_selection_raw(&mut self) -> bool {
         let Some(range) = self.selection() else {
             return false;
         };
@@ -469,17 +701,30 @@ impl TextBuffer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        self.delete_selection();
-        if s.is_empty() {
+        if s.is_empty() && self.selection().is_none() {
             return;
         }
-        self.text.insert_str(self.cursor, s);
-        self.cursor += s.len();
-        self.anchor = self.cursor;
+        // One typed character joins the run of typing before it, breaking at the start
+        // of each new word; anything longer (a paste) is a step of its own.
+        let typed = s.chars().count() == 1 && self.selection().is_none();
+        let starts_word = typed
+            && !s.starts_with(char::is_whitespace)
+            && self.text[..self.cursor].ends_with(char::is_whitespace);
+        let kind = if typed && !starts_word { EditKind::Typing } else { EditKind::Other };
+        self.begin_edit(kind);
+        self.delete_selection_raw();
+        if !s.is_empty() {
+            self.text.insert_str(self.cursor, s);
+            self.cursor += s.len();
+            self.anchor = self.cursor;
+        }
         self.mark_dirty();
+        self.end_edit(if typed { EditKind::Typing } else { EditKind::Other });
     }
 
     pub fn wrap_selection(&mut self, prefix: &str, suffix: &str, placeholder: &str) {
+        self.begin_edit(EditKind::Other);
+        self.end_edit(EditKind::Other);
         if let Some(sel) = self.selection() {
             let inner = self.text[sel.clone()].to_string();
             let replacement = format!("{prefix}{inner}{suffix}");
@@ -497,6 +742,8 @@ impl TextBuffer {
     }
 
     pub fn prefix_current_line(&mut self, prefix: &str) {
+        self.begin_edit(EditKind::Other);
+        self.end_edit(EditKind::Other);
         let start = self.line_start(self.cursor);
         self.text.insert_str(start, prefix);
         if self.cursor >= start {
@@ -512,42 +759,51 @@ impl TextBuffer {
         if self.delete_selection() || self.cursor == 0 {
             return;
         }
+        self.begin_edit(EditKind::Deleting);
         let prev = self.prev_char_boundary(self.cursor);
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.anchor = prev;
         self.mark_dirty();
+        self.end_edit(EditKind::Deleting);
     }
 
     pub fn delete_forward(&mut self) {
         if self.delete_selection() || self.cursor >= self.text.len() {
             return;
         }
+        // Forward deletes leave the caret still, so they never merge into a run.
+        self.begin_edit(EditKind::Other);
         let next = self.next_char_boundary(self.cursor);
         self.text.replace_range(self.cursor..next, "");
         self.anchor = self.cursor;
         self.mark_dirty();
+        self.end_edit(EditKind::Other);
     }
 
     pub fn delete_word_backward(&mut self) {
         if self.delete_selection() || self.cursor == 0 {
             return;
         }
+        self.begin_edit(EditKind::Other);
         let prev = self.prev_word_boundary(self.cursor);
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.anchor = prev;
         self.mark_dirty();
+        self.end_edit(EditKind::Other);
     }
 
     pub fn delete_word_forward(&mut self) {
         if self.delete_selection() || self.cursor >= self.text.len() {
             return;
         }
+        self.begin_edit(EditKind::Other);
         let next = self.next_word_boundary(self.cursor);
         self.text.replace_range(self.cursor..next, "");
         self.anchor = self.cursor;
         self.mark_dirty();
+        self.end_edit(EditKind::Other);
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -736,6 +992,18 @@ impl TextBuffer {
             match key {
                 "a" => {
                     self.select_all();
+                    return InputKeyOutcome::Consumed;
+                }
+                "z" => {
+                    if shift {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                    return InputKeyOutcome::Consumed;
+                }
+                "y" => {
+                    self.redo();
                     return InputKeyOutcome::Consumed;
                 }
                 "c" => {
@@ -936,15 +1204,50 @@ impl TextBuffer {
             (start < end).then_some(start..end)
         };
 
+        let marked_range = self
+            .marked
+            .as_ref()
+            .filter(|_| !masked)
+            .filter(|m| m.end <= display_text.len())
+            .cloned();
         let mut styled = StyledText::new(display_text);
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        if let Some(m) = marked_range {
+            // Text still being composed is underlined.
+            highlights.push((
+                m,
+                HighlightStyle {
+                    underline: Some(gpui::UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(theme.ink),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ));
+        }
         if let Some(sel) = sel_range {
-            styled = styled.with_highlights([(
+            highlights.push((
                 sel,
                 HighlightStyle {
                     background_color: Some(theme.selection_bg),
                     ..Default::default()
                 },
-            )]);
+            ));
+        }
+        if !highlights.is_empty() {
+            highlights.sort_by_key(|(r, _)| r.start);
+            // Highlights must not overlap; a selection inside composing text wins.
+            let mut clean: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+            for (r, st) in highlights {
+                if let Some((last, _)) = clean.last()
+                    && r.start < last.end
+                {
+                    continue;
+                }
+                clean.push((r, st));
+            }
+            styled = styled.with_highlights(clean);
         }
         let layout_handle = styled.layout().clone();
         *self.layout.borrow_mut() = layout_handle.clone();
@@ -1072,6 +1375,82 @@ fn reveal_caret(layout: &TextLayout, index: usize, scroll: &ScrollHandle, horizo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn type_str(buf: &mut TextBuffer, s: &str) {
+        for ch in s.chars() {
+            buf.insert_str(&ch.to_string());
+        }
+    }
+
+    #[test]
+    fn undo_walks_back_word_by_word_and_redo_returns() {
+        let mut buf = TextBuffer::new();
+        type_str(&mut buf, "hello big world");
+        assert_eq!(buf.as_str(), "hello big world");
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "hello big ");
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "hello ");
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "");
+        assert!(!buf.undo());
+        assert!(buf.redo());
+        assert_eq!(buf.as_str(), "hello ");
+        // A new edit drops what could have been redone.
+        type_str(&mut buf, "x");
+        assert!(!buf.redo());
+    }
+
+    #[test]
+    fn a_run_of_backspaces_and_a_paste_are_each_one_step() {
+        let mut buf = TextBuffer::from_text("abcdef");
+        buf.backspace();
+        buf.backspace();
+        buf.backspace();
+        assert_eq!(buf.as_str(), "abc");
+        buf.paste_text("XYZ", false);
+        assert_eq!(buf.as_str(), "abcXYZ");
+        buf.undo();
+        assert_eq!(buf.as_str(), "abc");
+        buf.undo();
+        assert_eq!(buf.as_str(), "abcdef");
+    }
+
+    #[test]
+    fn setting_text_starts_a_new_history() {
+        let mut buf = TextBuffer::new();
+        type_str(&mut buf, "draft");
+        buf.set_text("restored");
+        assert!(!buf.undo());
+        assert_eq!(buf.as_str(), "restored");
+    }
+
+    #[test]
+    fn composing_replaces_the_marked_text_and_commits_as_one_step() {
+        let mut buf = TextBuffer::from_text("ab");
+        buf.replace_utf16(None, "に", true, None);
+        assert_eq!(buf.as_str(), "abに");
+        assert_eq!(buf.marked_utf16(), Some(2..3));
+        buf.replace_utf16(None, "日本", true, None);
+        assert_eq!(buf.as_str(), "ab日本");
+        buf.replace_utf16(None, "日本語", false, None);
+        assert_eq!(buf.as_str(), "ab日本語");
+        assert_eq!(buf.marked_utf16(), None);
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "ab");
+    }
+
+    #[test]
+    fn utf16_offsets_count_astral_characters_as_two() {
+        let mut buf = TextBuffer::from_text("a😀b");
+        let (range, _) = buf.selection_utf16();
+        assert_eq!(range, 4..4);
+        let (text, adjusted) = buf.text_for_utf16(1..3);
+        assert_eq!(text, "😀");
+        assert_eq!(adjusted, 1..3);
+        buf.replace_utf16(Some(1..3), "-", false, None);
+        assert_eq!(buf.as_str(), "a-b");
+    }
 
     #[test]
     fn paste_flattens_newlines_in_single_line_fields() {
