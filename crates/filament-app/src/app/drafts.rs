@@ -24,7 +24,6 @@ pub(super) struct PendingSend {
 pub(super) enum ComposeKind {
     #[default]
     New,
-    Reply,
     ReplyAll,
     Forward,
     Draft,
@@ -34,7 +33,6 @@ impl ComposeKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::New => "New message",
-            Self::Reply => "Reply",
             Self::ReplyAll => "Reply all",
             Self::Forward => "Forward",
             Self::Draft => "Draft",
@@ -84,9 +82,9 @@ impl MailApp {
         if self.compose_is_untouched() {
             return true;
         }
-        let Some(db) = self.db.as_mut().filter(|_| !self.demo_mode) else {
+        if self.demo_mode || self.db.is_none() {
             return false;
-        };
+        }
         let blank = self.compose_to.as_str().trim().is_empty()
             && self.compose_cc.as_str().trim().is_empty()
             && self.compose_bcc.as_str().trim().is_empty()

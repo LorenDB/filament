@@ -5,7 +5,9 @@ mod folders;
 mod links;
 mod mobile;
 mod moving;
+mod suggest;
 mod panes;
+mod plain_select;
 mod shortcuts;
 mod source;
 
@@ -21,7 +23,7 @@ use crate::html_view::{
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use drafts::{ComposeKind, PendingSend, Unsent};
-use moving::{DragGhost, MoveTarget, ThreadDrag};
+use moving::{DragGhost, ThreadDrag};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
@@ -804,6 +806,11 @@ pub struct MailApp {
     quit_when_idle: bool,
     /// "Quit without saving?" is open.
     quit_prompt: bool,
+    /// People from cached mail, for completing recipients; rebuilt after the cache changes.
+    contacts_cache: RefCell<Option<Arc<Vec<mail_core::contacts::Contact>>>>,
+    /// The highlighted recipient suggestion, and whether Esc put the list away.
+    suggest_index: usize,
+    suggest_hidden: bool,
     /// Conversations chosen with Ctrl or Shift click (two or more act together).
     multi_selected: Vec<String>,
     multi_anchor: Option<String>,
@@ -902,6 +909,8 @@ pub struct MailApp {
     /// Read messages currently collapsed in long threads (3+ messages).
     collapsed_messages: HashSet<String>,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
+    /// A drag selection under way across a plain-text message's blocks.
+    plain_drag: Option<plain_select::PlainDrag>,
     context_menu: Option<ContextMenuState>,
     app_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// One persistent IMAP worker per account, created on first use.
@@ -1249,6 +1258,9 @@ impl MailApp {
             sends_in_flight: 0,
             quit_when_idle: false,
             quit_prompt: false,
+            contacts_cache: RefCell::new(None),
+            suggest_index: 0,
+            suggest_hidden: false,
             multi_selected: Vec::new(),
             multi_anchor: None,
             move_dialog: None,
@@ -1325,6 +1337,7 @@ impl MailApp {
             hovered_link: None,
             collapsed_messages: HashSet::new(),
             plain_views: HashMap::new(),
+            plain_drag: None,
             context_menu: None,
             app_menu_bounds: Rc::new(Cell::new(None)),
             imap_workers: RefCell::new(HashMap::new()),
@@ -2346,6 +2359,9 @@ impl MailApp {
                     BodyBlock::Divider => {}
                 }
             }
+            for (position, view) in entities.iter().enumerate() {
+                self.watch_plain_block(pkey.clone(), position, view, cx);
+            }
             self.plain_views.insert(pkey, entities);
         }
     }
@@ -2645,6 +2661,7 @@ impl MailApp {
                 self.store.threads = threads;
             }
         }
+        self.contacts_cache.borrow_mut().take();
         self.ensure_valid_selection(cx);
         let arrived = self.new_mail.take(&self.store);
         crate::desktop::notify_new_mail(cx, &arrived, self.window_focused);
@@ -5713,7 +5730,11 @@ impl MailApp {
             | ActiveInput::ComposeCc
             | ActiveInput::ComposeBcc
             | ActiveInput::ComposeSubject
-            | ActiveInput::ComposeBody => self.autosave_compose_soon(cx),
+            | ActiveInput::ComposeBody => {
+                self.suggest_index = 0;
+                self.suggest_hidden = false;
+                self.autosave_compose_soon(cx)
+            }
             ActiveInput::QuickReply => self.autosave_quick_reply_soon(cx),
             _ => {}
         }
@@ -5785,6 +5806,14 @@ impl MailApp {
         if self.drag_pane(ev, cx) {
             return;
         }
+        if self.plain_drag.is_some() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.drag_plain_selection(ev.position, cx);
+            } else {
+                self.finish_plain_drag();
+            }
+            return;
+        }
         let Some(input) = self.text_drag else {
             return;
         };
@@ -5814,6 +5843,7 @@ impl MailApp {
     ) {
         self.finish_pane_drag(cx);
         self.finish_text_drag(cx);
+        self.finish_plain_drag();
     }
 
     fn finish_text_drag(&mut self, cx: &mut Context<Self>) {
@@ -5957,18 +5987,12 @@ impl MailApp {
                 cx.notify();
                 return;
             }
-            let mut plain_sel = Vec::new();
-            for views in self.plain_views.values() {
-                for v in views {
-                    if let Some(sel) = v.read(cx).selected_text()
-                        && !sel.is_empty()
-                    {
-                        plain_sel.push(sel);
-                    }
-                }
-            }
-            if !plain_sel.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(plain_sel.join("\n")));
+            let plain_sel = self
+                .plain_views
+                .values()
+                .find_map(|views| self.plain_selection_text(views, cx));
+            if let Some(text) = plain_sel {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.set_status("Copied selection");
                 cx.notify();
                 return;
@@ -6038,6 +6062,10 @@ impl MailApp {
                     }
                     _ => {}
                 }
+            }
+
+            if self.compose_open && self.handle_suggestion_key(key, ks, cx) {
+                return;
             }
 
             if key == "tab" && self.compose_open {
@@ -10052,6 +10080,7 @@ impl MailApp {
                                 theme,
                             )),
                     )
+                    .children(self.render_suggestions(ActiveInput::ComposeTo, theme, cx))
                     .children(field_error(ComposeField::To)),
             );
 
@@ -10091,6 +10120,7 @@ impl MailApp {
                                 theme,
                             )),
                     )
+                    .children(self.render_suggestions(ActiveInput::ComposeCc, theme, cx))
                     .children(field_error(ComposeField::Cc)),
             );
         }
@@ -10131,6 +10161,7 @@ impl MailApp {
                                 theme,
                             )),
                     )
+                    .children(self.render_suggestions(ActiveInput::ComposeBcc, theme, cx))
                     .children(field_error(ComposeField::Bcc)),
             );
         }

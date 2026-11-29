@@ -451,13 +451,7 @@ impl MailApp {
     }
 
     fn plain_body_selection(&self, message_id: &str, cx: &Context<Self>) -> Option<String> {
-        let parts: Vec<String> = self
-            .plain_body_views(message_id)?
-            .iter()
-            .filter_map(|v| v.read(cx).selected_text())
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n"))
+        self.plain_selection_text(self.plain_body_views(message_id)?, cx)
     }
 
     fn context_items(

@@ -28,7 +28,7 @@ pub use scrollbar::{
     SCROLLBAR_SIZE, clamped_scroll_offset, fl_scrollbar, fl_yscroll, fl_yscroll_max,
     fl_yscroll_overlay, scrollbar_geoms, sticky_header_translate, thumb_metrics,
 };
-pub use selectable::SelectableText;
+pub use selectable::{SelectableEvent, SelectableText};
 pub use tokens::{
     DEFAULT_ZOOM_PERCENT, FONT_MONO, FONT_SANS, FilamentTheme, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
     RADIUS_LG, RADIUS_MD, RADIUS_SM, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT,

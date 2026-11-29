@@ -1,6 +1,6 @@
 use crate::tokens::{FONT_MONO, FONT_SANS};
 use gpui::{
-    Context, CursorStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    Bounds, Context, CursorStyle, EventEmitter, Pixels, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
     Styled, StyledText, TextLayout, Window, div, px,
 };
@@ -34,6 +34,16 @@ fn word_range_at(s: &str, idx: usize) -> Range<usize> {
     start..end
 }
 
+/// What a block in a group of blocks tells its owner, which then handles selecting across
+/// them (see [`SelectableText::set_grouped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectableEvent {
+    /// A drag selection starts at this byte offset.
+    Begin { index: usize },
+    /// The block selected a word or all of itself; selections elsewhere should go.
+    Selected,
+}
+
 /// Interactive GPUI text element with click-drag selection, double-click word
 /// selection, and triple-click full-block selection.
 pub struct SelectableText {
@@ -48,7 +58,16 @@ pub struct SelectableText {
     monospace: bool,
     text_color: Hsla,
     selection_bg: Hsla,
+    /// Part of a group: a drag is reported to the owner instead of handled here.
+    grouped: bool,
+    /// Ranges of search matches, and which of them is the current one.
+    matches: Vec<Range<usize>>,
+    current_match: Option<usize>,
+    match_bg: Hsla,
+    current_match_bg: Hsla,
 }
+
+impl EventEmitter<SelectableEvent> for SelectableText {}
 
 impl SelectableText {
     pub fn new(
@@ -72,7 +91,67 @@ impl SelectableText {
             monospace,
             text_color,
             selection_bg,
+            grouped: false,
+            matches: Vec::new(),
+            current_match: None,
+            match_bg: selection_bg.opacity(0.5),
+            current_match_bg: selection_bg,
         }
+    }
+
+    /// The owner drives drag selection across several blocks: a press is reported as
+    /// [`SelectableEvent::Begin`], and the owner sets ranges with [`Self::set_selection`].
+    pub fn set_grouped(&mut self, grouped: bool) {
+        self.grouped = grouped;
+    }
+
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Where the block was last painted.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.last_layout.bounds()
+    }
+
+    /// The byte offset nearest `pos`.
+    pub fn index_at(&self, pos: gpui::Point<Pixels>) -> usize {
+        self.index_for_point(pos)
+    }
+
+    pub fn set_selection(&mut self, range: Option<Range<usize>>) {
+        self.selection = range.filter(|r| r.start < r.end && r.end <= self.text.len());
+        self.anchor = self.selection.as_ref().map(|r| r.start);
+        self.dragging = false;
+    }
+
+    /// Marks search matches; `current` is the one to emphasize.
+    pub fn set_matches(&mut self, matches: Vec<Range<usize>>, current: Option<usize>, color: Hsla, current_color: Hsla) {
+        self.matches = matches;
+        self.current_match = current;
+        self.match_bg = color;
+        self.current_match_bg = current_color;
+    }
+
+    pub fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.current_match = None;
+    }
+
+    /// Where match `n` is painted, once the block has been laid out.
+    pub fn match_bounds(&self, n: usize) -> Option<Bounds<Pixels>> {
+        let range = self.matches.get(n)?;
+        let b = self.last_layout.bounds();
+        let start = self.last_layout.position_for_index(range.start)?;
+        Some(Bounds::new(start, gpui::size(b.size.width, px(self.line_height))))
     }
 
     pub fn update_theme(&mut self, text_color: Hsla, selection_bg: Hsla) {
@@ -127,6 +206,21 @@ impl Render for SelectableText {
                     ..Default::default()
                 },
             )]);
+        } else if !self.matches.is_empty() {
+            let current = self.current_match;
+            styled = styled.with_highlights(self.matches.iter().enumerate().map(|(i, r)| {
+                (
+                    r.clone(),
+                    HighlightStyle {
+                        background_color: Some(if Some(i) == current {
+                            self.current_match_bg
+                        } else {
+                            self.match_bg
+                        }),
+                        ..Default::default()
+                    },
+                )
+            }));
         }
         self.last_layout = styled.layout().clone();
 
@@ -145,11 +239,18 @@ impl Render for SelectableText {
                         this.selection = Some(0..this.text.len());
                         this.anchor = Some(0);
                         this.dragging = false;
+                        cx.emit(SelectableEvent::Selected);
                     } else if ev.click_count == 2 {
                         let wr = word_range_at(&this.text, ix);
                         this.anchor = Some(wr.start);
                         this.selection = Some(wr);
                         this.dragging = false;
+                        cx.emit(SelectableEvent::Selected);
+                    } else if this.grouped {
+                        this.anchor = Some(ix);
+                        this.selection = None;
+                        this.dragging = false;
+                        cx.emit(SelectableEvent::Begin { index: ix });
                     } else {
                         this.anchor = Some(ix);
                         this.selection = None;
