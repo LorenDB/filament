@@ -1,6 +1,7 @@
 package dev.lorendb.filamentmail
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -107,6 +108,10 @@ class MainActivity : Activity() {
     @Suppress("unused")
     fun openUrl(url: String) {
         runOnUiThread {
+            if (url.startsWith("/") || url.startsWith("file://")) {
+                openLocalFile(url)
+                return@runOnUiThread
+            }
             try {
                 val uri = Uri.parse(url)
                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -116,6 +121,47 @@ class MainActivity : Activity() {
             } catch (err: Throwable) {
                 Log.e("FilamentMail", "openUrl failed for $url", err)
             }
+        }
+    }
+
+    private fun openLocalFile(target: String) {
+        try {
+            val file = if (target.startsWith("file://")) {
+                val path = Uri.parse(target).path ?: return
+                File(path)
+            } else {
+                File(target)
+            }
+            if (!file.isFile) {
+                Log.e("FilamentMail", "openLocalFile: missing file $target")
+                return
+            }
+            val contentUri = AttachmentFileProvider.uriForFile(this, file)
+            if (contentUri == null) {
+                Log.e("FilamentMail", "openLocalFile: file outside shared roots: $target")
+                return
+            }
+            val mime = AttachmentFileProvider.mimeTypeForFile(file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newRawUri(file.name, contentUri)
+            }
+            try {
+                startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                val fallback = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    clipData = ClipData.newRawUri(file.name, contentUri)
+                }
+                val chooser = Intent.createChooser(fallback, file.name).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(chooser)
+            }
+        } catch (err: Throwable) {
+            Log.e("FilamentMail", "openLocalFile failed for $target", err)
         }
     }
 
