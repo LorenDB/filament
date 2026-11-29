@@ -58,6 +58,8 @@ pub(super) enum ContextAction {
     OpenThread,
     Reply,
     ReplyAll,
+    /// Open the reply box in the full composer, or return an expanded reply to the box.
+    ExpandReply,
     Forward,
     ForwardAsAttachment,
     Archive,
@@ -658,6 +660,17 @@ impl MailApp {
                 m.item_enabled("Paste", Some("Ctrl+V".into()), A::Paste, can_paste);
                 m.separator();
                 m.item_enabled("Select all", Some("Ctrl+A".into()), A::SelectAll, has_text);
+                if input == ActiveInput::QuickReply {
+                    m.separator();
+                    m.item(
+                        "Open in full composer",
+                        self.hint(Cmd::ExpandReply),
+                        A::ExpandReply,
+                    );
+                } else if input == ActiveInput::ComposeBody && self.compose_reply_thread.is_some() {
+                    m.separator();
+                    m.item("Back to reply", self.hint(Cmd::ExpandReply), A::ExpandReply);
+                }
             }
         }
         m.finish()
@@ -764,6 +777,7 @@ impl MailApp {
                     _ => {}
                 }
             }
+            A::ExpandReply => self.toggle_reply_composer(cx),
             A::ForwardAsAttachment => {
                 if let Some(id) = &thread_target {
                     self.open_thread_target(id, cx);

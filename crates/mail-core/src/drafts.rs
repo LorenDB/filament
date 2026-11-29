@@ -15,6 +15,7 @@ use crate::storage::{
 };
 use crate::sync_state::delete_rows_by_id;
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 /// What the composer holds.
 #[derive(Debug, Clone, Default)]
@@ -373,6 +374,38 @@ pub struct ReplyDraft {
     pub thread_id: String,
     pub body: String,
     pub attachments: Vec<String>,
+    /// Recipients, subject and quote kept after a trip through the full composer.
+    /// `None` is an ordinary reply.
+    pub compose: Option<ReplyCompose>,
+}
+
+/// What the full composer added to a reply in the reading pane.
+///
+/// `body` on the reply draft is the text shown in the reply box. When `suffix`
+/// is set it is appended on send (the signature and the quoted message). When
+/// `suffix` is `None`, `body` is the whole message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReplyCompose {
+    pub account_id: String,
+    pub to: String,
+    #[serde(default)]
+    pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
+    #[serde(default)]
+    pub show_cc: bool,
+    #[serde(default)]
+    pub show_bcc: bool,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub rich_html: bool,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub suffix: Option<String>,
 }
 
 impl MailDb {
@@ -384,22 +417,26 @@ impl MailDb {
         account_id: &str,
         body: &str,
         attachments: &[String],
+        compose: Option<&ReplyCompose>,
     ) -> anyhow::Result<()> {
-        if body.trim().is_empty() && attachments.is_empty() {
+        if body.trim().is_empty() && attachments.is_empty() && compose.is_none() {
             return self.delete_reply_draft(thread_id);
         }
+        let compose_json = compose.map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "INSERT INTO reply_drafts (thread_id, account_id, body, attachments_json, updated_epoch)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO reply_drafts (thread_id, account_id, body, attachments_json, compose_json, updated_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(thread_id) DO UPDATE SET
                 body = excluded.body,
                 attachments_json = excluded.attachments_json,
+                compose_json = excluded.compose_json,
                 updated_epoch = excluded.updated_epoch",
             params![
                 thread_id,
                 account_id,
                 body,
                 serde_json::to_string(attachments)?,
+                compose_json,
                 now_epoch_secs()
             ],
         )?;
@@ -413,14 +450,18 @@ impl MailDb {
     }
 
     pub fn load_reply_drafts(&self) -> anyhow::Result<Vec<ReplyDraft>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT thread_id, body, attachments_json FROM reply_drafts")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, body, attachments_json, compose_json FROM reply_drafts",
+        )?;
         let rows = stmt.query_map([], |r| {
+            let compose = r
+                .get::<_, Option<String>>(3)?
+                .and_then(|json| serde_json::from_str(&json).ok());
             Ok(ReplyDraft {
                 thread_id: r.get(0)?,
                 body: r.get(1)?,
                 attachments: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                compose,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -527,10 +568,48 @@ mod tests {
     #[test]
     fn reply_drafts_round_trip_and_empty_ones_vanish() {
         let (db, dir) = db();
-        db.save_reply_draft("acc::t", "acc", "hi", &["/tmp/x".into()]).unwrap();
+        db.save_reply_draft("acc::t", "acc", "hi", &["/tmp/x".into()], None).unwrap();
         assert_eq!(db.load_reply_drafts().unwrap().len(), 1);
-        db.save_reply_draft("acc::t", "acc", "  ", &[]).unwrap();
+        db.save_reply_draft("acc::t", "acc", "  ", &[], None).unwrap();
         assert!(db.load_reply_drafts().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reply_drafts_keep_full_composer_fields() {
+        let (db, dir) = db();
+        let compose = ReplyCompose {
+            account_id: "acc".into(),
+            to: "sam@example.com".into(),
+            cc: "ada@example.com".into(),
+            bcc: String::new(),
+            show_cc: true,
+            show_bcc: false,
+            subject: "Re: Hello".into(),
+            rich_html: true,
+            in_reply_to: Some("m@x".into()),
+            references: vec!["m@x".into()],
+            suffix: Some("\n\n> earlier".into()),
+        };
+        db.save_reply_draft("acc::t", "acc", "Thanks", &[], Some(&compose)).unwrap();
+        let loaded = db.load_reply_drafts().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].body, "Thanks");
+        assert_eq!(loaded[0].compose, Some(compose));
+        // An empty reply box still keeps a message whose quote or recipients remain.
+        db.save_reply_draft(
+            "acc::t",
+            "acc",
+            "  ",
+            &[],
+            Some(&ReplyCompose {
+                account_id: "acc".into(),
+                to: "sam@example.com".into(),
+                ..ReplyCompose::default()
+            }),
+        )
+        .unwrap();
+        assert!(db.load_reply_drafts().unwrap()[0].compose.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

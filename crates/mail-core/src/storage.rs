@@ -1098,6 +1098,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (3, "re-key threads from Message-ID / References", migrate_v3_rekey_threads),
     (4, "messages in user folders are not archived", migrate_v4_custom_folders),
     (5, "bcc recipients and unsent quick-reply drafts", migrate_v5_bcc_reply_drafts),
+    (6, "full-composer fields kept with a quick reply", migrate_v6_reply_compose),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1158,6 +1159,15 @@ fn migrate_v5_bcc_reply_drafts(tx: &Transaction<'_>) -> anyhow::Result<()> {
             updated_epoch INTEGER NOT NULL
          );",
     )?;
+    Ok(())
+}
+
+/// A reply opened in the full composer keeps its recipients, subject and quote
+/// beside the text typed in the reply box.
+fn migrate_v6_reply_compose(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    if table_exists(tx, "reply_drafts")? && !column_exists(tx, "reply_drafts", "compose_json")? {
+        tx.execute_batch("ALTER TABLE reply_drafts ADD COLUMN compose_json TEXT")?;
+    }
     Ok(())
 }
 
@@ -2634,6 +2644,15 @@ PDF\r\n\
 
         let db = MailDb::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        let compose_col: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('reply_drafts') WHERE name = 'compose_json'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(compose_col, 1, "reply drafts keep full-composer fields");
         // Bcc and the typed draft text are new columns, empty for old rows.
         let bcc: String = db
             .conn

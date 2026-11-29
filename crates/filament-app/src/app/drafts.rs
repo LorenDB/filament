@@ -4,6 +4,7 @@
 
 use super::*;
 use mail_core::drafts::{DraftContent, format_address_list, parse_address_list};
+use mail_core::ReplyCompose;
 
 /// How long after the last edit the composer is saved as a draft.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(2500);
@@ -24,6 +25,8 @@ pub(super) struct PendingSend {
 pub(super) enum ComposeKind {
     #[default]
     New,
+    /// A reply opened from the reply box. It can return there.
+    Reply,
     ReplyAll,
     Forward,
     Draft,
@@ -33,6 +36,7 @@ impl ComposeKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::New => "New message",
+            Self::Reply => "Reply",
             Self::ReplyAll => "Reply all",
             Self::Forward => "Forward",
             Self::Draft => "Draft",
@@ -169,8 +173,10 @@ impl MailApp {
         }
     }
 
-    /// Save draft: keeps the composer open and says so.
+    /// Save draft: keeps the composer open and says so. An expanded reply becomes
+    /// an ordinary draft, so it is not also kept in the reply box.
     pub(super) fn save_compose_draft(&mut self, cx: &mut Context<Self>) {
+        self.detach_expanded_reply();
         if self.demo_mode {
             self.set_status("Sample inbox: drafts are not stored");
         } else if self.persist_compose_draft(true, cx) {
@@ -181,6 +187,7 @@ impl MailApp {
 
     /// Save draft from the "Discard this message?" prompt: saves and closes.
     pub(super) fn save_and_close_compose(&mut self, cx: &mut Context<Self>) {
+        self.detach_expanded_reply();
         if self.demo_mode {
             self.set_status("Sample inbox: drafts are not stored");
             self.clear_compose();
@@ -193,6 +200,9 @@ impl MailApp {
 
     /// Throws the open composer away, along with its saved draft.
     pub(super) fn discard_compose(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.compose_reply_thread.clone() {
+            self.clear_quick_reply_thread(&thread);
+        }
         if let Some((account, row)) = self.compose_draft.take() {
             self.remove_draft(&account, &row, Some(cx));
         }
@@ -201,7 +211,8 @@ impl MailApp {
         cx.notify();
     }
 
-    /// Saves the composer shortly after the last edit.
+    /// Saves the composer shortly after the last edit. An expanded reply is saved
+    /// with the conversation's reply draft, not as a message in Drafts.
     pub(super) fn autosave_compose_soon(&mut self, cx: &mut Context<Self>) {
         if !self.compose_open || self.demo_mode {
             return;
@@ -214,6 +225,10 @@ impl MailApp {
                 if app.autosave_generation != generation || !app.compose_open {
                     return;
                 }
+                if app.compose_reply_thread.is_some() {
+                    app.persist_expanded_reply();
+                    return;
+                }
                 if total_attachment_bytes(&app.compose_attachments) > AUTOSAVE_ATTACHMENT_LIMIT {
                     return;
                 }
@@ -224,12 +239,17 @@ impl MailApp {
     }
 
     /// Opens a different message in the composer: an edited one in the way is kept
-    /// as a draft first.
+    /// as a draft first. A reply that was expanded goes back to its reply box.
     pub(super) fn park_open_compose(&mut self, cx: &mut Context<Self>) {
-        if self.compose_open {
-            self.persist_compose_draft(true, cx);
-            self.clear_compose();
+        if !self.compose_open {
+            return;
         }
+        if self.compose_reply_thread.is_some() {
+            self.collapse_reply_composer(false, cx);
+            return;
+        }
+        self.persist_compose_draft(true, cx);
+        self.clear_compose();
     }
 
     // ---- signatures and quoting ---------------------------------------------------
@@ -275,13 +295,25 @@ impl MailApp {
             .unwrap_or_default()
     }
 
-    pub(super) fn persist_reply_draft(&self, thread_id: &str, body: &str, atts: &[PathBuf]) {
+    pub(super) fn persist_reply_draft(
+        &self,
+        thread_id: &str,
+        body: &str,
+        atts: &[PathBuf],
+        full: Option<&ReplyCompose>,
+    ) {
         if self.demo_mode {
             return;
         }
         if let Some(db) = &self.db {
             let paths: Vec<String> = atts.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let _ = db.save_reply_draft(thread_id, &self.quick_reply_account(thread_id), body, &paths);
+            let _ = db.save_reply_draft(
+                thread_id,
+                &self.quick_reply_account(thread_id),
+                body,
+                &paths,
+                full,
+            );
         }
     }
 
@@ -315,17 +347,33 @@ impl MailApp {
                 id,
                 self.quick_reply_draft.as_str(),
                 &self.quick_reply_attachments,
+                self.quick_reply_full.as_ref(),
             );
         }
     }
 
+    /// Writes the expanded reply back to the conversation's reply draft.
+    fn persist_expanded_reply(&self) {
+        let Some(thread_id) = self.compose_reply_thread.clone() else {
+            return;
+        };
+        let returned = self.capture_expanded_reply();
+        self.persist_reply_draft(
+            &thread_id,
+            &returned.body,
+            &returned.attachments,
+            returned.full.as_ref(),
+        );
+    }
+
     fn has_unsent_reply(&self) -> bool {
-        !self.quick_reply_draft.as_str().trim().is_empty()
-            || !self.quick_reply_attachments.is_empty()
-            || self
-                .quick_reply_stashes
-                .values()
-                .any(|(b, a)| !b.as_str().trim().is_empty() || !a.is_empty())
+        !reply_is_blank(
+            self.quick_reply_draft.as_str(),
+            &self.quick_reply_attachments,
+            self.quick_reply_full.as_ref(),
+        ) || self.quick_reply_stashes.values().any(|stashed| {
+            !reply_is_blank(stashed.body.as_str(), &stashed.attachments, stashed.full.as_ref())
+        })
     }
 
     // ---- sending, with the undo window -----------------------------------------
@@ -418,12 +466,25 @@ impl MailApp {
                     Unsent::Composer
                 }
             }
-            SendOrigin::QuickReply { thread_id, body, attachments, .. } => {
+            SendOrigin::QuickReply {
+                thread_id,
+                body,
+                attachments,
+                full,
+                ..
+            } => {
                 self.reload_store_from_db(cx);
                 let same = self.selected_thread_id.as_deref() == Some(thread_id.as_str());
-                if same && self.quick_reply_draft.is_empty() && self.quick_reply_attachments.is_empty() {
+                if same
+                    && reply_is_blank(
+                        self.quick_reply_draft.as_str(),
+                        &self.quick_reply_attachments,
+                        self.quick_reply_full.as_ref(),
+                    )
+                {
                     self.quick_reply_draft.set_text(body);
                     self.quick_reply_attachments = attachments;
+                    self.quick_reply_full = full;
                     self.active_input = ActiveInput::QuickReply;
                     self.reply_scroll.scroll_to_bottom();
                     self.persist_current_quick_reply();
@@ -472,15 +533,25 @@ impl MailApp {
             }
         }
         let mut kept = true;
-        if self.compose_open && !self.compose_is_untouched() {
+        // An expanded reply belongs to the reply box. Fold it back before saving,
+        // so quitting does not also file it as a draft message.
+        let expanded = self.compose_reply_thread.clone();
+        if let Some(id) = expanded {
+            let returned = self.capture_expanded_reply();
+            self.install_returned_reply(&id, returned);
+            if let Some((account, row)) = self.compose_draft.take() {
+                self.remove_draft(&account, &row, None);
+            }
+        }
+        if self.compose_open && self.compose_reply_thread.is_none() && !self.compose_is_untouched() {
             kept &= self.persist_compose_draft(false, cx);
         }
         if self.has_unsent_reply() {
             kept &= !self.demo_mode && self.db.is_some();
             if kept {
                 self.persist_current_quick_reply();
-                for (id, (body, atts)) in &self.quick_reply_stashes {
-                    self.persist_reply_draft(id, body.as_str(), atts);
+                for (id, stashed) in &self.quick_reply_stashes {
+                    self.persist_reply_draft(id, stashed.body.as_str(), &stashed.attachments, stashed.full.as_ref());
                 }
             }
         }
@@ -509,7 +580,9 @@ impl MailApp {
         viewport_w: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let what = match (self.compose_open && !self.compose_is_untouched(), self.has_unsent_reply()) {
+        let unsent_compose =
+            self.compose_open && self.compose_reply_thread.is_none() && !self.compose_is_untouched();
+        let what = match (unsent_compose, self.has_unsent_reply()) {
             (true, true) => "an unsent message and an unsent reply",
             (true, false) => "an unsent message",
             _ => "an unsent reply",
@@ -589,8 +662,14 @@ impl MailApp {
         let Some(db) = &self.db else { return };
         for r in db.load_reply_drafts().unwrap_or_default() {
             let atts = r.attachments.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
-            self.quick_reply_stashes
-                .insert(r.thread_id, (TextBuffer::from_text(r.body), atts));
+            self.quick_reply_stashes.insert(
+                r.thread_id,
+                StashedReply {
+                    body: TextBuffer::from_text(r.body),
+                    attachments: atts,
+                    full: r.compose,
+                },
+            );
         }
     }
 
@@ -616,4 +695,116 @@ pub(super) enum Unsent {
     Composer,
     Reply,
     Drafts,
+}
+
+/// A reply put aside while another conversation is open.
+pub(super) struct StashedReply {
+    pub body: TextBuffer,
+    pub attachments: Vec<PathBuf>,
+    pub full: Option<ReplyCompose>,
+}
+
+/// Nothing would be lost by dropping this reply.
+pub(super) fn reply_is_blank(body: &str, attachments: &[PathBuf], full: Option<&ReplyCompose>) -> bool {
+    body.trim().is_empty() && attachments.is_empty() && full.is_none()
+}
+
+/// Splits a composer body into the reply-box text and the signature/quote that
+/// still follows it. `suffix` of `None` in the result means the quote was edited,
+/// so the body is the whole message.
+pub(super) fn collapse_reply_text(body: &str, suffix: Option<&str>) -> (String, Option<String>) {
+    match suffix {
+        Some(suffix) if body.ends_with(suffix) => {
+            let typed = &body[..body.len() - suffix.len()];
+            (typed.to_string(), Some(suffix.to_string()))
+        }
+        _ => (body.to_string(), None),
+    }
+}
+
+/// Whether the full composer's recipients or subject differ from a plain reply.
+pub(super) fn reply_headers_differ(
+    account: &str,
+    to: &str,
+    cc: &str,
+    bcc: &str,
+    subject: &str,
+    plain_account: &str,
+    plain_to: &str,
+    plain_subject: &str,
+) -> bool {
+    account != plain_account
+        || !to.trim().eq_ignore_ascii_case(plain_to.trim())
+        || !cc.trim().is_empty()
+        || !bcc.trim().is_empty()
+        || subject.trim() != plain_subject.trim()
+}
+
+/// Whether collapsing should remember the full composer, instead of going back
+/// to a plain reply that rebuilds the quote itself.
+pub(super) fn keep_expanded_reply(
+    verbatim: bool,
+    headers_differ: bool,
+    format_changed: bool,
+    text_blank: bool,
+    has_attachments: bool,
+) -> bool {
+    // Deleting the whole message, quote included, leaves a fresh reply box.
+    if text_blank && !has_attachments && !headers_differ && !format_changed {
+        return false;
+    }
+    verbatim || headers_differ || format_changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsing_keeps_typed_text_and_an_untouched_quote() {
+        let suffix = "\n\n-- \nSam\n\nOn Monday, Sam wrote:\n> hi";
+        let body = format!("Thanks{suffix}");
+        let (typed, kept) = collapse_reply_text(&body, Some(suffix));
+        assert_eq!(typed, "Thanks");
+        assert_eq!(kept.as_deref(), Some(suffix));
+    }
+
+    #[test]
+    fn editing_the_quote_keeps_the_whole_message() {
+        let body = "Thanks\n\n> hi\n> and more";
+        let (typed, kept) = collapse_reply_text(body, Some("\n\n> hi"));
+        assert_eq!(typed, body);
+        assert!(kept.is_none());
+    }
+
+    #[test]
+    fn an_empty_suffix_returns_the_text_unchanged() {
+        let (typed, kept) = collapse_reply_text("Hi", Some(""));
+        assert_eq!(typed, "Hi");
+        assert_eq!(kept.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn plain_reply_headers_notice_cc_subject_and_recipient() {
+        assert!(!reply_headers_differ("a", "sam@x.com", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+        assert!(!reply_headers_differ("a", " Sam@X.com ", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+        assert!(reply_headers_differ("a", "sam@x.com", "cc@x.com", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+        assert!(reply_headers_differ("a", "other@x.com", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+        assert!(reply_headers_differ("a", "sam@x.com", "", "hidden@x.com", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+        assert!(reply_headers_differ("a", "sam@x.com", "", "", "Hello", "a", "sam@x.com", "Re: Hi"));
+        assert!(reply_headers_differ("b", "sam@x.com", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+    }
+
+    #[test]
+    fn a_round_trip_without_edits_stays_a_plain_reply() {
+        assert!(!keep_expanded_reply(false, false, false, false, false));
+        assert!(!keep_expanded_reply(false, false, false, false, true));
+        assert!(keep_expanded_reply(true, false, false, false, false));
+        assert!(keep_expanded_reply(false, true, false, true, false));
+        assert!(keep_expanded_reply(false, false, true, false, false));
+        // Deleting everything, including the quote, leaves the box empty.
+        assert!(!keep_expanded_reply(true, false, false, true, false));
+        // Attachments stay even after the quote was removed.
+        assert!(keep_expanded_reply(true, false, false, true, true));
+    }
 }

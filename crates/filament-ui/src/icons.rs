@@ -39,6 +39,10 @@ pub enum Icon {
     ChevronRight,
     Folder,
     Pencil,
+    /// Four corners pointing outward: open the reply in the full composer.
+    Expand,
+    /// Four corners pointing inward: return a reply to the reply box.
+    Collapse,
 }
 
 /// Paints a Filament vector icon scaled to fit `bounds`.
@@ -404,6 +408,20 @@ pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut 
                         true,
                     );
                     paint_stroke(window, &[(9.5, 4.0), (12.0, 6.5)], false);
+                }
+                Icon::Expand => {
+                    // Corner brackets opening toward the edges.
+                    paint_stroke(window, &[(6.0, 2.5), (2.5, 2.5), (2.5, 6.0)], false);
+                    paint_stroke(window, &[(10.0, 2.5), (13.5, 2.5), (13.5, 6.0)], false);
+                    paint_stroke(window, &[(13.5, 10.0), (13.5, 13.5), (10.0, 13.5)], false);
+                    paint_stroke(window, &[(2.5, 10.0), (2.5, 13.5), (6.0, 13.5)], false);
+                }
+                Icon::Collapse => {
+                    // Corner brackets closing toward the middle.
+                    paint_stroke(window, &[(2.5, 6.0), (6.0, 6.0), (6.0, 2.5)], false);
+                    paint_stroke(window, &[(10.0, 2.5), (10.0, 6.0), (13.5, 6.0)], false);
+                    paint_stroke(window, &[(13.5, 10.0), (10.0, 10.0), (10.0, 13.5)], false);
+                    paint_stroke(window, &[(6.0, 13.5), (6.0, 10.0), (2.5, 10.0)], false);
                 }
     }
 }

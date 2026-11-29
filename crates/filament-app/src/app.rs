@@ -24,7 +24,7 @@ use crate::html_view::{
     BlitzHtmlView, HtmlPalette, HtmlRenderOptions, HtmlViewCache, HtmlViewEvent, HtmlViewKey,
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
-use drafts::{ComposeKind, PendingSend, Unsent};
+use drafts::{ComposeKind, PendingSend, StashedReply, Unsent};
 use moving::{DragGhost, ThreadDrag};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
@@ -54,7 +54,8 @@ use mail_core::imap_worker::group_by_mailbox;
 use mail_core::{
     Account, AccountConfig, AccountStatus, Address, AppConfig, AuthConfig, BodyBlock, EventSink,
     FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, InboxWatcher, MailDb,
-    MailStore, MailboxInfo, Message, PaneState, ProviderKind, SendDraft, WindowState, WorkerEvent,
+    MailStore, MailboxInfo, Message, PaneState, ProviderKind, ReplyCompose, SendDraft, WindowState,
+    WorkerEvent,
     human_size_bytes, imap_smtp, markdown_to_simple_html, mock, oauth, secrets,
 };
 use std::cell::{Cell, RefCell};
@@ -136,6 +137,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Compose new message",
         command: Command::Compose,
+    },
+    PaletteCommand {
+        label: "Expand reply / back to reply",
+        command: Command::ExpandReply,
     },
     PaletteCommand {
         label: "Find in conversation",
@@ -773,10 +778,13 @@ pub struct MailApp {
     text_drag: Option<ActiveInput>,
     quick_reply_draft: TextBuffer,
     quick_reply_attachments: Vec<PathBuf>,
+    /// Recipients, subject and quote kept after this reply was opened in the
+    /// full composer. `None` is an ordinary reply.
+    quick_reply_full: Option<ReplyCompose>,
     /// Per-thread quick-reply text and attachments saved when switching threads,
     /// so drafts aren't lost and files attached to one conversation never leak
     /// into another.
-    quick_reply_stashes: HashMap<String, (TextBuffer, Vec<PathBuf>)>,
+    quick_reply_stashes: HashMap<String, StashedReply>,
     palette_open: bool,
     palette_query: TextBuffer,
     palette_index: usize,
@@ -801,6 +809,15 @@ pub struct MailApp {
     /// Fingerprint of the composer when it was last saved as a draft.
     compose_saved: Option<u64>,
     compose_kind: ComposeKind,
+    /// Conversation whose reply is open in the full composer, so it can return
+    /// to the reply box.
+    compose_reply_thread: Option<String>,
+    /// Signature and quoted message appended under the typed text. `None` when
+    /// the composer body is already the whole message.
+    compose_reply_suffix: Option<String>,
+    /// `compose_rich_html` as the reply was expanded, so leaving the format
+    /// toggle alone does not change how the reply box sends.
+    compose_reply_opened_rich: bool,
     /// Bumped by every edit; the autosave timer only runs for the latest.
     autosave_generation: u64,
     reply_autosave_generation: u64,
@@ -1008,6 +1025,31 @@ struct ComposeSnapshot {
     /// The saved draft the message was written in, removed once the mail is out.
     draft: Option<(String, String)>,
     kind: ComposeKind,
+    /// Set when this message was expanded from a reply box.
+    reply_thread: Option<String>,
+    reply_suffix: Option<String>,
+    reply_opened_rich: bool,
+}
+
+/// A reply the reply box is ready to send.
+struct OutgoingReply {
+    account_id: String,
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: String,
+    rich_html: bool,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+    thread_key: Option<String>,
+}
+
+/// The reply box after the full composer is closed back into it.
+struct ReturnedReply {
+    body: String,
+    attachments: Vec<PathBuf>,
+    full: Option<ReplyCompose>,
 }
 
 /// Where a send started, so it can be finished (or undone) once SMTP returns.
@@ -1017,8 +1059,10 @@ enum SendOrigin {
     QuickReply {
         thread_id: String,
         thread_key: Option<String>,
+        /// Text shown in the reply box (not the quote appended on send).
         body: String,
         attachments: Vec<PathBuf>,
+        full: Option<ReplyCompose>,
     },
 }
 
@@ -1244,6 +1288,7 @@ impl MailApp {
             text_drag: None,
             quick_reply_draft: TextBuffer::new(),
             quick_reply_attachments: Vec::new(),
+            quick_reply_full: None,
             quick_reply_stashes: HashMap::new(),
             palette_open: false,
             palette_query: TextBuffer::new(),
@@ -1265,6 +1310,9 @@ impl MailApp {
             compose_draft: None,
             compose_saved: None,
             compose_kind: ComposeKind::New,
+            compose_reply_thread: None,
+            compose_reply_suffix: None,
+            compose_reply_opened_rich: false,
             autosave_generation: 0,
             reply_autosave_generation: 0,
             pending_sends: Vec::new(),
@@ -1982,28 +2030,46 @@ impl MailApp {
         self.store.threads.iter().position(|t| t.id == id)
     }
 
+    fn quick_reply_is_blank(&self) -> bool {
+        drafts::reply_is_blank(
+            self.quick_reply_draft.as_str(),
+            &self.quick_reply_attachments,
+            self.quick_reply_full.as_ref(),
+        )
+    }
+
     fn stash_quick_reply(&mut self) {
         let Some(prev_id) = self.selected_thread_id.clone() else {
             return;
         };
-        if self.quick_reply_draft.is_empty() && self.quick_reply_attachments.is_empty() {
+        if self.quick_reply_is_blank() {
             self.quick_reply_stashes.remove(&prev_id);
             self.forget_reply_draft(&prev_id);
         } else {
             let draft = std::mem::take(&mut self.quick_reply_draft);
             let atts = std::mem::take(&mut self.quick_reply_attachments);
-            self.persist_reply_draft(&prev_id, draft.as_str(), &atts);
-            self.quick_reply_stashes.insert(prev_id, (draft, atts));
+            let full = self.quick_reply_full.take();
+            self.persist_reply_draft(&prev_id, draft.as_str(), &atts, full.as_ref());
+            self.quick_reply_stashes.insert(
+                prev_id,
+                StashedReply {
+                    body: draft,
+                    attachments: atts,
+                    full,
+                },
+            );
         }
     }
 
     fn restore_quick_reply(&mut self, thread_id: &str) {
-        if let Some((draft, atts)) = self.quick_reply_stashes.remove(thread_id) {
-            self.quick_reply_draft = draft;
-            self.quick_reply_attachments = atts;
+        if let Some(stashed) = self.quick_reply_stashes.remove(thread_id) {
+            self.quick_reply_draft = stashed.body;
+            self.quick_reply_attachments = stashed.attachments;
+            self.quick_reply_full = stashed.full;
         } else {
             self.quick_reply_draft.clear();
             self.quick_reply_attachments.clear();
+            self.quick_reply_full = None;
         }
     }
 
@@ -3567,8 +3633,27 @@ impl MailApp {
         let Some(id) = self.selected_thread_id.clone() else {
             return;
         };
-        let body = self.quick_reply_draft.as_str().trim().to_string();
-        if body.is_empty() && self.quick_reply_attachments.is_empty() {
+        let typed = self.quick_reply_draft.as_str().trim().to_string();
+        if typed.is_empty() && self.quick_reply_attachments.is_empty() && self.quick_reply_full.is_none() {
+            return;
+        }
+        let Some(outgoing) = self.outgoing_quick_reply(&id, &typed) else {
+            self.set_error_in(
+                ErrorScope::Reader,
+                "Reply NOT sent: no recipient or account found for this conversation",
+            );
+            cx.notify();
+            return;
+        };
+        if let Err(err) = validate_compose(
+            &outgoing.to,
+            &outgoing.cc,
+            &outgoing.bcc,
+            &outgoing.body,
+            !self.quick_reply_attachments.is_empty(),
+        ) {
+            self.set_error_in(ErrorScope::Reader, format!("Reply NOT sent: {}", err.message));
+            cx.notify();
             return;
         }
         if let Err(err) = validate_attachment_paths(&self.quick_reply_attachments) {
@@ -3577,38 +3662,44 @@ impl MailApp {
             return;
         }
 
-        let thread_info = self.selected_thread_index().map(|idx| {
-            let t = &self.store.threads[idx];
-            let self_emails = self.store.self_emails(&t.account_id);
-            let recipient = t
-                .reply_target(&self_emails)
-                .map(|a| a.email)
-                .unwrap_or_default();
-            let (in_reply_to, references) = t.reply_headers();
-            let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
-                t.subject.clone()
-            } else {
-                format!("Re: {}", t.subject)
-            };
-            let thread_key = id.split_once("::").map(|(_, k)| k.to_string());
-            (t.account_id.clone(), recipient, subj, in_reply_to, references, thread_key)
-        });
+        let cfg = if self.demo_mode {
+            None
+        } else {
+            match self.config.accounts.iter().find(|a| a.id == outgoing.account_id).cloned() {
+                Some(cfg) => Some(cfg),
+                None => {
+                    self.set_error_in(
+                        ErrorScope::Reader,
+                        "Reply NOT sent: no account found for this conversation",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
 
         let attachments = self.quick_reply_attachments.clone();
+        let full = self.quick_reply_full.clone();
         let att_metas = imap_smtp::attachment_meta_from_paths(&attachments);
 
         // Optimistic: the reply shows in the thread right away; if SMTP
         // fails, the store is reloaded from the DB (dropping it) and the
-        // text and attachments are restored.
+        // text and attachments are restored. A quote-only body has nothing
+        // new to show above the message it answers.
         if self
             .store
-            .append_reply_with_attachments(&id, &body, att_metas)
+            .append_reply_with_attachments(&id, &typed, att_metas)
             .is_none()
+            && self.store.threads.iter().all(|t| t.id != id)
         {
+            self.set_error_in(ErrorScope::Reader, "Reply NOT sent: that conversation is no longer open");
+            cx.notify();
             return;
         }
+
         self.quick_reply_draft.clear();
         self.quick_reply_attachments.clear();
+        self.quick_reply_full = None;
         self.quick_reply_stashes.remove(&id);
         self.forget_reply_draft(&id);
         self.active_input = ActiveInput::None;
@@ -3624,49 +3715,337 @@ impl MailApp {
             return;
         }
 
-        if let Some((account_id, recipient, subject, in_reply_to, references, thread_key)) =
-            thread_info
-            && !recipient.is_empty()
-            && let Some(cfg) = self
-                .config
-                .accounts
-                .iter()
-                .find(|a| a.id == account_id)
-                .cloned()
-        {
-            let draft = SendDraft {
-                account_id: cfg.id.clone(),
-                to: vec![recipient],
-                cc: Vec::new(),
-                bcc: Vec::new(),
-                subject,
-                body_text: self.quick_reply_outgoing_body(&id, &body),
-                body_html: None,
-                attachments: attachments.clone(),
-                references,
-                in_reply_to,
-            };
-            let origin = SendOrigin::QuickReply {
-                thread_id: id,
-                thread_key,
-                body,
-                attachments,
-            };
-            cx.notify();
-            self.queue_send(cfg, draft, origin, cx);
-        } else {
-            self.reload_store_from_db(cx);
-            self.quick_reply_draft.set_text(body);
-            self.quick_reply_attachments = attachments;
-            self.focus_quick_reply(cx);
-            self.set_error_in(ErrorScope::Reader, "Reply NOT sent: no recipient or account found for this conversation");
-        }
+        let Some(cfg) = cfg else {
+            return;
+        };
+        let split = |raw: &str| -> Vec<String> {
+            raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        };
+        let body_html = outgoing.rich_html.then(|| markdown_to_simple_html(&outgoing.body));
+        let draft = SendDraft {
+            account_id: cfg.id.clone(),
+            to: split(&outgoing.to),
+            cc: split(&outgoing.cc),
+            bcc: split(&outgoing.bcc),
+            subject: outgoing.subject,
+            body_text: outgoing.body,
+            body_html,
+            attachments: attachments.clone(),
+            references: outgoing.references,
+            in_reply_to: outgoing.in_reply_to,
+        };
+        let origin = SendOrigin::QuickReply {
+            thread_id: id,
+            thread_key: outgoing.thread_key,
+            body: typed,
+            attachments,
+            full,
+        };
+        cx.notify();
+        self.queue_send(cfg, draft, origin, cx);
     }
 
     fn focus_quick_reply(&mut self, cx: &mut Context<Self>) {
         self.active_input = ActiveInput::QuickReply;
         self.reply_scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// Expands the reply box into the full composer, or returns an expanded
+    /// reply to the box. A composer that was not opened from a reply is left
+    /// alone.
+    fn toggle_reply_composer(&mut self, cx: &mut Context<Self>) {
+        if self.show_onboarding || self.dialog_open() {
+            return;
+        }
+        if self.compose_open {
+            if self.compose_reply_thread.is_some() {
+                self.collapse_reply_composer(true, cx);
+            }
+            return;
+        }
+        self.expand_quick_reply(cx);
+    }
+
+    /// The plain reply this conversation would send: one recipient and a Re: subject.
+    fn plain_reply_fields(&self, thread_id: &str) -> Option<(String, String, String)> {
+        let thread = self.store.threads.iter().find(|t| t.id == thread_id)?;
+        let self_emails = self.store.self_emails(&thread.account_id);
+        let to = thread.reply_target(&self_emails).map(|a| a.email).unwrap_or_default();
+        let subject = if thread.subject.to_ascii_lowercase().starts_with("re:") {
+            thread.subject.clone()
+        } else {
+            format!("Re: {}", thread.subject)
+        };
+        Some((thread.account_id.clone(), to, subject))
+    }
+
+    /// What sending the reply box would produce, including a trip through the
+    /// full composer.
+    fn outgoing_quick_reply(&self, thread_id: &str, typed: &str) -> Option<OutgoingReply> {
+        let thread = self.store.threads.iter().find(|t| t.id == thread_id)?;
+        let thread_key = thread_id.split_once("::").map(|(_, k)| k.to_string());
+        if let Some(full) = &self.quick_reply_full {
+            let body = match &full.suffix {
+                Some(suffix) => format!("{typed}{suffix}"),
+                None => typed.to_string(),
+            };
+            let subject = if full.subject.trim().is_empty() {
+                "(no subject)".to_string()
+            } else {
+                full.subject.trim().to_string()
+            };
+            return Some(OutgoingReply {
+                account_id: full.account_id.clone(),
+                to: full.to.clone(),
+                cc: full.cc.clone(),
+                bcc: full.bcc.clone(),
+                subject,
+                body,
+                rich_html: full.rich_html,
+                in_reply_to: full.in_reply_to.clone(),
+                references: full.references.clone(),
+                thread_key,
+            });
+        }
+        let self_emails = self.store.self_emails(&thread.account_id);
+        let to = thread.reply_target(&self_emails).map(|a| a.email).unwrap_or_default();
+        if to.is_empty() {
+            return None;
+        }
+        let subject = if thread.subject.to_ascii_lowercase().starts_with("re:") {
+            thread.subject.clone()
+        } else {
+            format!("Re: {}", thread.subject)
+        };
+        let (in_reply_to, references) = thread.reply_headers();
+        Some(OutgoingReply {
+            account_id: thread.account_id.clone(),
+            to,
+            cc: String::new(),
+            bcc: String::new(),
+            subject,
+            body: self.quick_reply_outgoing_body(thread_id, typed),
+            rich_html: false,
+            in_reply_to,
+            references,
+            thread_key,
+        })
+    }
+
+    fn expand_quick_reply(&mut self, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        if self.compose_reply_thread.as_deref() == Some(thread_id.as_str()) && self.compose_open {
+            return;
+        }
+        if self.compose_open {
+            self.park_open_compose(cx);
+        }
+        // Parking another expanded reply can move the selection. Expand the
+        // conversation that is open now.
+        let Some(thread_id) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let Some((account_id, to, subject)) = self.plain_reply_fields(&thread_id) else {
+            return;
+        };
+        let (in_reply_to, references) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.reply_headers())
+            .unwrap_or((None, Vec::new()));
+
+        let typed = self.quick_reply_draft.as_str().to_string();
+        let attachments = self.quick_reply_attachments.clone();
+        let existing = self.quick_reply_full.clone();
+
+        self.palette_open = false;
+        self.add_account_open = false;
+        self.about_open = false;
+        self.close_settings();
+        self.compose_open = true;
+        self.compose_kind = ComposeKind::Reply;
+        self.compose_reply_thread = Some(thread_id.clone());
+        self.compose_draft = None;
+        self.compose_saved = None;
+        self.compose_error = None;
+        self.compose_discard_prompt = false;
+
+        let (body, suffix, cursor) = if let Some(full) = &existing {
+            self.compose_account_id = full.account_id.clone();
+            self.compose_to.set_text(&full.to);
+            self.compose_cc.set_text(&full.cc);
+            self.compose_bcc.set_text(&full.bcc);
+            self.compose_show_cc = full.show_cc || !full.cc.trim().is_empty();
+            self.compose_show_bcc = full.show_bcc || !full.bcc.trim().is_empty();
+            self.compose_subject.set_text(&full.subject);
+            self.compose_in_reply_to = full.in_reply_to.clone();
+            self.compose_references = full.references.clone();
+            self.compose_rich_html = full.rich_html;
+            match &full.suffix {
+                Some(suffix) => {
+                    let body = format!("{typed}{suffix}");
+                    let cursor = typed.len();
+                    (body, Some(suffix.clone()), cursor)
+                }
+                None => (typed.clone(), None, 0),
+            }
+        } else {
+            self.compose_account_id = account_id;
+            self.compose_to.set_text(to);
+            self.compose_cc.clear();
+            self.compose_bcc.clear();
+            self.compose_show_cc = false;
+            self.compose_show_bcc = false;
+            self.compose_subject.set_text(subject);
+            self.compose_in_reply_to = in_reply_to;
+            self.compose_references = references;
+            let outgoing = self.quick_reply_outgoing_body(&thread_id, &typed);
+            let suffix = outgoing.strip_prefix(&typed).unwrap_or("").to_string();
+            let body = format!("{typed}{suffix}");
+            let cursor = typed.len();
+            (body, Some(suffix), cursor)
+        };
+        self.compose_reply_suffix = suffix;
+        self.compose_reply_opened_rich = self.compose_rich_html;
+        self.compose_body.set_text(body);
+        self.compose_body.place_cursor(cursor, false);
+        self.compose_attachments = attachments;
+        self.compose_body_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.compose_fields_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.mark_compose_baseline();
+        self.active_input = ActiveInput::ComposeBody;
+        cx.notify();
+    }
+
+    /// Puts the open composer back into the reply box.
+    ///
+    /// `focus_thread` selects that conversation again. Parking the composer to
+    /// open a different message passes false, so the selection stays put.
+    fn collapse_reply_composer(&mut self, focus_thread: bool, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.compose_reply_thread.clone() else {
+            return;
+        };
+        self.compose_discard_prompt = false;
+        let returned = self.capture_expanded_reply();
+        self.install_returned_reply(&thread_id, returned);
+        // A send keeps an edited reply in Drafts until it goes out. Back in the
+        // reply box, that copy would be a second message.
+        if let Some((account, row)) = self.compose_draft.take() {
+            self.remove_draft(&account, &row, Some(cx));
+        }
+        self.clear_compose();
+        if focus_thread && self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
+            self.select_thread(thread_id.clone(), cx);
+        }
+        if self.selected_thread_id.as_deref() == Some(thread_id.as_str()) {
+            self.active_input = ActiveInput::QuickReply;
+            self.reply_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// The reply box contents implied by the open full composer.
+    fn capture_expanded_reply(&self) -> ReturnedReply {
+        let thread_id = self.compose_reply_thread.as_deref().unwrap_or("");
+        let (typed, suffix) =
+            drafts::collapse_reply_text(self.compose_body.as_str(), self.compose_reply_suffix.as_deref());
+        let verbatim = suffix.is_none();
+        let format_changed = self.compose_rich_html != self.compose_reply_opened_rich;
+        let headers_differ = match self.plain_reply_fields(thread_id) {
+            Some((account, to, subject)) => drafts::reply_headers_differ(
+                &self.compose_account_id,
+                self.compose_to.as_str(),
+                self.compose_cc.as_str(),
+                self.compose_bcc.as_str(),
+                self.compose_subject.as_str(),
+                &account,
+                &to,
+                &subject,
+            ),
+            None => true,
+        };
+        let keep = drafts::keep_expanded_reply(
+            verbatim,
+            headers_differ,
+            format_changed,
+            typed.trim().is_empty(),
+            !self.compose_attachments.is_empty(),
+        );
+        let full = keep.then(|| ReplyCompose {
+            account_id: self.compose_account_id.clone(),
+            to: self.compose_to.as_str().to_string(),
+            cc: self.compose_cc.as_str().to_string(),
+            bcc: self.compose_bcc.as_str().to_string(),
+            show_cc: self.compose_show_cc,
+            show_bcc: self.compose_show_bcc,
+            subject: self.compose_subject.as_str().to_string(),
+            rich_html: self.compose_rich_html,
+            in_reply_to: self.compose_in_reply_to.clone(),
+            references: self.compose_references.clone(),
+            suffix,
+        });
+        ReturnedReply {
+            body: typed,
+            attachments: self.compose_attachments.clone(),
+            full,
+        }
+    }
+
+    /// Stores `returned` as the reply for `thread_id` and writes it to the cache.
+    fn install_returned_reply(&mut self, thread_id: &str, returned: ReturnedReply) {
+        if drafts::reply_is_blank(&returned.body, &returned.attachments, returned.full.as_ref()) {
+            self.clear_quick_reply_thread(thread_id);
+            return;
+        }
+        if self.selected_thread_id.as_deref() == Some(thread_id) {
+            self.quick_reply_draft.set_text(returned.body.clone());
+            self.quick_reply_attachments = returned.attachments.clone();
+            self.quick_reply_full = returned.full.clone();
+        } else {
+            self.quick_reply_stashes.insert(
+                thread_id.to_string(),
+                StashedReply {
+                    body: TextBuffer::from_text(returned.body.clone()),
+                    attachments: returned.attachments.clone(),
+                    full: returned.full.clone(),
+                },
+            );
+        }
+        self.persist_reply_draft(
+            thread_id,
+            &returned.body,
+            &returned.attachments,
+            returned.full.as_ref(),
+        );
+    }
+
+    /// Drops the reply box copy. Used when the message is sent, discarded, or
+    /// saved as its own draft.
+    fn clear_quick_reply_thread(&mut self, thread_id: &str) {
+        self.quick_reply_stashes.remove(thread_id);
+        self.forget_reply_draft(thread_id);
+        if self.selected_thread_id.as_deref() == Some(thread_id) {
+            self.quick_reply_draft.clear();
+            self.quick_reply_attachments.clear();
+            self.quick_reply_full = None;
+        }
+    }
+
+    /// The expanded reply is now an ordinary draft message, not the reply box.
+    fn detach_expanded_reply(&mut self) {
+        if let Some(thread) = self.compose_reply_thread.clone() {
+            self.clear_quick_reply_thread(&thread);
+            self.compose_reply_thread = None;
+            self.compose_reply_suffix = None;
+            if self.compose_kind == ComposeKind::Reply {
+                self.compose_kind = ComposeKind::Draft;
+            }
+        }
     }
 
     fn attach_paths_to_quick_reply(
@@ -4279,6 +4658,9 @@ impl MailApp {
             references: self.compose_references.clone(),
             draft: self.compose_draft.clone(),
             kind: self.compose_kind,
+            reply_thread: self.compose_reply_thread.clone(),
+            reply_suffix: self.compose_reply_suffix.clone(),
+            reply_opened_rich: self.compose_reply_opened_rich,
         };
 
         if self.demo_mode {
@@ -4290,6 +4672,9 @@ impl MailApp {
                 &body,
                 att_metas,
             ) {
+                if let Some(thread) = snapshot.reply_thread.clone() {
+                    self.clear_quick_reply_thread(&thread);
+                }
                 self.clear_compose();
                 if self.folder_selection == FolderSelection::Role(FolderRole::Sent) {
                     self.selected_thread_id = Some(thread_id);
@@ -4345,6 +4730,9 @@ impl MailApp {
             in_reply_to: snapshot.in_reply_to.clone(),
         };
 
+        if let Some(thread) = snapshot.reply_thread.clone() {
+            self.clear_quick_reply_thread(&thread);
+        }
         self.clear_compose();
         cx.notify();
         self.queue_send(cfg, draft, SendOrigin::Compose(snapshot), cx);
@@ -4366,6 +4754,9 @@ impl MailApp {
         self.compose_draft = None;
         self.compose_saved = None;
         self.compose_kind = ComposeKind::New;
+        self.compose_reply_thread = None;
+        self.compose_reply_suffix = None;
+        self.compose_reply_opened_rich = false;
         self.autosave_generation += 1;
         self.compose_discard_prompt = false;
         self.compose_error = None;
@@ -4395,6 +4786,9 @@ impl MailApp {
         self.compose_draft = snap.draft;
         self.compose_saved = None;
         self.compose_kind = snap.kind;
+        self.compose_reply_thread = snap.reply_thread;
+        self.compose_reply_suffix = snap.reply_suffix;
+        self.compose_reply_opened_rich = snap.reply_opened_rich;
         self.compose_discard_prompt = false;
         self.compose_open = true;
         self.active_input = ActiveInput::ComposeBody;
@@ -5596,6 +5990,7 @@ impl MailApp {
                 }
             }
             Command::ReplyAll => self.open_reply_all_compose(cx),
+            Command::ExpandReply => self.toggle_reply_composer(cx),
             Command::Forward => self.open_forward_compose(cx),
             Command::ForwardAsAttachment => self.open_forward_as_attachment(None, cx),
             Command::Compose => self.open_compose(cx),
@@ -9005,10 +9400,21 @@ impl MailApp {
         }
 
         let reply_focused = self.active_input == ActiveInput::QuickReply;
-        let reply_to = thread
-            .reply_target(&self.store.self_emails(&thread.account_id))
-            .map(|a| a.display_short().to_string())
-            .unwrap_or_else(|| thread.latest_sender_short().to_string());
+        let customized_to = self.quick_reply_full.as_ref().filter(|full| !full.to.trim().is_empty()).map(|full| {
+            let extra = mail_core::drafts::parse_address_list(&full.cc).len()
+                + mail_core::drafts::parse_address_list(&full.bcc).len();
+            if extra > 0 {
+                format!("{} +{extra}", full.to.trim())
+            } else {
+                full.to.trim().to_string()
+            }
+        });
+        let reply_to = customized_to.unwrap_or_else(|| {
+            thread
+                .reply_target(&self.store.self_emails(&thread.account_id))
+                .map(|a| a.display_short().to_string())
+                .unwrap_or_else(|| thread.latest_sender_short().to_string())
+        });
         let reply_line = self
             .quick_reply_draft
             .as_str()
@@ -9049,9 +9455,33 @@ impl MailApp {
                         )
                         .child(
                             div()
-                                .text_color(theme.mute)
-                                .text_size(theme.sz(11.0))
-                                .child("Drop files to attach"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_color(theme.mute)
+                                        .text_size(theme.sz(11.0))
+                                        .child("Drop files to attach"),
+                                )
+                                .child(
+                                    fl_icon_button(
+                                        "btn-qr-expand",
+                                        Icon::Expand,
+                                        "Open in the full composer",
+                                        self.hint(Command::ExpandReply),
+                                        ButtonVariant::Ghost,
+                                        None,
+                                        theme,
+                                    )
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_reply_composer(cx);
+                                    })),
+                                ),
                         ),
                 )
                 .child(fl_yscroll_max(
@@ -9207,6 +9637,23 @@ impl MailApp {
                                 .child(fl_icon(Icon::Paperclip, 12.0, theme.mute)),
                             )
                         })
+                        .child(
+                            fl_icon_button(
+                                "btn-qr-expand-collapsed",
+                                Icon::Expand,
+                                "Open in the full composer",
+                                self.hint(Command::ExpandReply),
+                                ButtonVariant::Ghost,
+                                None,
+                                theme,
+                            )
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_reply_composer(cx);
+                            })),
+                        )
                         .child(
                             fl_icon_button(
                                 "btn-qr-attach-collapsed",
@@ -10390,6 +10837,23 @@ impl MailApp {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
+                            .when(self.compose_reply_thread.is_some(), |row| {
+                                row.child(
+                                    fl_icon_button(
+                                        "btn-compose-collapse",
+                                        Icon::Collapse,
+                                        "Back to reply",
+                                        self.hint(Command::ExpandReply),
+                                        ButtonVariant::Ghost,
+                                        None,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.collapse_reply_composer(true, cx);
+                                    })),
+                                )
+                            })
                             .child(
                                 fl_icon_button(
                                     "btn-compose-close",

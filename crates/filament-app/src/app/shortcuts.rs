@@ -27,6 +27,8 @@ pub(super) enum Command {
     PreviousThread,
     Reply,
     ReplyAll,
+    /// Open the reply box in the full composer, or return it there.
+    ExpandReply,
     Forward,
     ForwardAsAttachment,
     Compose,
@@ -51,7 +53,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 29] = [
+    pub(super) const ALL: [Self; 30] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -64,6 +66,7 @@ impl Command {
         Self::PreviousThread,
         Self::Reply,
         Self::ReplyAll,
+        Self::ExpandReply,
         Self::Forward,
         Self::ForwardAsAttachment,
         Self::Compose,
@@ -94,6 +97,7 @@ impl Command {
             Self::PreviousThread => "previous_conversation",
             Self::Reply => "reply",
             Self::ReplyAll => "reply_all",
+            Self::ExpandReply => "expand_reply",
             Self::Forward => "forward",
             Self::ForwardAsAttachment => "forward_as_attachment",
             Self::Compose => "compose",
@@ -129,6 +133,7 @@ impl Command {
             Self::PreviousThread => "Previous conversation",
             Self::Reply => "Reply",
             Self::ReplyAll => "Reply all",
+            Self::ExpandReply => "Expand reply / back to reply",
             Self::Forward => "Forward",
             Self::ForwardAsAttachment => "Forward as attachment",
             Self::Compose => "Compose new message",
@@ -163,6 +168,7 @@ impl Command {
             | Self::ZoomOut
             | Self::ZoomReset
             | Self::ToggleSidebar
+            | Self::ExpandReply
             | Self::Quit => Scope::Global,
             _ => Scope::List,
         }
@@ -178,6 +184,8 @@ impl Command {
             Self::PreviousThread => &["up"],
             Self::Reply => &["ctrl-r"],
             Self::ReplyAll => &["ctrl-shift-r"],
+            // Works while typing a reply and while the full composer is open.
+            Self::ExpandReply => &["ctrl-shift-e"],
             Self::Forward => &[],
             Self::ForwardAsAttachment => &[],
             Self::Compose => &["ctrl-n"],
@@ -543,6 +551,7 @@ mod tests {
         assert_eq!(map.hint(Command::Compose), Some("Ctrl+N".into()));
         assert_eq!(map.hint(Command::Reply), Some("Ctrl+R".into()));
         assert_eq!(map.hint(Command::ReplyAll), Some("Ctrl+Shift+R".into()));
+        assert_eq!(map.hint(Command::ExpandReply), Some("Ctrl+Shift+E".into()));
         assert_eq!(map.hint(Command::Search), Some("Ctrl+Shift+F".into()));
         assert_eq!(map.hint(Command::FindInMessage), Some("Ctrl+F".into()));
         assert_eq!(map.hint(Command::Sync), Some("F5".into()));
