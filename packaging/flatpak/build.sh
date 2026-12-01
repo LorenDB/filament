@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Compile Filament Edit with the Freedesktop 26.08 SDK and, with --install,
+# install the result for the current user.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+install_app=0
+if [[ ${1:-} == --install ]]; then
+  install_app=1
+elif [[ -n ${1:-} ]]; then
+  echo "usage: $0 [--install]" >&2
+  exit 2
+fi
+
+stamp=$(sha256sum "$root/Cargo.lock" | awk '{print $1}')
+recorded=$(cat "$here/cargo-sources.stamp" 2>/dev/null || true)
+if [[ $stamp != "$recorded" ]]; then
+  echo "Cargo.lock does not match packaging/flatpak/cargo-sources.stamp." >&2
+  echo "Run packaging/flatpak/update-cargo-sources.sh and commit both files." >&2
+  exit 1
+fi
+
+stage=$here/stage
+rm -rf "$stage"
+mkdir -p "$stage"
+tar -C "$root" \
+  --exclude ./target \
+  --exclude ./.git \
+  --exclude ./.flatpak-builder \
+  --exclude ./packaging/flatpak/stage \
+  --exclude ./packaging/flatpak/_build \
+  --exclude ./packaging/flatpak/_site \
+  --exclude ./packaging/flatpak/repo \
+  --exclude ./packaging/flatpak/cargo-sources.json \
+  -cf - . | tar -C "$stage" -xf -
+
+args=(
+  --force-clean
+  --keep-build-dirs
+  --disable-rofiles-fuse
+  --install-deps-from=flathub
+)
+if [[ ${FLATPAK_SYSTEM:-} == 1 ]]; then
+  if ! command -v flatpak-builder >/dev/null 2>&1; then
+    echo "FLATPAK_SYSTEM=1 needs flatpak-builder on PATH." >&2
+    exit 1
+  fi
+else
+  args+=(--user)
+fi
+if [[ $install_app -eq 1 ]]; then
+  args+=(--install)
+fi
+args+=("$here/_build" "$here/dev.lorendb.FilamentEdit.yml")
+
+if command -v flatpak-builder >/dev/null 2>&1; then
+  flatpak-builder "${args[@]}"
+else
+  flatpak run --filesystem="$root" org.flatpak.Builder "${args[@]}"
+fi

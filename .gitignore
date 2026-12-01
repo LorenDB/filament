@@ -1,0 +1,6 @@
+/target
+/.flatpak-builder
+/packaging/flatpak/stage
+/packaging/flatpak/_build
+/packaging/flatpak/_site
+/packaging/flatpak/repo

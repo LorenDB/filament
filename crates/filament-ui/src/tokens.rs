@@ -1,0 +1,366 @@
+use gpui::{Hsla, Pixels, Rgba, WindowAppearance, px, rgb, rgba};
+
+pub const SPACE_4: f32 = 4.0;
+pub const SPACE_8: f32 = 8.0;
+pub const SPACE_12: f32 = 12.0;
+pub const SPACE_16: f32 = 16.0;
+pub const SPACE_20: f32 = 20.0;
+pub const SPACE_24: f32 = 24.0;
+
+pub const CONTROL_SM: f32 = 28.0;
+pub const CONTROL_MD: f32 = 36.0;
+pub const CONTROL_INPUT: f32 = 40.0;
+pub const CONTROL_LG: f32 = 44.0;
+pub const MARK: f32 = 8.0;
+pub const BRACKET_LEN: f32 = 10.0;
+
+pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
+pub const MIN_ZOOM_PERCENT: u16 = 80;
+pub const MAX_ZOOM_PERCENT: u16 = 150;
+pub const ZOOM_STEP_PERCENT: u16 = 10;
+
+pub const FONT_SANS: &str = "Geist";
+pub const FONT_MONO: &str = "Geist Mono";
+
+pub fn clamp_zoom_percent(zoom: u16) -> u16 {
+    if zoom == 0 {
+        DEFAULT_ZOOM_PERCENT
+    } else {
+        zoom.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn from_config_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("light") {
+            Self::Light
+        } else if s.eq_ignore_ascii_case("dark") {
+            Self::Dark
+        } else {
+            Self::System
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn resolve(self, system: WindowAppearance) -> ThemeMode {
+        match self {
+            Self::System => match system {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+            },
+            Self::Light => ThemeMode::Light,
+            Self::Dark => ThemeMode::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FilamentTheme {
+    pub mode: ThemeMode,
+    pub scale: f32,
+    pub bg: Hsla,
+    pub surf: Hsla,
+    /// Soft elevated fill for chips, badges, active menus, and secondary surfaces.
+    pub surf2: Hsla,
+    /// Selected rows in the thread list and folder rail: light orange tint.
+    pub selected: Hsla,
+    /// Pointer-hover fill for rows, buttons and window controls: neutral and fainter
+    /// than `selected`. `mute` and `ink` text stay at or above 4.5:1 on it.
+    pub hover: Hsla,
+    pub selection_bg: Hsla,
+    /// Resting edge of controls, panels, dialogs and structural dividers.
+    pub line: Hsla,
+    /// A step brighter than `line`: hovered control edges, resting crop marks and
+    /// scrollbar thumbs. Focus is `sig`, and `ink` is never a border.
+    pub line2: Hsla,
+    pub ink: Hsla,
+    pub mute: Hsla,
+    /// Primary accent (orange): Compose, primary CTAs, focus, selection bar.
+    pub sig: Hsla,
+    pub on_sig: Hsla,
+    /// Destructive & error red: distinct from `sig`. Used for Delete hover, errors,
+    /// and destructive confirmations.
+    pub danger: Hsla,
+    /// Solid fill for destructive confirmation buttons (white text).
+    pub danger_fill: Hsla,
+    pub on_danger: Hsla,
+    /// Warm amber for flagged indicators and re-auth notices.
+    pub warn: Hsla,
+    pub account_palette: [Hsla; 6],
+    pub dot: Hsla,
+    pub scrim: Hsla,
+}
+
+impl FilamentTheme {
+    pub fn from_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+        }
+    }
+
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale.clamp(0.5, 2.0);
+        self
+    }
+
+    pub fn sf(&self, size: f32) -> f32 {
+        size * self.scale
+    }
+
+    /// Scaled length snapped to whole logical pixels for crisp control heights and borders.
+    pub fn sp(&self, size: f32) -> Pixels {
+        px((size * self.scale).round())
+    }
+
+    /// Scaled length for font sizes and line heights.
+    pub fn sz(&self, size: f32) -> Pixels {
+        px(size * self.scale)
+    }
+
+    pub fn account_color(&self, index: usize) -> Hsla {
+        self.account_palette[index % self.account_palette.len()]
+    }
+
+    pub fn dark() -> Self {
+        let ink: Hsla = rgb(0xecebe7).into();
+        Self {
+            mode: ThemeMode::Dark,
+            scale: 1.0,
+            bg: rgb(0x0a0a0b).into(),
+            surf: rgb(0x111214).into(),
+            surf2: rgb(0x1c1e22).into(),
+            selected: rgba(0xff5b3728).into(),
+            hover: rgba(0xffffff0b).into(),
+            selection_bg: rgba(0xff5b3744).into(),
+            line: rgb(0x24262a).into(),
+            line2: rgb(0x62666e).into(),
+            ink,
+            mute: rgb(0x8d9096).into(),
+            sig: rgb(0xff5b37).into(),
+            on_sig: rgb(0x0a0a0b).into(),
+            danger: rgb(0xf56568).into(),
+            danger_fill: rgb(0xc82d32).into(),
+            on_danger: rgb(0xffffff).into(),
+            warn: rgb(0xf0a830).into(),
+            account_palette: [
+                rgb(0x5b9cf6).into(),
+                rgb(0x34d399).into(),
+                rgb(0xa78bfa).into(),
+                rgb(0x22d3ee).into(),
+                rgb(0xf472b6).into(),
+                rgb(0x818cf8).into(),
+            ],
+            dot: ink,
+            scrim: rgba(0x0a0a0bb8).into(),
+        }
+    }
+
+    pub fn light() -> Self {
+        let ink: Hsla = rgb(0x111111).into();
+        Self {
+            mode: ThemeMode::Light,
+            scale: 1.0,
+            bg: rgb(0xf3f2ee).into(),
+            surf: rgb(0xfbfaf7).into(),
+            surf2: rgb(0xebe9e2).into(),
+            selected: rgba(0xc232111a).into(),
+            hover: rgba(0x1111110e).into(),
+            selection_bg: rgba(0xc2321133).into(),
+            line: rgb(0xd6d4cc).into(),
+            line2: rgb(0x85827a).into(),
+            ink,
+            mute: rgb(0x5c5a55).into(),
+            sig: rgb(0xc23211).into(),
+            on_sig: rgb(0xffffff).into(),
+            danger: rgb(0xb91c1c).into(),
+            danger_fill: rgb(0xb91c1c).into(),
+            on_danger: rgb(0xffffff).into(),
+            warn: rgb(0x945204).into(),
+            account_palette: [
+                rgb(0x2563eb).into(),
+                rgb(0x059669).into(),
+                rgb(0x7c3aed).into(),
+                rgb(0x0891b2).into(),
+                rgb(0xdb2777).into(),
+                rgb(0x4f46e5).into(),
+            ],
+            dot: ink,
+            scrim: rgba(0x11111152).into(),
+        }
+    }
+}
+
+pub fn over(fg: Hsla, bg: Hsla) -> Hsla {
+    let fg: Rgba = fg.into();
+    let bg: Rgba = bg.into();
+    let a = fg.a;
+    Rgba {
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Hsla) -> f32 {
+        let c: Rgba = c.into();
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn text_stays_aa_on_every_row_fill() {
+        for theme in [FilamentTheme::dark(), FilamentTheme::light()] {
+            let fills = [
+                ("bg", theme.bg),
+                ("surf", theme.surf),
+                ("surf2", theme.surf2),
+                ("hover_on_bg", over(theme.hover, theme.bg)),
+                ("hover_on_surf", over(theme.hover, theme.surf)),
+                ("selected_on_bg", over(theme.selected, theme.bg)),
+                ("selected_on_surf", over(theme.selected, theme.surf)),
+            ];
+            for (name, fill) in fills {
+                for (text, color) in [
+                    ("ink", theme.ink),
+                    ("mute", theme.mute),
+                    ("danger", theme.danger),
+                    ("warn", theme.warn),
+                ] {
+                    let ratio = contrast(color, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{text} on {name} is {ratio:.2}:1 in {:?}",
+                        theme.mode
+                    );
+                }
+            }
+            assert!(contrast(theme.on_sig, theme.sig) >= 4.5, "{:?}", theme.mode);
+            assert!(
+                contrast(theme.on_danger, theme.danger_fill) >= 4.5,
+                "{:?}",
+                theme.mode
+            );
+        }
+    }
+
+    #[test]
+    fn selected_stands_out_above_faint_neutral_hover() {
+        for theme in [FilamentTheme::dark(), FilamentTheme::light()] {
+            for (ground_name, ground) in [("bg", theme.bg), ("surf", theme.surf)] {
+                let hover_fill = over(theme.hover, ground);
+                let selected_fill = over(theme.selected, ground);
+                assert!(
+                    contrast(hover_fill, ground) > 1.05,
+                    "hover too faint on {ground_name} in {:?}",
+                    theme.mode
+                );
+                assert!(
+                    contrast(selected_fill, ground) > contrast(hover_fill, ground),
+                    "selected should stand out more than hover on {ground_name} in {:?}",
+                    theme.mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn theme_preference_parses_and_resolves_system() {
+        assert_eq!(
+            ThemePreference::from_config_str(""),
+            ThemePreference::System
+        );
+        assert_eq!(
+            ThemePreference::from_config_str("system"),
+            ThemePreference::System
+        );
+        assert_eq!(
+            ThemePreference::from_config_str("Light"),
+            ThemePreference::Light
+        );
+        assert_eq!(
+            ThemePreference::from_config_str("DARK"),
+            ThemePreference::Dark
+        );
+
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::Dark),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemePreference::Light.resolve(WindowAppearance::Dark),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemePreference::Dark.resolve(WindowAppearance::Light),
+            ThemeMode::Dark
+        );
+    }
+}

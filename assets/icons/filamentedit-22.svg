@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22" width="22" height="22" version="1.2" baseProfile="tiny">
+  <title>Filament Edit</title>
+  <rect x="1" y="1" width="20" height="20" rx="4" ry="4" fill="#111214" stroke="#2a2c32" stroke-width="1"/>
+  <rect x="5" y="4" width="12" height="14" fill="#0a0a0b" stroke="#ecebe7" stroke-width="1.2"/>
+  <g stroke="#ff5b37" stroke-width="1.2">
+    <line x1="8.2" y1="6.5" x2="7.8" y2="11"/>
+    <line x1="10.5" y1="6.5" x2="10.1" y2="11"/>
+    <line x1="7" y1="8" x2="11.5" y2="8"/>
+    <line x1="6.8" y1="9.7" x2="11.3" y2="9.7"/>
+  </g>
+  <line x1="12.5" y1="8.8" x2="15.2" y2="8.8" stroke="#ecebe7" stroke-width="1.4"/>
+  <line x1="7" y1="13.5" x2="15" y2="13.5" stroke="#ecebe7" stroke-width="1"/>
+</svg>

@@ -1,0 +1,205 @@
+# Official Flatpak release, compiled inside the Freedesktop 26.08 SDK.
+#
+# Push a tag vX.Y.Z that matches Cargo.toml, or run this workflow by hand.
+# A tag push exports and GPG-signs the OSTree repository, publishes it to
+# GitHub Pages, and attaches dev.lorendb.FilamentEdit.flatpakref to the
+# GitHub release. A manual run builds and uploads the .flatpakref as a
+# workflow artifact without publishing.
+name: Release Flatpak
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  APP_ID: dev.lorendb.FilamentEdit
+  PAGES_URL: https://lorendb.github.io/filamentedit
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$tag_version" != "$cargo_version" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}" >&2
+            exit 1
+          fi
+
+      - name: Check GPG signing secret is configured
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FLATPAK_GPG_PRIVATE_KEY" ]]; then
+            echo "FLATPAK_GPG_PRIVATE_KEY repository secret is not set." >&2
+            echo "See packaging/flatpak/README.md for one-time GitHub setup." >&2
+            exit 1
+          fi
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/share/miniconda || true
+          df -h /
+
+      - name: Install the Freedesktop SDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder ostree
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive flathub \
+            org.freedesktop.Platform//26.08 \
+            org.freedesktop.Sdk//26.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+            org.freedesktop.Sdk.Extension.llvm23//26.08
+
+      - name: Build inside the SDK
+        run: FLATPAK_SYSTEM=1 packaging/flatpak/build.sh
+
+      - name: Export OSTree repository and .flatpakref
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+          FLATPAK_GPG_PASSPHRASE: ${{ secrets.FLATPAK_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          gpg_homedir=""
+          gpg_sign=""
+          cleanup() {
+            if [[ -n "$gpg_homedir" ]]; then
+              gpgconf --homedir "$gpg_homedir" --kill gpg-agent 2>/dev/null || true
+              rm -rf "$gpg_homedir"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [[ -n "$FLATPAK_GPG_PRIVATE_KEY" ]]; then
+            gpg_homedir=$(mktemp -d)
+            chmod 700 "$gpg_homedir"
+            key_file=$gpg_homedir/key.asc
+            (umask 077 && printf '%s\n' "$FLATPAK_GPG_PRIVATE_KEY" > "$key_file")
+            if [[ -n "$FLATPAK_GPG_PASSPHRASE" ]]; then
+              printf 'allow-preset-passphrase\nallow-loopback-pinentry\n' > "$gpg_homedir/gpg-agent.conf"
+              gpg --homedir "$gpg_homedir" --batch --pinentry-mode loopback --passphrase-fd 0 --import "$key_file" <<< "$FLATPAK_GPG_PASSPHRASE"
+              preset_bin=$(command -v gpg-preset-passphrase || echo /usr/lib/gnupg/gpg-preset-passphrase)
+              while IFS= read -r keygrip; do
+                [[ -n "$keygrip" ]] && GNUPGHOME="$gpg_homedir" "$preset_bin" --preset "$keygrip" <<< "$FLATPAK_GPG_PASSPHRASE"
+              done < <(gpg --homedir "$gpg_homedir" --with-colons --with-keygrip --list-secret-keys | awk -F: '$1 == "grp" { print $10 }')
+            else
+              gpg --homedir "$gpg_homedir" --batch --import "$key_file"
+            fi
+            rm -f "$key_file"
+            gpg_sign=$(gpg --homedir "$gpg_homedir" --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+            if [[ -z "$gpg_sign" ]]; then
+              echo "could not determine fingerprint from FLATPAK_GPG_PRIVATE_KEY" >&2
+              exit 1
+            fi
+          fi
+
+          sync_previous=0
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            sync_previous=1
+          fi
+
+          PAGES_URL="$PAGES_URL" \
+          GPG_SIGN="$gpg_sign" \
+          GPG_HOMEDIR="$gpg_homedir" \
+          SYNC_PREVIOUS="$sync_previous" \
+            packaging/flatpak/make-repo.sh
+
+      - name: Upload .flatpakref artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpakref
+          path: |
+            packaging/flatpak/_site/${{ env.APP_ID }}.flatpakref
+            packaging/flatpak/_site/filamentedit.flatpakrepo
+          if-no-files-found: error
+
+      - name: Upload GitHub Pages artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: packaging/flatpak/_site
+
+  deploy-pages:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Flatpak repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  release:
+    needs: [build, deploy-pages]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download .flatpakref artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flatpakref
+          path: release-assets
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          asset="release-assets/${APP_ID}.flatpakref"
+          test -f "$asset"
+          {
+            echo "Official Flatpak release of Filament Edit ${cargo_version}, compiled inside \`org.freedesktop.Sdk//26.08\`."
+            echo
+            echo "### Install"
+            echo
+            echo "Download \`${APP_ID}.flatpakref\` below and open it in Software / Discover, or install from the terminal:"
+            echo
+            echo '```bash'
+            echo "flatpak install --user https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${APP_ID}.flatpakref"
+            echo '```'
+            echo
+            echo "Once installed, \`flatpak update\` will pull future releases automatically from \`${PAGES_URL}/repo/\`."
+          } > /tmp/filament-release-notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$asset" \
+              --title "Filament Edit ${cargo_version}" \
+              --notes-file /tmp/filament-release-notes.md
+          fi

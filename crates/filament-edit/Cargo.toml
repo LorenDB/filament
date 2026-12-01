@@ -1,0 +1,12 @@
+[package]
+name = "filament-edit"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+filament-ui.workspace = true
+md-core.workspace = true
+anyhow.workspace = true
+rfd.workspace = true
