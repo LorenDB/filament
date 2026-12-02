@@ -73,6 +73,26 @@ struct Snapshot {
     anchor: usize,
 }
 
+/// What a click selects, and what a drag that follows it grows by: a double
+/// click takes words and a triple click lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SelectUnit {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+impl SelectUnit {
+    pub fn for_click_count(count: usize) -> Self {
+        match count {
+            2 => Self::Word,
+            3 => Self::Line,
+            _ => Self::Char,
+        }
+    }
+}
+
 /// Undo history is kept to this many steps and bytes.
 const HISTORY_STEPS: usize = 200;
 const HISTORY_BYTES: usize = 4 * 1024 * 1024;
@@ -278,6 +298,14 @@ impl TextBuffer {
 
     fn end_edit(&mut self, kind: EditKind) {
         self.last_edit = Some((kind, self.cursor));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     /// Steps back one edit. Returns whether anything changed.
@@ -720,14 +748,24 @@ impl TextBuffer {
         true
     }
 
-    /// Selects the word, punctuation run, or whitespace run at `index`.
-    pub fn select_word_at(&mut self, index: usize) {
+    /// The `unit` at `index`: nothing (`index..index`) for `Char`; for `Word`
+    /// the word, punctuation run, or whitespace run there; for `Line` the
+    /// logical line, not including its newline.
+    pub fn unit_range_at(&self, index: usize, unit: SelectUnit) -> Range<usize> {
+        let index = self.clamp_boundary(index);
+        match unit {
+            SelectUnit::Char => index..index,
+            SelectUnit::Word => self.word_range_at(index),
+            SelectUnit::Line => self.line_start(index)..self.line_end(index),
+        }
+    }
+
+    fn word_range_at(&self, index: usize) -> Range<usize> {
         let len = self.text.len();
         if len == 0 {
-            self.place_cursor(0, false);
-            return;
+            return 0..0;
         }
-        let mut ix = self.clamp_boundary(index);
+        let mut ix = index;
         if ix == len {
             ix = self.prev_char_boundary(ix);
         }
@@ -759,17 +797,106 @@ impl TextBuffer {
             }
             end = self.next_char_boundary(end);
         }
+        start..end
+    }
+
+    /// Selects from `anchor` to `cursor` the way a click does, without
+    /// scrolling to the caret. Returns whether the selection changed.
+    pub fn select_range(&mut self, anchor: usize, cursor: usize) -> bool {
+        let anchor = self.clamp_boundary(anchor);
+        let cursor = self.clamp_boundary(cursor);
+        if self.anchor == anchor && self.cursor == cursor {
+            return false;
+        }
         self.preferred_x = None;
-        self.anchor = start;
-        self.cursor = end;
+        self.anchor = anchor;
+        self.cursor = cursor;
+        true
+    }
+
+    /// Selects the word, punctuation run, or whitespace run at `index`.
+    pub fn select_word_at(&mut self, index: usize) {
+        let r = self.unit_range_at(index, SelectUnit::Word);
+        self.select_range(r.start, r.end);
     }
 
     /// Selects the logical line at `index`, not including its newline.
     pub fn select_line_at(&mut self, index: usize) {
-        let index = self.clamp_boundary(index);
-        self.preferred_x = None;
-        self.anchor = self.line_start(index);
-        self.cursor = self.line_end(index);
+        let r = self.unit_range_at(index, SelectUnit::Line);
+        self.select_range(r.start, r.end);
+    }
+
+    /// A click at `index`: places the caret (`Char`, moving only the caret
+    /// with `extend`) or selects the word or line there. Returns what a drag
+    /// from here grows from (see [`Self::drag_select`]).
+    pub fn click_select(&mut self, index: usize, unit: SelectUnit, extend: bool) -> Range<usize> {
+        match unit {
+            SelectUnit::Char => {
+                self.place_cursor(index, extend);
+                self.anchor..self.anchor
+            }
+            _ => {
+                let r = self.unit_range_at(index, unit);
+                self.select_range(r.start, r.end);
+                r
+            }
+        }
+    }
+
+    /// Grows a drag selection that began on `origin` to take in the `unit`
+    /// at `index`, keeping the end of `origin` away from the pointer as the
+    /// anchor. Returns whether the selection changed.
+    pub fn drag_select(&mut self, origin: &Range<usize>, index: usize, unit: SelectUnit) -> bool {
+        let target = self.unit_range_at(index, unit);
+        if target.start < origin.start {
+            self.select_range(origin.end, target.start)
+        } else {
+            self.select_range(origin.start, target.end.max(origin.end))
+        }
+    }
+
+    /// Whether [`Self::move_text`] would change anything: the source holds
+    /// text, and the drop is outside it (a copy may also go right at either
+    /// edge).
+    pub fn can_move_text(&self, source: &Range<usize>, dest: usize, copy: bool) -> bool {
+        let inside = if copy {
+            source.start < dest && dest < source.end
+        } else {
+            source.start <= dest && dest <= source.end
+        };
+        !source.is_empty() && source.end <= self.text.len() && !inside
+    }
+
+    /// Moves the text in `source` to `dest` (both byte offsets in the current
+    /// text), or with `copy` inserts a copy of it there, as one undoable edit,
+    /// and selects it in its new place. Returns false, changing nothing, when
+    /// the drop would not change the text: an empty source, or a move onto
+    /// itself.
+    pub fn move_text(&mut self, source: Range<usize>, dest: usize, copy: bool) -> bool {
+        let source = self.clamp_boundary(source.start)..self.clamp_boundary(source.end);
+        let dest = self.clamp_boundary(dest);
+        if !self.can_move_text(&source, dest, copy) {
+            return false;
+        }
+        let moved = self.text[source.clone()].to_string();
+        self.begin_edit(EditKind::Other);
+        self.marked = None;
+        let start = if copy || dest < source.start {
+            if !copy {
+                self.text.replace_range(source, "");
+            }
+            self.text.insert_str(dest, &moved);
+            dest
+        } else {
+            self.text.insert_str(dest, &moved);
+            self.text.replace_range(source, "");
+            dest - moved.len()
+        };
+        self.anchor = start;
+        self.cursor = start + moved.len();
+        self.mark_dirty();
+        self.end_edit(EditKind::Other);
+        true
     }
 
     pub fn delete_selection(&mut self) -> bool {
@@ -1670,6 +1797,91 @@ mod tests {
         assert_eq!(buf.selected_text(), Some("ab"));
         buf.select_line_at(4);
         assert_eq!(buf.selected_text(), Some("cd"));
+    }
+
+    #[test]
+    fn a_drag_after_a_double_click_grows_by_whole_words() {
+        let mut buf = TextBuffer::from_text("one two three four");
+        let origin = buf.click_select(5, SelectUnit::Word, false);
+        assert_eq!(buf.selected_text(), Some("two"));
+        // Forward into "three": the anchor stays at the start of "two".
+        assert!(buf.drag_select(&origin, 10, SelectUnit::Word));
+        assert_eq!(buf.selected_text(), Some("two three"));
+        assert_eq!((buf.anchor(), buf.cursor()), (4, 13));
+        // Back into "one": the anchor flips to the end of "two".
+        assert!(buf.drag_select(&origin, 1, SelectUnit::Word));
+        assert_eq!(buf.selected_text(), Some("one two"));
+        assert_eq!((buf.anchor(), buf.cursor()), (7, 0));
+        // Back inside the first word: just that word again.
+        assert!(buf.drag_select(&origin, 6, SelectUnit::Word));
+        assert_eq!(buf.selected_text(), Some("two"));
+        assert!(!buf.drag_select(&origin, 5, SelectUnit::Word));
+    }
+
+    #[test]
+    fn a_drag_after_a_triple_click_grows_by_whole_lines() {
+        let mut buf = TextBuffer::from_text("ab\ncd\nef");
+        let origin = buf.click_select(4, SelectUnit::Line, false);
+        assert_eq!(buf.selected_text(), Some("cd"));
+        buf.drag_select(&origin, 7, SelectUnit::Line);
+        assert_eq!(buf.selected_text(), Some("cd\nef"));
+        buf.drag_select(&origin, 0, SelectUnit::Line);
+        assert_eq!(buf.selected_text(), Some("ab\ncd"));
+    }
+
+    #[test]
+    fn a_plain_drag_moves_the_caret_end_only() {
+        let mut buf = TextBuffer::from_text("hello world");
+        let origin = buf.click_select(6, SelectUnit::Char, false);
+        assert_eq!(origin, 6..6);
+        buf.drag_select(&origin, 2, SelectUnit::Char);
+        assert_eq!(buf.selected_text(), Some("llo "));
+        assert_eq!((buf.anchor(), buf.cursor()), (6, 2));
+        // Shift+click keeps the anchor and moves only the caret.
+        let origin = buf.click_select(11, SelectUnit::Char, true);
+        assert_eq!(origin, 6..6);
+        assert_eq!(buf.selected_text(), Some("world"));
+    }
+
+    #[test]
+    fn moving_text_forward_and_back_selects_it_and_undoes_in_one_step() {
+        let mut buf = TextBuffer::from_text("alpha beta gamma");
+        // "beta " after "gamma".
+        assert!(buf.move_text(6..11, 16, false));
+        assert_eq!(buf.as_str(), "alpha gammabeta ");
+        assert_eq!(buf.selected_text(), Some("beta "));
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "alpha beta gamma");
+
+        // "gamma" to the front.
+        assert!(buf.move_text(11..16, 0, false));
+        assert_eq!(buf.as_str(), "gammaalpha beta ");
+        assert_eq!(buf.selected_text(), Some("gamma"));
+        assert_eq!((buf.anchor(), buf.cursor()), (0, 5));
+    }
+
+    #[test]
+    fn copying_text_leaves_the_source_in_place() {
+        let mut buf = TextBuffer::from_text("ab cd");
+        assert!(buf.move_text(0..2, 5, true));
+        assert_eq!(buf.as_str(), "ab cdab");
+        assert_eq!(buf.selected_text(), Some("ab"));
+        // A copy dropped right at either edge of its source still duplicates it.
+        assert!(buf.move_text(0..2, 2, true));
+        assert_eq!(buf.as_str(), "abab cdab");
+        assert_eq!((buf.anchor(), buf.cursor()), (2, 4));
+    }
+
+    #[test]
+    fn dropping_text_onto_itself_changes_nothing() {
+        let mut buf = TextBuffer::from_text("one two three");
+        for dest in [4, 5, 7] {
+            assert!(!buf.move_text(4..7, dest, false), "move to {dest}");
+        }
+        assert!(!buf.move_text(4..7, 5, true));
+        assert!(!buf.move_text(3..3, 0, false));
+        assert_eq!(buf.as_str(), "one two three");
+        assert!(!buf.can_undo());
     }
 
     #[test]

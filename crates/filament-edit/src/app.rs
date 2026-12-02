@@ -9,18 +9,18 @@ use crate::workspace::{
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, FONT_MONO,
     FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MenuItem,
-    StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key,
-    clamp_zoom_percent, fl_button, fl_button_with_icon, fl_chip, fl_icon, fl_icon_button,
-    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square, fl_tooltip,
-    fl_yscroll_overlay, menu_first_selectable, menu_step,
+    SelectUnit, StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT,
+    canonical_key, clamp_zoom_percent, fl_button, fl_button_with_icon, fl_chip, fl_icon,
+    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square,
+    fl_tooltip, fl_yscroll_overlay, menu_first_selectable, menu_step,
 };
 use futures::StreamExt;
 use gpui::{
-    AnyElement, AnyWindowHandle, Bounds, Context, CursorStyle, Decorations, Div, Entity,
-    EntityInputHandler, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    AnyElement, AnyWindowHandle, Bounds, Context, CursorStyle, Decorations, DispatchPhase, Div,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ResizeEdge, ScrollHandle,
-    SharedString, Size, UTF16Selection, Window, WindowAppearance, WindowBounds, canvas, div, point,
-    prelude::*, px, size,
+    SharedString, Size, Task, UTF16Selection, Window, WindowAppearance, WindowBounds, canvas, div,
+    point, prelude::*, px, size,
 };
 use md_core::{
     EditorConfig, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN, default_hugo_frontmatter,
@@ -322,57 +322,158 @@ struct ConfirmPrompt {
     selected: usize,
 }
 
-/// The suggestions menu for one misspelled word.
-struct SpellMenu {
+/// The editor's right-click menu, or the spelling menu that Ctrl+. and F7
+/// open.
+struct ContextMenu {
     doc: DocId,
-    /// The word's byte range in that document.
-    range: Range<usize>,
-    word: String,
-    suggestions: Vec<String>,
+    /// The document offset the menu floats below.
+    at: usize,
+    /// The misspelled word the spelling rows are for: its byte range in the
+    /// document, and its text.
+    word: Option<(Range<usize>, String)>,
     items: Vec<MenuItem>,
+    /// What each row of `items` does (`None` for separators and labels).
+    actions: Vec<Option<MenuAction>>,
     highlighted: Option<usize>,
 }
 
-impl SpellMenu {
-    /// Rows: each suggestion (or a disabled "No suggestions"), a separator,
-    /// then "Add to dictionary" and "Ignore".
-    fn new(doc: DocId, range: Range<usize>, word: String, suggestions: Vec<String>) -> Self {
-        let mut items: Vec<MenuItem> = suggestions.iter().map(MenuItem::new).collect();
-        if items.is_empty() {
-            items.push(MenuItem::new("No suggestions").disabled(true));
-        }
-        items.push(MenuItem::separator());
-        items.push(MenuItem::new("Add to dictionary"));
-        items.push(MenuItem::new("Ignore"));
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MenuAction {
+    ReplaceWord(String),
+    /// Accept the word from now on, in every session.
+    AddToDictionary,
+    /// Accept the word until the app quits.
+    IgnoreWord,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
+impl ContextMenu {
+    fn new(doc: DocId, at: usize) -> Self {
         Self {
             doc,
-            range,
-            word,
-            suggestions,
-            items,
+            at,
+            word: None,
+            items: Vec::new(),
+            actions: Vec::new(),
             highlighted: None,
         }
     }
 
-    fn choice(&self, idx: usize) -> Option<SpellChoice> {
-        if let Some(s) = self.suggestions.get(idx) {
-            return Some(SpellChoice::Replace(s.clone()));
+    fn push(&mut self, item: MenuItem, action: Option<MenuAction>) {
+        self.items.push(item);
+        self.actions.push(action);
+    }
+
+    fn separator(&mut self) {
+        if !self.items.is_empty() {
+            self.push(MenuItem::separator(), None);
         }
-        match self.items.len().checked_sub(idx)? {
-            2 => Some(SpellChoice::AddToDictionary),
-            1 => Some(SpellChoice::Ignore),
-            _ => None,
+    }
+
+    /// Rows for a misspelled word: each suggestion (or a disabled "No
+    /// suggestions"), a separator, then "Add to dictionary" and "Ignore".
+    fn with_spelling(
+        mut self,
+        range: Range<usize>,
+        word: String,
+        suggestions: Vec<String>,
+    ) -> Self {
+        self.separator();
+        if suggestions.is_empty() {
+            self.push(MenuItem::new("No suggestions").disabled(true), None);
         }
+        for s in suggestions {
+            self.push(MenuItem::new(s.clone()), Some(MenuAction::ReplaceWord(s)));
+        }
+        self.separator();
+        self.push(
+            MenuItem::new("Add to dictionary"),
+            Some(MenuAction::AddToDictionary),
+        );
+        self.push(MenuItem::new("Ignore"), Some(MenuAction::IgnoreWord));
+        self.word = Some((range, word));
+        self
+    }
+
+    /// Undo / Redo, the clipboard actions, and Select All, each enabled only
+    /// when it would do something to `buffer`.
+    fn with_editing(mut self, buffer: &TextBuffer) -> Self {
+        let selected = buffer.selection().is_some();
+        let rows = [
+            Some(("Undo", "Ctrl+Z", MenuAction::Undo, buffer.can_undo())),
+            Some(("Redo", "Ctrl+Shift+Z", MenuAction::Redo, buffer.can_redo())),
+            None,
+            Some(("Cut", "Ctrl+X", MenuAction::Cut, selected)),
+            Some(("Copy", "Ctrl+C", MenuAction::Copy, selected)),
+            Some(("Paste", "Ctrl+V", MenuAction::Paste, true)),
+            Some(("Delete", "Del", MenuAction::Delete, selected)),
+            None,
+            Some((
+                "Select all",
+                "Ctrl+A",
+                MenuAction::SelectAll,
+                !buffer.is_empty(),
+            )),
+        ];
+        self.separator();
+        for row in rows {
+            match row {
+                None => self.separator(),
+                Some((label, kbd, action, enabled)) => self.push(
+                    MenuItem::new(label).kbd(kbd).disabled(!enabled),
+                    enabled.then_some(action),
+                ),
+            }
+        }
+        self
+    }
+
+    fn action(&self, idx: usize) -> Option<MenuAction> {
+        self.actions.get(idx).cloned().flatten()
     }
 }
 
-enum SpellChoice {
-    Replace(String),
-    /// Accept the word from now on, in every session.
-    AddToDictionary,
-    /// Accept the word until the app quits.
-    Ignore,
+/// What a press of the left mouse button in a text area is doing, until it
+/// is released.
+#[derive(Debug, Clone, PartialEq)]
+enum MouseDrag {
+    /// Selecting in `input`. `origin` is what the press selected (a word
+    /// after a double click), which the selection always keeps.
+    Select {
+        input: ActiveInput,
+        unit: SelectUnit,
+        origin: Range<usize>,
+    },
+    /// Pressed on selected text in the editor. Moving away drags the text;
+    /// releasing first places the caret at `click`.
+    PressOnSelection { at: Point<Pixels>, click: usize },
+    /// Dragging the editor text in `source`. `drop` is where it would land
+    /// (`None` over nowhere it can go); `copy` (Ctrl) leaves the source;
+    /// `outside` is whether the pointer is off the editor, where releasing
+    /// drops nothing.
+    Text {
+        source: Range<usize>,
+        drop: Option<usize>,
+        copy: bool,
+        outside: bool,
+    },
 }
+
+/// How far the pointer moves, pressed on selected text, before the text is
+/// dragged rather than clicked.
+const TEXT_DRAG_THRESHOLD: f32 = 6.0;
+/// While dragging text, how close to the top or bottom of the editor the
+/// pointer scrolls it.
+const DRAG_SCROLL_MARGIN: f32 = 32.0;
+/// Fastest drag autoscroll, in pixels per tick.
+const DRAG_SCROLL_MAX_STEP: f32 = 60.0;
+const DRAG_TICK: Duration = Duration::from_millis(16);
 
 /// A folder shown in the sidebar tree.
 struct FolderRoot {
@@ -449,7 +550,10 @@ pub struct EditApp {
     sidebar_scroll: ScrollHandle,
 
     active_input: ActiveInput,
-    dragging_editor: bool,
+    mouse_drag: Option<MouseDrag>,
+    /// Ticks while the mouse drags in the editor, to scroll it when the
+    /// pointer is past its top or bottom and to follow wheel scrolling.
+    drag_ticker: Option<Task<()>>,
 
     find_open: bool,
     find_input: TextBuffer,
@@ -465,7 +569,7 @@ pub struct EditApp {
     /// off, so turning it back on is instant.
     spell: Option<SpellChecker>,
     spell_loading: bool,
-    spell_menu: Option<SpellMenu>,
+    context_menu: Option<ContextMenu>,
 
     status_notice: Option<(String, Instant)>,
 }
@@ -526,7 +630,8 @@ impl EditApp {
             fm_buffers: Vec::new(),
             sidebar_scroll: ScrollHandle::new(),
             active_input: ActiveInput::Editor,
-            dragging_editor: false,
+            mouse_drag: None,
+            drag_ticker: None,
             find_open: false,
             find_input: TextBuffer::new(),
             find_case_sensitive: false,
@@ -537,7 +642,7 @@ impl EditApp {
             palette_selected: 0,
             spell: None,
             spell_loading: false,
-            spell_menu: None,
+            context_menu: None,
             status_notice: None,
         };
         app.load_spell_checker(cx);
@@ -658,7 +763,7 @@ impl EditApp {
     }
 
     fn after_editor_edit(&mut self, cx: &mut Context<Self>) {
-        self.spell_menu = None;
+        self.context_menu = None;
         self.doc.editor.reanalyze();
         self.sync_fm_buffers_from_doc(None);
         if self.find_open {
@@ -952,8 +1057,9 @@ impl EditApp {
 
     fn on_active_doc_changed(&mut self, cx: &mut Context<Self>) {
         self.active_input = ActiveInput::Editor;
-        self.dragging_editor = false;
-        self.spell_menu = None;
+        self.mouse_drag = None;
+        self.drag_ticker = None;
+        self.context_menu = None;
         self.sync_fm_buffers_from_doc(None);
         if self.find_open {
             self.recompute_find_matches();
@@ -1650,7 +1756,7 @@ impl EditApp {
 
     fn toggle_spell_check(&mut self, cx: &mut Context<Self>) {
         self.config.spell_check = !self.config.spell_check;
-        self.spell_menu = None;
+        self.context_menu = None;
         self.persist_config();
         if !self.config.spell_check {
             self.set_notice("Spell check off", cx);
@@ -1663,27 +1769,25 @@ impl EditApp {
         }
     }
 
-    /// Opens the suggestions menu for the misspelled word at `byte`. Returns
-    /// false when there is none there.
-    fn open_spell_menu(
-        &mut self,
-        byte: usize,
-        highlight_first: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(checker) = self.active_spell() else {
-            return false;
-        };
-        let Some(range) = self.doc.editor.misspelling_at(byte, checker) else {
-            return false;
-        };
+    /// A menu of suggestions for the misspelled word at `byte`, if there is
+    /// one.
+    fn spelling_menu(&self, byte: usize) -> Option<ContextMenu> {
+        let checker = self.active_spell()?;
+        let range = self.doc.editor.misspelling_at(byte, checker)?;
         let word = self.doc.editor.buffer.as_str()[range.clone()].to_string();
         let suggestions = checker.suggest(&word, SPELL_SUGGESTION_LIMIT);
-        let mut menu = SpellMenu::new(self.doc.id, range, word, suggestions);
-        if highlight_first {
-            menu.highlighted = menu_first_selectable(&menu.items);
-        }
-        self.spell_menu = Some(menu);
+        Some(ContextMenu::new(self.doc.id, range.start).with_spelling(range, word, suggestions))
+    }
+
+    /// Opens the suggestions menu for the misspelled word at `byte`, its
+    /// first row highlighted for the keyboard. Returns false when there is
+    /// none there.
+    fn open_spell_menu(&mut self, byte: usize, cx: &mut Context<Self>) -> bool {
+        let Some(mut menu) = self.spelling_menu(byte) else {
+            return false;
+        };
+        menu.highlighted = menu_first_selectable(&menu.items);
+        self.context_menu = Some(menu);
         cx.notify();
         true
     }
@@ -1695,7 +1799,7 @@ impl EditApp {
             return;
         }
         let cursor = self.doc.editor.buffer.cursor();
-        if !self.open_spell_menu(cursor, true, cx) {
+        if !self.open_spell_menu(cursor, cx) {
             self.set_notice("No misspelled word at the caret", cx);
         }
     }
@@ -1714,14 +1818,14 @@ impl EditApp {
             buffer.cursor().min(buffer.anchor())
         };
         let Some(range) = self.doc.editor.next_misspelling(from, forward, checker) else {
-            self.spell_menu = None;
+            self.context_menu = None;
             self.set_notice("No misspelled words", cx);
             return;
         };
         let buffer = &mut self.doc.editor.buffer;
         buffer.move_to(range.start, false);
         buffer.move_to(range.end, true);
-        self.open_spell_menu(range.start, true, cx);
+        self.open_spell_menu(range.start, cx);
     }
 
     fn spell_unavailable_notice(&mut self, cx: &mut Context<Self>) {
@@ -1735,26 +1839,28 @@ impl EditApp {
         self.set_notice(msg, cx);
     }
 
-    fn choose_spell_item(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(menu) = self.spell_menu.take() else {
+    fn choose_menu_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else {
             return;
         };
         cx.notify();
-        let Some(choice) = menu.choice(idx) else {
+        // Disk reloads and switching documents bypass the menu; never act
+        // on a document it was not opened on.
+        let Some(action) = menu.action(idx).filter(|_| menu.doc == self.doc.id) else {
             return;
         };
-        match choice {
-            SpellChoice::Replace(replacement) => {
+        let buffer = &mut self.doc.editor.buffer;
+        let edited = match action {
+            MenuAction::ReplaceWord(replacement) => {
                 // The menu closes on every edit, but disk reloads and the
                 // like bypass that; never replace text that has changed.
-                let buffer = &self.doc.editor.buffer;
-                if self.doc.id != menu.doc
-                    || buffer.as_str().get(menu.range.clone()) != Some(menu.word.as_str())
-                {
+                let Some((range, word)) = menu.word else {
+                    return;
+                };
+                if buffer.as_str().get(range.clone()) != Some(word.as_str()) {
                     return;
                 }
                 // Keep the caret where it was, shifted past the new word.
-                let range = menu.range;
                 let new_end = range.start + replacement.len();
                 let shift = |ix: usize| {
                     if ix >= range.end {
@@ -1767,35 +1873,47 @@ impl EditApp {
                 };
                 let cursor = shift(buffer.cursor());
                 let anchor = shift(buffer.anchor());
-                self.doc
-                    .editor
-                    .buffer
-                    .replace_range_undoable(range, &replacement, cursor, anchor);
-                self.after_editor_edit(cx);
+                buffer.replace_range_undoable(range, &replacement, cursor, anchor);
+                true
             }
-            SpellChoice::AddToDictionary => {
+            MenuAction::AddToDictionary | MenuAction::IgnoreWord => {
+                let Some((_, word)) = menu.word else {
+                    return;
+                };
                 if let Some(checker) = self.spell.as_mut() {
-                    checker.accept(&menu.word);
+                    checker.accept(&word);
                 }
-                match save_personal_word(&menu.word) {
-                    Ok(()) => {
-                        self.set_notice(format!("Added “{}” to the dictionary", menu.word), cx)
-                    }
-                    Err(err) => self.set_notice(
-                        format!(
-                            "“{}” is accepted until you quit, but could not be saved: {err}",
-                            menu.word
+                let notice = if action == MenuAction::IgnoreWord {
+                    format!("Ignoring “{word}” until you quit")
+                } else {
+                    match save_personal_word(&word) {
+                        Ok(()) => format!("Added “{word}” to the dictionary"),
+                        Err(err) => format!(
+                            "“{word}” is accepted until you quit, but could not be saved: {err}"
                         ),
-                        cx,
-                    ),
-                }
+                    }
+                };
+                self.set_notice(notice, cx);
+                return;
             }
-            SpellChoice::Ignore => {
-                if let Some(checker) = self.spell.as_mut() {
-                    checker.accept(&menu.word);
-                }
-                self.set_notice(format!("Ignoring “{}” until you quit", menu.word), cx);
+            MenuAction::Undo => buffer.undo(),
+            MenuAction::Redo => buffer.redo(),
+            MenuAction::Cut => buffer.cut_selection(false, cx),
+            MenuAction::Copy => {
+                buffer.copy_selection(false, cx);
+                false
             }
+            MenuAction::Paste => buffer.paste_from_clipboard(true, cx),
+            MenuAction::Delete => buffer.delete_selection(),
+            MenuAction::SelectAll => {
+                buffer.select_all();
+                buffer.publish_primary(false, cx);
+                false
+            }
+        };
+        self.active_input = ActiveInput::Editor;
+        if edited {
+            self.after_editor_edit(cx);
         }
     }
 
@@ -1807,31 +1925,45 @@ impl EditApp {
     ) {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
-        let idx = self.doc.editor.byte_index_for_point(event.position);
-        if !self.open_spell_menu(idx, false, cx) && self.spell_menu.take().is_some() {
-            cx.notify();
+        if self.mouse_drag.is_some() {
+            return;
         }
+        let editor = &mut self.doc.editor;
+        let idx = editor.byte_index_for_point(event.position);
+        // Outside the selection, the caret moves to the click, so the menu
+        // acts there; on it, the selection stays for Cut and Copy.
+        if !editor.is_on_selection(event.position) {
+            editor.buffer.place_cursor(idx, false);
+        }
+        let menu = self
+            .spelling_menu(idx)
+            .unwrap_or_else(|| ContextMenu::new(self.doc.id, idx));
+        self.context_menu = Some(menu.with_editing(&self.doc.editor.buffer));
+        cx.notify();
     }
 
-    fn render_spell_menu(
+    fn render_context_menu(
         &self,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let menu = self.spell_menu.as_ref().filter(|m| m.doc == self.doc.id)?;
+        let menu = self
+            .context_menu
+            .as_ref()
+            .filter(|m| m.doc == self.doc.id)?;
         let weak_select = cx.entity().downgrade();
         let weak_highlight = cx.entity().downgrade();
         let panel = fl_menu(
-            "spell-menu",
+            "context-menu",
             &menu.items,
             menu.highlighted,
             theme,
             move |idx, _window, cx| {
-                let _ = weak_select.update(cx, |this, cx| this.choose_spell_item(*idx, cx));
+                let _ = weak_select.update(cx, |this, cx| this.choose_menu_item(*idx, cx));
             },
             move |idx, _window, cx| {
                 let _ = weak_highlight.update(cx, |this, cx| {
-                    if let Some(menu) = this.spell_menu.as_mut() {
+                    if let Some(menu) = this.context_menu.as_mut() {
                         menu.highlighted = *idx;
                         cx.notify();
                     }
@@ -1841,25 +1973,25 @@ impl EditApp {
         .into_any_element();
 
         // An invisible layer that closes the menu on any click or scroll
-        // outside it. Right-clicks pass through, so right-clicking another
-        // misspelled word opens its menu straight away.
+        // outside it. Right-clicks pass through, so right-clicking elsewhere
+        // opens a menu there straight away.
         Some(
             div()
-                .id("spell-menu-layer")
+                .id("context-menu-layer")
                 .absolute()
                 .inset_0()
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.spell_menu = None;
+                    this.context_menu = None;
                     if event.button != MouseButton::Right {
                         cx.stop_propagation();
                     }
                     cx.notify();
                 }))
                 .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                    this.spell_menu = None;
+                    this.context_menu = None;
                     cx.notify();
                 }))
-                .child(self.doc.editor.popup_at(menu.range.start, panel))
+                .child(self.doc.editor.popup_at(menu.at, panel))
                 .into_any_element(),
         )
     }
@@ -2027,12 +2159,48 @@ impl EditApp {
         self.after_editor_edit(cx);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (input, doc, selection) = self.selection_snapshot();
+        self.handle_key_down(event, window, cx);
+        // Shift+arrows, Ctrl+A, and the like select too. Only a change made
+        // here counts: coming back to text that is still selected must not
+        // take the primary selection from another app.
+        let after = self.selection_snapshot();
+        if after.0 == input && after.1 == doc && after.2 != selection {
+            self.publish_primary(cx);
+        }
+    }
+
+    /// Which text has focus, and its selection.
+    fn selection_snapshot(&self) -> (ActiveInput, DocId, Option<Range<usize>>) {
+        let selection = self.active_buffer().and_then(TextBuffer::selection);
+        (self.active_input, self.doc.id, selection)
+    }
+
+    /// Offers the focused text's selection, if it has one, as the primary
+    /// selection (middle-click paste).
+    fn publish_primary(&self, cx: &mut Context<Self>) {
+        if let Some(buffer) = self.active_buffer() {
+            buffer.publish_primary(false, cx);
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let key_owned = canonical_key(&ks.key);
         let key = key_owned.as_str();
+
+        if key == "escape" && self.cancel_text_drag(cx) {
+            cx.stop_propagation();
+            return;
+        }
 
         // An open "unsaved changes" prompt takes every key.
         if let Some(prompt) = self.confirm.as_mut() {
@@ -2067,7 +2235,7 @@ impl EditApp {
 
         // The spelling menu takes navigation keys; any other key closes it and
         // then does what it normally does.
-        if let Some(menu) = self.spell_menu.as_mut() {
+        if let Some(menu) = self.context_menu.as_mut() {
             let step = match key {
                 "up" => Some(-1),
                 "down" => Some(1),
@@ -2084,9 +2252,9 @@ impl EditApp {
                 "enter" => {
                     cx.stop_propagation();
                     match menu.highlighted {
-                        Some(idx) => self.choose_spell_item(idx, cx),
+                        Some(idx) => self.choose_menu_item(idx, cx),
                         None => {
-                            self.spell_menu = None;
+                            self.context_menu = None;
                             cx.notify();
                         }
                     }
@@ -2094,12 +2262,12 @@ impl EditApp {
                 }
                 "escape" => {
                     cx.stop_propagation();
-                    self.spell_menu = None;
+                    self.context_menu = None;
                     cx.notify();
                     return;
                 }
                 _ => {
-                    self.spell_menu = None;
+                    self.context_menu = None;
                     cx.notify();
                 }
             }
@@ -2363,6 +2531,29 @@ impl EditApp {
                 return;
             }
 
+            if !ctrl && (key == "pageup" || key == "pagedown") {
+                cx.stop_propagation();
+                self.doc
+                    .editor
+                    .move_page(if key == "pageup" { -1 } else { 1 }, shift);
+                cx.notify();
+                return;
+            }
+
+            // Home/End stop first at the edge of the wrapped row; pressed
+            // again (below), they go to the edge of the whole line.
+            if !ctrl
+                && (key == "home" || key == "end")
+                && let Some(edge) = self.doc.editor.visual_row_edge(key == "home")
+            {
+                cx.stop_propagation();
+                let buffer = &mut self.doc.editor.buffer;
+                buffer.set_preferred_x(None);
+                buffer.move_to(edge, shift);
+                cx.notify();
+                return;
+            }
+
             // Tab / Shift+Tab line indentation
             if key == "tab" && !ctrl {
                 cx.stop_propagation();
@@ -2409,6 +2600,9 @@ impl EditApp {
         }
     }
 
+    /// A left press in the editor places the caret, or selects the word
+    /// (double click) or line (triple click) there, and a drag from it
+    /// selects. A press on selected text instead starts dragging that text.
     fn on_editor_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2417,20 +2611,32 @@ impl EditApp {
     ) {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
-        let idx = self.doc.editor.byte_index_for_point(event.position);
-        match event.click_count {
-            2 => self.doc.editor.buffer.select_word_at(idx),
-            3 => self.doc.editor.buffer.select_line_at(idx),
-            _ => self
-                .doc
-                .editor
+        let unit = SelectUnit::for_click_count(event.click_count);
+        let shift = event.modifiers.shift;
+        let editor = &mut self.doc.editor;
+        let idx = editor.byte_index_for_point(event.position);
+        let drag = if unit == SelectUnit::Char && !shift && editor.is_on_selection(event.position) {
+            MouseDrag::PressOnSelection {
+                at: event.position,
+                click: idx,
+            }
+        } else {
+            let origin = editor
                 .buffer
-                .place_cursor(idx, event.modifiers.shift),
-        }
-        self.dragging_editor = true;
+                .click_select(idx, unit, shift && unit == SelectUnit::Char);
+            MouseDrag::Select {
+                input: ActiveInput::Editor,
+                unit,
+                origin,
+            }
+        };
+        self.mouse_drag = Some(drag);
+        self.start_drag_ticker(window, cx);
         cx.notify();
     }
 
+    /// A middle click in the editor pastes the primary selection where it
+    /// was clicked.
     fn on_editor_middle_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2439,41 +2645,353 @@ impl EditApp {
     ) {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
-        let primary = TextBuffer::primary_text(cx);
-        let idx = self.doc.editor.byte_index_for_point(event.position);
-        self.doc.editor.buffer.place_cursor(idx, false);
-        if let Some(text) = primary {
-            self.doc.editor.buffer.paste_text(&text, true);
-            self.after_editor_edit(cx);
+        cx.notify();
+        if self.mouse_drag.is_some() {
+            return;
+        }
+        // Read it before the click collapses a selection it may hold.
+        let Some(text) = TextBuffer::primary_text(cx).filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let editor = &mut self.doc.editor;
+        let idx = editor.byte_index_for_point(event.position);
+        editor.buffer.place_cursor(idx, false);
+        editor.buffer.paste_text(&text, true);
+        self.after_editor_edit(cx);
+    }
+
+    /// A left press in a one-line field (Find, the Command Palette, a
+    /// frontmatter field): focuses it and places the caret, or selects a word
+    /// (double click) or everything (triple click), and a drag from it
+    /// selects.
+    fn on_field_mouse_down(
+        &mut self,
+        input: ActiveInput,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.active_input = input;
+        let unit = SelectUnit::for_click_count(event.click_count);
+        let shift = event.modifiers.shift && unit == SelectUnit::Char;
+        if let Some(buf) = self.input_buffer_mut(input) {
+            let idx = buf
+                .index_for_point(event.position)
+                .unwrap_or(buf.as_str().len());
+            let origin = buf.click_select(idx, unit, shift);
+            self.mouse_drag = Some(MouseDrag::Select {
+                input,
+                unit,
+                origin,
+            });
+        }
+        cx.notify();
+    }
+
+    /// A middle click in a one-line field pastes the primary selection where
+    /// it was clicked.
+    fn on_field_middle_down(
+        &mut self,
+        input: ActiveInput,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.active_input = input;
+        cx.notify();
+        if self.mouse_drag.is_some() {
+            return;
+        }
+        let Some(text) = TextBuffer::primary_text(cx).filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let Some(buf) = self.input_buffer_mut(input) else {
+            return;
+        };
+        let idx = buf
+            .index_for_point(event.position)
+            .unwrap_or(buf.as_str().len());
+        buf.place_cursor(idx, false);
+        buf.paste_text(&text, false);
+        match input {
+            ActiveInput::Editor => self.after_editor_edit(cx),
+            ActiveInput::Find => {
+                self.recompute_find_matches();
+                self.jump_to_current_match();
+            }
+            ActiveInput::Palette => self.palette_selected = 0,
+            ActiveInput::FrontmatterField(idx) => self.commit_fm_field(idx, cx),
         }
     }
 
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.dragging_editor && event.pressed_button == Some(MouseButton::Left) {
-            let idx = self.doc.editor.byte_index_for_point(event.position);
-            if self.doc.editor.buffer.extend_to(idx) {
-                cx.notify();
+    /// Mouse handling for the box around a one-line field.
+    fn field_mouse_handlers(&self, d: Div, input: ActiveInput, cx: &mut Context<Self>) -> Div {
+        d.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event, window, cx| {
+                this.on_field_mouse_down(input, event, window, cx)
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, event, window, cx| {
+                this.on_field_middle_down(input, event, window, cx)
+            }),
+        )
+    }
+
+    /// Ticks through an editor drag (see [`Self::drag_tick`]) until it ends.
+    fn start_drag_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_ticker = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DRAG_TICK).await;
+                let going = this
+                    .update_in(cx, |this, window, cx| this.drag_tick(window, cx))
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One tick of an editor drag. Scrolls while the pointer is past the
+    /// top or bottom of the editor (or, dragging text, close to them), faster
+    /// the further it is, and keeps the selection or drop spot under the
+    /// pointer as the text scrolls (by wheel, too) or Ctrl changes. Returns
+    /// whether the drag goes on.
+    fn drag_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let margin = match &self.mouse_drag {
+            Some(MouseDrag::Select {
+                input: ActiveInput::Editor,
+                ..
+            }) => px(0.0),
+            Some(MouseDrag::Text { .. }) => px(DRAG_SCROLL_MARGIN),
+            Some(MouseDrag::PressOnSelection { .. }) => {
+                self.drag_update(window, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.drag_update(window, cx);
+        let pos = window.mouse_position();
+        let viewport = self.doc.editor.scroll.bounds();
+        let beside = pos.x >= viewport.left() && pos.x <= viewport.right();
+        if viewport.size.height <= margin * 2.0
+            || (!beside && matches!(self.mouse_drag, Some(MouseDrag::Text { .. })))
+        {
+            return true;
+        }
+        let top = viewport.top() + margin;
+        let bottom = viewport.bottom() - margin;
+        let past = if pos.y < top {
+            pos.y - top
+        } else if pos.y > bottom {
+            pos.y - bottom
+        } else {
+            return true;
+        };
+        let step = (past.abs() * 0.5)
+            .max(px(2.0))
+            .min(px(DRAG_SCROLL_MAX_STEP));
+        let step = if past < px(0.0) { -step } else { step };
+        if self.doc.editor.scroll_by(step) {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Follows the pointer through a drag.
+    fn drag_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pos = window.mouse_position();
+        let Some(drag) = self.mouse_drag.clone() else {
+            return;
+        };
+        match drag {
+            MouseDrag::Select {
+                input: ActiveInput::Editor,
+                unit,
+                origin,
+            } => {
+                let editor = &mut self.doc.editor;
+                let viewport = editor.scroll.bounds();
+                // Past the top or bottom, select to the edge that is
+                // scrolling into view, not to text still out of sight.
+                let y = if viewport.size.height > px(1.0) {
+                    pos.y.max(viewport.top()).min(viewport.bottom() - px(1.0))
+                } else {
+                    pos.y
+                };
+                let idx = editor.byte_index_for_point(point(pos.x, y));
+                if editor.buffer.drag_select(&origin, idx, unit) {
+                    cx.notify();
+                }
+            }
+            MouseDrag::Select {
+                input,
+                unit,
+                origin,
+            } => {
+                if let Some(buf) = self.input_buffer_mut(input)
+                    && let Some(idx) = buf.index_for_point(pos)
+                    && buf.drag_select(&origin, idx, unit)
+                {
+                    // Scrolls a long field along with the selection.
+                    buf.request_reveal();
+                    cx.notify();
+                }
+            }
+            MouseDrag::PressOnSelection { at, .. } => {
+                let moved = pos - at;
+                let far = moved.x.abs().max(moved.y.abs()) >= px(TEXT_DRAG_THRESHOLD);
+                if far && let Some(source) = self.doc.editor.buffer.selection() {
+                    self.mouse_drag = Some(MouseDrag::Text {
+                        source,
+                        drop: None,
+                        copy: false,
+                        outside: false,
+                    });
+                    self.drag_update(window, cx);
+                    cx.notify();
+                }
+            }
+            MouseDrag::Text {
+                source,
+                drop,
+                copy,
+                outside,
+            } => {
+                let editor = &self.doc.editor;
+                let copy_now = window.modifiers().control;
+                let outside_now = !editor.scroll.bounds().contains(&pos);
+                let new_drop = (!outside_now)
+                    .then(|| editor.byte_index_for_point(pos))
+                    .filter(|&dest| editor.buffer.can_move_text(&source, dest, copy_now));
+                if new_drop != drop || copy_now != copy || outside_now != outside {
+                    self.mouse_drag = Some(MouseDrag::Text {
+                        source,
+                        drop: new_drop,
+                        copy: copy_now,
+                        outside: outside_now,
+                    });
+                    cx.notify();
+                }
             }
         }
     }
 
-    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging_editor {
-            self.dragging_editor = false;
-            self.doc.editor.buffer.publish_primary(false, cx);
+    fn on_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button == Some(MouseButton::Left) {
+            self.drag_update(window, cx);
+        } else {
+            // The button came up where this window could not see it.
+            self.end_mouse_drag(None, cx);
         }
     }
 
-    fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
-        if self.confirm.is_some() {
-            return None;
+    /// Ends a drag: `release` holds whether Ctrl was down when the button
+    /// came up, and is `None` when the drag was abandoned, which drops no
+    /// text.
+    fn end_mouse_drag(&mut self, release: Option<bool>, cx: &mut Context<Self>) {
+        let Some(drag) = self.mouse_drag.take() else {
+            return;
+        };
+        self.drag_ticker = None;
+        match drag {
+            MouseDrag::Select { .. } => self.publish_primary(cx),
+            MouseDrag::PressOnSelection { click, .. } => {
+                self.doc.editor.buffer.place_cursor(click, false);
+            }
+            MouseDrag::Text { source, drop, .. } => {
+                let buffer = &mut self.doc.editor.buffer;
+                // A reload or a switch of document during the drag leaves
+                // a different selection, and nothing to move.
+                if let (Some(copy), Some(dest)) = (release, drop)
+                    && buffer.selection() == Some(source.clone())
+                    && buffer.move_text(source, dest, copy)
+                {
+                    self.after_editor_edit(cx);
+                    self.publish_primary(cx);
+                }
+            }
         }
-        match self.active_input {
+        cx.notify();
+    }
+
+    /// Escape while dragging text puts it back: nothing moves, and the rest
+    /// of the press does nothing.
+    fn cancel_text_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(
+            self.mouse_drag,
+            Some(MouseDrag::Text { .. } | MouseDrag::PressOnSelection { .. })
+        ) {
+            return false;
+        }
+        self.mouse_drag = None;
+        self.drag_ticker = None;
+        cx.notify();
+        true
+    }
+
+    /// Follows a drag that began in a text area anywhere in the window (and
+    /// past its edges), which elements' own handlers lose sight of once the
+    /// pointer leaves them, and shows the drag's cursor everywhere.
+    fn render_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cursor = match &self.mouse_drag {
+            Some(MouseDrag::Select { .. }) => Some(CursorStyle::IBeam),
+            Some(MouseDrag::Text { outside: true, .. }) => Some(CursorStyle::OperationNotAllowed),
+            Some(MouseDrag::Text { copy: true, .. }) => Some(CursorStyle::DragCopy),
+            Some(MouseDrag::Text { .. }) => Some(CursorStyle::Arrow),
+            Some(MouseDrag::PressOnSelection { .. }) | None => None,
+        };
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if let Some(style) = cursor {
+                    window.set_window_cursor_style(style);
+                }
+                let this = entity.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && this.read(cx).mouse_drag.is_some() {
+                        this.update(cx, |this, cx| this.on_drag_mouse_move(event, window, cx));
+                    }
+                });
+                let this = entity;
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && this.read(cx).mouse_drag.is_some()
+                    {
+                        let copy = event.modifiers.control;
+                        this.update(cx, |this, cx| this.end_mouse_drag(Some(copy), cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// The text buffer behind `input`.
+    fn input_buffer(&self, input: ActiveInput) -> Option<&TextBuffer> {
+        match input {
+            ActiveInput::Editor => Some(&self.doc.editor.buffer),
+            ActiveInput::Find => Some(&self.find_input),
+            ActiveInput::Palette => Some(&self.palette_input),
+            ActiveInput::FrontmatterField(i) => self.fm_buffers.get(i).map(|(_, b)| b),
+        }
+    }
+
+    fn input_buffer_mut(&mut self, input: ActiveInput) -> Option<&mut TextBuffer> {
+        match input {
             ActiveInput::Editor => Some(&mut self.doc.editor.buffer),
             ActiveInput::Find => Some(&mut self.find_input),
             ActiveInput::Palette => Some(&mut self.palette_input),
@@ -2481,16 +2999,18 @@ impl EditApp {
         }
     }
 
+    fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
+        if self.confirm.is_some() {
+            return None;
+        }
+        self.input_buffer_mut(self.active_input)
+    }
+
     fn active_buffer(&self) -> Option<&TextBuffer> {
         if self.confirm.is_some() {
             return None;
         }
-        match self.active_input {
-            ActiveInput::Editor => Some(&self.doc.editor.buffer),
-            ActiveInput::Find => Some(&self.find_input),
-            ActiveInput::Palette => Some(&self.palette_input),
-            ActiveInput::FrontmatterField(i) => self.fm_buffers.get(i).map(|(_, b)| b),
-        }
+        self.input_buffer(self.active_input)
     }
 
     fn render_top_bar(
@@ -3362,14 +3882,8 @@ impl EditApp {
                     } else {
                         theme.line
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.active_input = ActiveInput::Find;
-                            cx.notify();
-                        }),
-                    )
+                    .cursor(CursorStyle::IBeam)
+                    .map(|d| self.field_mouse_handlers(d, ActiveInput::Find, cx))
                     .child(self.find_input.render_content(
                         "Find in document…",
                         self.active_input == ActiveInput::Find,
@@ -3687,15 +4201,14 @@ impl EditApp {
                                         } else {
                                             theme.line
                                         })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                this.active_input =
-                                                    ActiveInput::FrontmatterField(idx);
-                                                cx.notify();
-                                            }),
-                                        )
+                                        .cursor(CursorStyle::IBeam)
+                                        .map(|d| {
+                                            self.field_mouse_handlers(
+                                                d,
+                                                ActiveInput::FrontmatterField(idx),
+                                                cx,
+                                            )
+                                        })
                                         .child(buf.render_content(
                                             "empty", is_focused, false, false, 12.5, 18.0, theme,
                                         )),
@@ -3727,15 +4240,14 @@ impl EditApp {
                                             } else {
                                                 theme.line
                                             })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    window.focus(&this.focus_handle);
-                                                    this.active_input =
-                                                        ActiveInput::FrontmatterField(idx);
-                                                    cx.notify();
-                                                }),
-                                            )
+                                            .cursor(CursorStyle::IBeam)
+                                            .map(|d| {
+                                                self.field_mouse_handlers(
+                                                    d,
+                                                    ActiveInput::FrontmatterField(idx),
+                                                    cx,
+                                                )
+                                            })
                                             .child(buf.render_content(
                                                 "comma, separated",
                                                 is_focused,
@@ -4019,6 +4531,7 @@ impl EditApp {
             .id("confirm-scrim")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(theme.scrim)
             .flex()
             .flex_col()
@@ -4101,15 +4614,19 @@ impl EditApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(fl_icon(Icon::Command, 14.0, theme.sig))
-                    .child(div().flex_1().child(self.palette_input.render_content(
-                        "Type a command…",
-                        true,
-                        false,
-                        false,
-                        14.0,
-                        20.0,
-                        theme,
-                    ))),
+                    .child(
+                        self.field_mouse_handlers(div().flex_1(), ActiveInput::Palette, cx)
+                            .cursor(CursorStyle::IBeam)
+                            .child(self.palette_input.render_content(
+                                "Type a command…",
+                                true,
+                                false,
+                                false,
+                                14.0,
+                                20.0,
+                                theme,
+                            )),
+                    ),
             )
             .child(list);
 
@@ -4117,6 +4634,7 @@ impl EditApp {
             .id("palette-scrim")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(theme.scrim)
             .flex()
             .flex_col()
@@ -4315,6 +4833,10 @@ impl Render for EditApp {
             active_match,
             self.doc.frontmatter_collapsed,
             self.active_spell(),
+            match &self.mouse_drag {
+                Some(MouseDrag::Text { drop, .. }) => *drop,
+                _ => None,
+            },
             on_toggle_task,
             on_toggle_frontmatter,
         );
@@ -4328,7 +4850,6 @@ impl Render for EditApp {
                 cx.listener(Self::on_editor_middle_down),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_editor_right_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             // Row, not column: the prose width is then the main axis, so Taffy
             // clamps it to `max_w` *before* measuring the height. In a column,
             // the flex basis (height) was measured at the full pane width,
@@ -4400,7 +4921,6 @@ impl Render for EditApp {
             .font_family(FONT_SANS)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 for path in paths.paths() {
                     if path.is_dir() {
@@ -4423,7 +4943,9 @@ impl Render for EditApp {
             .child(self.render_top_bar(&theme, window, cx))
             .child(main_row)
             .child(self.render_status_bar(&theme))
-            .when_some(self.render_spell_menu(&theme, cx), |d, menu| d.child(menu))
+            .when_some(self.render_context_menu(&theme, cx), |d, menu| {
+                d.child(menu)
+            })
             .when(self.palette_open, |d| {
                 d.child(self.render_palette(&theme, cx))
             })
@@ -4446,7 +4968,8 @@ impl Render for EditApp {
                 .left_0()
                 .w(px(0.0))
                 .h(px(0.0)),
-            );
+            )
+            .child(self.render_drag_tracker(cx));
 
         // Client-side window resize border inset (0 on maximized/tiled edges)
         if is_csd && has_any_inset {
@@ -4578,4 +5101,70 @@ fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(menu: &ContextMenu, label: &str) -> usize {
+        menu.items
+            .iter()
+            .position(|i| i.label.as_ref() == label)
+            .unwrap_or_else(|| panic!("no {label} row"))
+    }
+
+    #[test]
+    fn edit_rows_are_enabled_only_when_they_would_act() {
+        let mut buf = TextBuffer::from_text("hello");
+        let menu = ContextMenu::new(1, 0).with_editing(&buf);
+        for label in ["Undo", "Redo", "Cut", "Copy", "Delete"] {
+            let idx = row(&menu, label);
+            assert!(menu.items[idx].disabled, "{label}");
+            assert_eq!(menu.action(idx), None, "{label}");
+        }
+        assert_eq!(menu.action(row(&menu, "Paste")), Some(MenuAction::Paste));
+        assert_eq!(
+            menu.action(row(&menu, "Select all")),
+            Some(MenuAction::SelectAll)
+        );
+
+        buf.select_all();
+        buf.insert_str("x");
+        buf.select_all();
+        let menu = ContextMenu::new(1, 0).with_editing(&buf);
+        assert_eq!(menu.action(row(&menu, "Undo")), Some(MenuAction::Undo));
+        assert_eq!(menu.action(row(&menu, "Cut")), Some(MenuAction::Cut));
+        assert_eq!(menu.action(row(&menu, "Copy")), Some(MenuAction::Copy));
+        assert!(menu.items[row(&menu, "Redo")].disabled);
+        // No separator leads the menu.
+        assert!(!menu.items[0].separator);
+    }
+
+    #[test]
+    fn spelling_rows_come_first_and_act_on_the_word() {
+        let buf = TextBuffer::from_text("teh cat");
+        let menu = ContextMenu::new(7, 0)
+            .with_spelling(0..3, "teh".into(), vec!["the".into(), "tech".into()])
+            .with_editing(&buf);
+        assert_eq!(menu.action(0), Some(MenuAction::ReplaceWord("the".into())));
+        assert_eq!(menu.action(1), Some(MenuAction::ReplaceWord("tech".into())));
+        assert!(menu.items[2].separator);
+        assert_eq!(
+            menu.action(row(&menu, "Add to dictionary")),
+            Some(MenuAction::AddToDictionary)
+        );
+        assert_eq!(
+            menu.action(row(&menu, "Ignore")),
+            Some(MenuAction::IgnoreWord)
+        );
+        assert!(row(&menu, "Ignore") < row(&menu, "Undo"));
+        assert_eq!(menu.word, Some((0..3, "teh".to_string())));
+        assert_eq!(menu_first_selectable(&menu.items), Some(0));
+
+        let none = ContextMenu::new(7, 0).with_spelling(0..3, "teh".into(), Vec::new());
+        assert!(none.items[0].disabled);
+        assert_eq!(none.action(0), None);
+        assert_eq!(menu_first_selectable(&none.items), Some(2));
+    }
 }

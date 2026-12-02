@@ -65,6 +65,36 @@ impl ProseLineLayout {
         ))
     }
 
+    /// The wrapped row that `local_index` is drawn on (the same row
+    /// [`Self::position_for_index`] puts it on).
+    fn row_for_index(&self, local_index: usize) -> Option<usize> {
+        let last_idx = self.segments.len().checked_sub(1)?;
+        Some(
+            self.segments
+                .iter()
+                .position(|(range, _)| local_index >= range.start && local_index < range.end)
+                .unwrap_or(last_idx),
+        )
+    }
+
+    /// The line-relative index of the character under `pt`, or `None` when
+    /// `pt` is not over this line's text (left of it, past the end of a row,
+    /// or above or below the line).
+    pub fn char_index_at(&self, pt: Point<Pixels>) -> Option<usize> {
+        if self.line_height <= px(0.0) {
+            return None;
+        }
+        let rel_y = f32::from(pt.y - self.bounds.origin.y);
+        let local_x = pt.x - self.bounds.origin.x;
+        if rel_y < 0.0 || local_x < px(0.0) {
+            return None;
+        }
+        let row = (rel_y / f32::from(self.line_height)).floor() as usize;
+        let (range, shaped) = self.segments.get(row)?;
+        let idx = shaped.index_for_x(local_x)?;
+        Some(range.start + idx)
+    }
+
     pub fn index_for_position(&self, pt: Point<Pixels>) -> usize {
         if self.segments.is_empty() || self.line_height <= px(0.0) {
             return 0;
@@ -693,6 +723,117 @@ impl MarkdownEditor {
         target
     }
 
+    /// The document offset of the character under `pt`, or `None` when the
+    /// point is not over text. Unlike [`Self::byte_index_for_point`], which
+    /// finds the nearest caret position, this tells whether a press landed on
+    /// a character (such as one in the selection).
+    pub fn char_at_point(&self, pt: Point<Pixels>) -> Option<usize> {
+        let layouts = self.line_layouts.borrow();
+        layouts.iter().filter(|e| !e.is_empty).find_map(|entry| {
+            let local = entry.layout.borrow().char_index_at(pt)?;
+            Some(entry.byte_start + local)
+        })
+    }
+
+    /// Whether `pt` is over a selected character.
+    pub fn is_on_selection(&self, pt: Point<Pixels>) -> bool {
+        self.buffer
+            .selection()
+            .is_some_and(|sel| self.char_at_point(pt).is_some_and(|c| sel.contains(&c)))
+    }
+
+    /// Scrolls by `delta` (positive shows more of what is below), within the
+    /// scroll range. Returns whether the view moved.
+    pub fn scroll_by(&self, delta: Pixels) -> bool {
+        let mut offset = self.scroll.offset();
+        let max = self.scroll.max_offset().height.max(px(0.0));
+        let y = (offset.y - delta).min(px(0.0)).max(-max);
+        if (y - offset.y).abs() < px(0.5) {
+            return false;
+        }
+        offset.y = y;
+        self.scroll.set_offset(offset);
+        true
+    }
+
+    /// The caret's top-left and line height in the last frame's layout.
+    fn caret_position(&self) -> Option<(Point<Pixels>, Pixels)> {
+        let cursor = self.buffer.cursor();
+        let layouts = self.line_layouts.borrow();
+        let entry = layouts.get(self.line_index_for_byte(cursor))?;
+        let l = entry.layout.borrow();
+        if l.bounds().size.height <= px(0.0) {
+            return None;
+        }
+        let local = if entry.is_empty {
+            0
+        } else {
+            cursor.saturating_sub(entry.byte_start)
+        };
+        Some((l.position_for_index(local)?, l.line_height()))
+    }
+
+    /// Page Up / Page Down: moves the caret about a screenful (`dir` < 0 is
+    /// up) and scrolls the view as far, so the caret keeps its place on
+    /// screen. On the first or last screen it goes to the start or end of the
+    /// document. Returns false before the first layout.
+    pub fn move_page(&mut self, dir: isize, extend: bool) -> bool {
+        let viewport = self.scroll.bounds();
+        let Some((caret, line_h)) = self.caret_position() else {
+            return false;
+        };
+        if viewport.size.height <= px(0.0) || dir == 0 {
+            return false;
+        }
+        let page = (viewport.size.height - line_h * 2.0).max(line_h);
+        let x = self.buffer.preferred_x().unwrap_or(caret.x);
+        let step = if dir < 0 { -page } else { page };
+        let cursor = self.buffer.cursor();
+        let mut target = self.byte_index_for_point(point(x, caret.y + line_h * 0.5 + step));
+        if target == cursor {
+            target = if dir < 0 {
+                0
+            } else {
+                self.buffer.as_str().len()
+            };
+        }
+        self.scroll_by(step);
+        self.buffer.set_preferred_x(Some(x));
+        self.buffer.move_to(target, extend);
+        true
+    }
+
+    /// Where Home or End goes first: the start or end of the wrapped row the
+    /// caret is on. `None` when that is where the caret already is (so the
+    /// key goes on to the edge of the whole line), or before layout.
+    pub fn visual_row_edge(&self, at_start: bool) -> Option<usize> {
+        let cursor = self.buffer.cursor();
+        let layouts = self.line_layouts.borrow();
+        let entry = layouts.get(self.line_index_for_byte(cursor))?;
+        if entry.is_empty {
+            return None;
+        }
+        let l = entry.layout.borrow();
+        let row = l.row_for_index(cursor.saturating_sub(entry.byte_start))?;
+        let range = l.segments[row].0.clone();
+        let local = if at_start {
+            range.start
+        } else if row + 1 == l.segments.len() {
+            range.end
+        } else {
+            // The end of a wrapped row is drawn at the start of the next, so
+            // stop before its last character (usually the space it broke at).
+            let row_text = &self.buffer.as_str()[entry.byte_start..entry.byte_start + range.end];
+            row_text
+                .char_indices()
+                .next_back()
+                .map_or(range.end, |(i, _)| i)
+                .max(range.start)
+        };
+        let target = entry.byte_start + local;
+        (target != cursor).then_some(target)
+    }
+
     /// Moves the caret vertically by one visual line (handling wrapped lines
     /// and crossing logical line boundaries while preserving `preferred_x`).
     pub fn move_vertical_visual(&mut self, dir: isize, extend: bool) {
@@ -822,7 +963,8 @@ impl MarkdownEditor {
     /// Markdown syntax character visible and editable. When `frontmatter_collapsed`
     /// is true and the document has a frontmatter block, the frontmatter lines fold
     /// into a compact interactive summary bar. With a `spell` checker,
-    /// misspelled words get a wavy underline.
+    /// misspelled words get a wavy underline. `drop_caret` marks where
+    /// dragged text would land.
     #[allow(clippy::too_many_arguments)]
     pub fn render_lines(
         &self,
@@ -832,6 +974,7 @@ impl MarkdownEditor {
         active_match: Option<usize>,
         frontmatter_collapsed: bool,
         spell: Option<&SpellChecker>,
+        drop_caret: Option<usize>,
         on_toggle_task: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
         on_toggle_frontmatter: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static + Clone,
     ) -> AnyElement {
@@ -1101,7 +1244,45 @@ impl MarkdownEditor {
                 .w(px(0.0))
                 .h(px(0.0)),
             )
+            .when_some(drop_caret, |d, byte| {
+                d.child(self.drop_caret_marker(byte, theme.sig))
+            })
             .into_any_element()
+    }
+
+    /// A caret two device pixels wide at `byte`, placed from the current
+    /// frame's line layout.
+    fn drop_caret_marker(&self, byte: usize, color: Hsla) -> impl IntoElement {
+        let layouts = Rc::clone(&self.line_layouts);
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let layouts = layouts.borrow();
+                let Some(entry) = layouts.iter().find(|e| {
+                    e.byte_start <= byte
+                        && byte <= e.byte_end
+                        && e.layout.borrow().bounds().size.height > px(0.0)
+                }) else {
+                    return;
+                };
+                let l = entry.layout.borrow();
+                let local = if entry.is_empty {
+                    0
+                } else {
+                    byte - entry.byte_start
+                };
+                let Some(pos) = l.position_for_index(local) else {
+                    return;
+                };
+                let mut bounds = caret_bounds(pos, l.line_height(), window.scale_factor());
+                bounds.size.width *= 2.0;
+                window.paint_quad(fill(bounds, color));
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0()
     }
 }
 
