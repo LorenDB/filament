@@ -3,8 +3,8 @@ use crate::tokens::{
     BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
 };
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Div, HitboxBehavior, Hsla, Pixels, Render,
-    SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, size,
+    AnyElement, AnyView, App, Bounds, Context, Div, HitboxBehavior, Hsla, PathBuilder, Pixels,
+    Render, SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 /// Line height of a button label. Leading elements (icons, the Braille spinner) use the
@@ -574,6 +574,48 @@ pub fn fl_divider_h(theme: &FilamentTheme) -> Div {
 
 pub fn fl_divider_v(theme: &FilamentTheme) -> Div {
     div().h_full().w(px(1.0)).bg(theme.line)
+}
+
+/// The glyph on a client-side title bar's maximize button: one square while the
+/// window is restored, and two overlapping squares (restore) while it is maximized.
+pub fn fl_window_maximize_glyph(is_maximized: bool, color: Hsla) -> AnyElement {
+    if !is_maximized {
+        return div()
+            .w(px(9.0))
+            .h(px(9.0))
+            .border_1()
+            .border_color(color)
+            .into_any_element();
+    }
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x0 = bounds.origin.x + px(1.0);
+            let y0 = bounds.origin.y + px(1.0);
+            let mut front = PathBuilder::stroke(px(1.0));
+            front.move_to(point(x0, y0 + px(2.5)));
+            front.line_to(point(x0 + px(7.0), y0 + px(2.5)));
+            front.line_to(point(x0 + px(7.0), y0 + px(9.5)));
+            front.line_to(point(x0, y0 + px(9.5)));
+            front.close();
+            if let Ok(p) = front.build() {
+                window.paint_path(p, color);
+            }
+
+            let mut back = PathBuilder::stroke(px(1.0));
+            back.move_to(point(x0 + px(2.5), y0 + px(2.5)));
+            back.line_to(point(x0 + px(2.5), y0));
+            back.line_to(point(x0 + px(9.5), y0));
+            back.line_to(point(x0 + px(9.5), y0 + px(7.0)));
+            back.line_to(point(x0 + px(7.0), y0 + px(7.0)));
+            if let Ok(p) = back.build() {
+                window.paint_path(p, color);
+            }
+        },
+    )
+    .w(px(12.0))
+    .h(px(12.0))
+    .into_any_element()
 }
 
 #[cfg(test)]

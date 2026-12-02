@@ -12,7 +12,7 @@ use filament_ui::{
     SelectUnit, StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT,
     canonical_key, clamp_zoom_percent, fl_button, fl_button_with_icon, fl_chip, fl_icon,
     fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square,
-    fl_tooltip, fl_yscroll_overlay, menu_first_selectable, menu_step,
+    fl_tooltip, fl_window_maximize_glyph, fl_yscroll_overlay, menu_first_selectable, menu_step,
 };
 use futures::StreamExt;
 use gpui::{
@@ -3217,57 +3217,52 @@ impl EditApp {
             );
 
         if is_csd {
-            right_cluster =
-                right_cluster
-                    .child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(theme.line))
-                    .child(
-                        div()
-                            .id("win-min")
-                            .w(px(36.0))
-                            .h(theme.sp(44.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.mute)
-                            .hover(|s| s.bg(theme.hover).text_color(theme.ink))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.minimize_window())
-                            .child(div().w(px(10.0)).h(px(1.5)).bg(theme.mute)),
-                    )
-                    .child(
-                        div()
-                            .id("win-max")
-                            .w(px(36.0))
-                            .h(theme.sp(44.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme.hover))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.zoom_window())
-                            .child(
-                                div().w(px(9.0)).h(px(9.0)).border_1().border_color(
-                                    if is_maximized { theme.sig } else { theme.mute },
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("win-close")
-                            .w(px(40.0))
-                            .h(theme.sp(44.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme.danger_fill))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.window_close_allowed(cx) {
-                                    window.remove_window();
-                                }
-                            }))
-                            .child(fl_icon(Icon::Close, 13.0, theme.mute)),
-                    );
+            right_cluster = right_cluster
+                .child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(theme.line))
+                .child(
+                    div()
+                        .id("win-min")
+                        .w(px(36.0))
+                        .h(theme.sp(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme.mute)
+                        .hover(|s| s.bg(theme.hover).text_color(theme.ink))
+                        .cursor_pointer()
+                        .on_click(|_, window, _| window.minimize_window())
+                        .child(div().w(px(10.0)).h(px(1.5)).bg(theme.mute)),
+                )
+                .child(
+                    div()
+                        .id("win-max")
+                        .w(px(36.0))
+                        .h(theme.sp(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme.hover))
+                        .cursor_pointer()
+                        .on_click(|_, window, _| window.zoom_window())
+                        .child(fl_window_maximize_glyph(is_maximized, theme.mute)),
+                )
+                .child(
+                    div()
+                        .id("win-close")
+                        .w(px(40.0))
+                        .h(theme.sp(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme.danger_fill))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.window_close_allowed(cx) {
+                                window.remove_window();
+                            }
+                        }))
+                        .child(fl_icon(Icon::Close, 13.0, theme.mute)),
+                );
         }
 
         div()

@@ -36,8 +36,8 @@ use filament_ui::{
     fl_button, fl_button_with_icon, fl_chip, fl_divider_h, fl_icon,
     fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped,
     fl_icon_button_untipped_hover, fl_kbd, fl_notice, fl_panel, fl_scrollbar, fl_spinner,
-    fl_square_button, fl_status_square, fl_tooltip, fl_yscroll, fl_yscroll_max,
-    fl_yscroll_overlay, sticky_header_translate,
+    fl_square_button, fl_status_square, fl_tooltip, fl_window_maximize_glyph, fl_yscroll,
+    fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Decorations,
@@ -6632,44 +6632,7 @@ impl MailApp {
             .on_click(|_, window, _| window.minimize_window())
             .child(div().w(px(10.0)).h(px(1.0)).bg(line_col));
 
-        let max_icon: AnyElement = if is_maximized {
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let x0 = bounds.origin.x + px(1.0);
-                    let y0 = bounds.origin.y + px(1.0);
-                    let mut front = PathBuilder::stroke(px(1.0));
-                    front.move_to(point(x0, y0 + px(2.5)));
-                    front.line_to(point(x0 + px(7.0), y0 + px(2.5)));
-                    front.line_to(point(x0 + px(7.0), y0 + px(9.5)));
-                    front.line_to(point(x0, y0 + px(9.5)));
-                    front.close();
-                    if let Ok(p) = front.build() {
-                        window.paint_path(p, line_col);
-                    }
-
-                    let mut back = PathBuilder::stroke(px(1.0));
-                    back.move_to(point(x0 + px(2.5), y0 + px(2.5)));
-                    back.line_to(point(x0 + px(2.5), y0));
-                    back.line_to(point(x0 + px(9.5), y0));
-                    back.line_to(point(x0 + px(9.5), y0 + px(7.0)));
-                    back.line_to(point(x0 + px(7.0), y0 + px(7.0)));
-                    if let Ok(p) = back.build() {
-                        window.paint_path(p, line_col);
-                    }
-                },
-            )
-            .w(px(12.0))
-            .h(px(12.0))
-            .into_any_element()
-        } else {
-            div()
-                .w(px(9.0))
-                .h(px(9.0))
-                .border_1()
-                .border_color(line_col)
-                .into_any_element()
-        };
+        let max_icon = fl_window_maximize_glyph(is_maximized, line_col);
 
         let max_btn = div()
             .id("win-max")

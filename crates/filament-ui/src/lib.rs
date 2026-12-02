@@ -16,7 +16,7 @@ pub use components::{
     fl_button_with_icon, fl_button_with_leading, fl_chip, fl_divider_h, fl_divider_v,
     fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped, fl_icon_button_untipped_hover,
     fl_kbd, fl_notice, fl_panel, fl_spinner, fl_square_button, fl_status_square, fl_tooltip,
-    with_crop_brackets,
+    fl_window_maximize_glyph, with_crop_brackets,
 };
 pub use fonts::{BUNDLED_FONTS, register_bundled_fonts};
 pub use icons::{ICON_SIZE, Icon, fl_icon};
