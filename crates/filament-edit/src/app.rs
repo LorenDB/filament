@@ -23,9 +23,9 @@ use gpui::{
     point, prelude::*, px, size,
 };
 use md_core::{
-    EditorConfig, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN, default_hugo_frontmatter,
-    detect_hugo_site, find_matches, indent_selection, line_col_at, serialize_frontmatter,
-    smart_enter, spell::save_personal_word, toggle_checkbox, toggle_heading,
+    EditorConfig, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
+    default_hugo_frontmatter, detect_hugo_site, find_matches, indent_selection, line_col_at,
+    serialize_frontmatter, smart_enter, spell::save_personal_word, toggle_checkbox, toggle_heading,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -34,6 +34,12 @@ use std::time::{Duration, Instant};
 
 pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 440.0);
 const RESIZE_INSET: f32 = 8.0;
+
+/// The current local time as Hugo writes it: RFC 3339 to the second with the
+/// UTC offset, e.g. `2026-12-02T09:30:00-05:00`.
+fn hugo_now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
 
 pub fn csd_edge_insets(
     decorations: Decorations,
@@ -787,7 +793,7 @@ impl EditApp {
         let mut next: Vec<(String, TextBuffer)> = Vec::with_capacity(fm.fields.len());
         for (i, field) in fm.fields.iter().enumerate() {
             let desired = match &field.value {
-                FrontmatterValue::Text(s) => s.clone(),
+                FrontmatterValue::Text(s) | FrontmatterValue::Date(s) => s.clone(),
                 FrontmatterValue::List(items) => items.join(", "),
                 FrontmatterValue::Bool(b) => b.to_string(),
             };
@@ -818,33 +824,10 @@ impl EditApp {
         self.fm_buffers = next;
     }
 
-    /// Writes a modified field from the right-sidebar pane back into the
-    /// document's frontmatter as an undoable edit.
-    fn commit_fm_field(&mut self, field_idx: usize, cx: &mut Context<Self>) {
-        let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
-            return;
-        };
-        let Some(field) = fm.fields.get_mut(field_idx) else {
-            return;
-        };
-        let Some((_, buf)) = self.fm_buffers.get(field_idx) else {
-            return;
-        };
-        let raw = buf.as_str();
-        match &mut field.value {
-            FrontmatterValue::Text(s) => *s = raw.to_string(),
-            FrontmatterValue::List(items) => {
-                *items = raw
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-            FrontmatterValue::Bool(b) => {
-                *b = raw.trim().eq_ignore_ascii_case("true");
-            }
-        }
-        let serialized = serialize_frontmatter(&fm);
+    /// Replaces the document's frontmatter block with `fm`, serialized, as an
+    /// undoable edit. The caller reanalyzes the document.
+    fn write_frontmatter(&mut self, fm: &FrontmatterBlock) {
+        let serialized = serialize_frontmatter(fm);
         let old_range = fm.byte_range.clone();
         let delta = serialized.len() as isize - old_range.len() as isize;
         let old_cursor = self.doc.editor.buffer.cursor();
@@ -859,6 +842,35 @@ impl EditApp {
             new_cursor,
             new_cursor,
         );
+    }
+
+    /// Writes a modified field from the right-sidebar pane back into the
+    /// document's frontmatter as an undoable edit.
+    fn commit_fm_field(&mut self, field_idx: usize, cx: &mut Context<Self>) {
+        let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
+            return;
+        };
+        let Some(field) = fm.fields.get_mut(field_idx) else {
+            return;
+        };
+        let Some((_, buf)) = self.fm_buffers.get(field_idx) else {
+            return;
+        };
+        let raw = buf.as_str();
+        match &mut field.value {
+            FrontmatterValue::Text(s) | FrontmatterValue::Date(s) => *s = raw.to_string(),
+            FrontmatterValue::List(items) => {
+                *items = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            FrontmatterValue::Bool(b) => {
+                *b = raw.trim().eq_ignore_ascii_case("true");
+            }
+        }
+        self.write_frontmatter(&fm);
         self.doc.editor.reanalyze();
         if self.find_open {
             self.recompute_find_matches();
@@ -878,21 +890,23 @@ impl EditApp {
         } else {
             return;
         }
-        let serialized = serialize_frontmatter(&fm);
-        let old_range = fm.byte_range.clone();
-        let delta = serialized.len() as isize - old_range.len() as isize;
-        let old_cursor = self.doc.editor.buffer.cursor();
-        let new_cursor = if old_cursor > old_range.end {
-            (old_cursor as isize + delta).max(0) as usize
-        } else {
-            old_cursor.min(serialized.len())
+        self.write_frontmatter(&fm);
+        self.after_editor_edit(cx);
+    }
+
+    /// Sets a date field to the current local datetime.
+    fn set_fm_date_now(&mut self, field_idx: usize, cx: &mut Context<Self>) {
+        let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
+            return;
         };
-        self.doc.editor.buffer.replace_range_undoable(
-            old_range,
-            &serialized,
-            new_cursor,
-            new_cursor,
-        );
+        let Some(field) = fm.fields.get_mut(field_idx) else {
+            return;
+        };
+        if !matches!(field.value, FrontmatterValue::Date(_)) {
+            return;
+        }
+        field.value = FrontmatterValue::Date(hugo_now());
+        self.write_frontmatter(&fm);
         self.after_editor_edit(cx);
     }
 
@@ -901,21 +915,7 @@ impl EditApp {
             return;
         };
         fm.set_field(key, value);
-        let serialized = serialize_frontmatter(&fm);
-        let old_range = fm.byte_range.clone();
-        let delta = serialized.len() as isize - old_range.len() as isize;
-        let old_cursor = self.doc.editor.buffer.cursor();
-        let new_cursor = if old_cursor > old_range.end {
-            (old_cursor as isize + delta).max(0) as usize
-        } else {
-            old_cursor.min(serialized.len())
-        };
-        self.doc.editor.buffer.replace_range_undoable(
-            old_range,
-            &serialized,
-            new_cursor,
-            new_cursor,
-        );
+        self.write_frontmatter(&fm);
         self.after_editor_edit(cx);
     }
 
@@ -931,7 +931,7 @@ impl EditApp {
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled")
             .replace('-', " ");
-        let template = default_hugo_frontmatter(&title);
+        let template = default_hugo_frontmatter(&title, &hugo_now());
         let new_cursor = self.doc.editor.buffer.cursor() + template.len();
         self.doc
             .editor
@@ -4036,6 +4036,28 @@ impl EditApp {
             .into_any_element()
     }
 
+    /// The bordered one-line input box for frontmatter field `idx`.
+    fn fm_field_input(
+        &self,
+        idx: usize,
+        buf: &TextBuffer,
+        placeholder: &str,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let input = ActiveInput::FrontmatterField(idx);
+        let is_focused = self.active_input == input;
+        div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(theme.bg)
+            .border_1()
+            .border_color(if is_focused { theme.sig } else { theme.line })
+            .cursor(CursorStyle::IBeam)
+            .map(|d| self.field_mouse_handlers(d, input, cx))
+            .child(buf.render_content(placeholder, is_focused, false, false, 12.5, 18.0, theme))
+    }
+
     fn render_frontmatter_pane(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
         let mut body = div()
             .id("fm-scroll")
@@ -4190,28 +4212,38 @@ impl EditApp {
                         if let Some((_, buf)) = self.fm_buffers.get(idx) {
                             body = body.child(
                                 div().flex().flex_col().gap(px(4.0)).child(label).child(
+                                    self.fm_field_input(idx, buf, "empty", theme, cx).w_full(),
+                                ),
+                            );
+                        }
+                    }
+                    FrontmatterValue::Date(_) => {
+                        if let Some((_, buf)) = self.fm_buffers.get(idx) {
+                            let now_button = fl_button(
+                                ("fm-date-now", idx),
+                                "Now",
+                                None,
+                                ButtonVariant::Secondary,
+                                theme,
+                            )
+                            .tooltip(fl_tooltip("Set to the current date and time", None, theme))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.set_fm_date_now(idx, cx);
+                                },
+                            ));
+                            body = body.child(
+                                div().flex().flex_col().gap(px(4.0)).child(label).child(
                                     div()
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .bg(theme.bg)
-                                        .border_1()
-                                        .border_color(if is_focused {
-                                            theme.sig
-                                        } else {
-                                            theme.line
-                                        })
-                                        .cursor(CursorStyle::IBeam)
-                                        .map(|d| {
-                                            self.field_mouse_handlers(
-                                                d,
-                                                ActiveInput::FrontmatterField(idx),
-                                                cx,
-                                            )
-                                        })
-                                        .child(buf.render_content(
-                                            "empty", is_focused, false, false, 12.5, 18.0, theme,
-                                        )),
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .child(
+                                            self.fm_field_input(idx, buf, "YYYY-MM-DD", theme, cx)
+                                                .flex_1()
+                                                .min_w_0(),
+                                        )
+                                        .child(now_button),
                                 ),
                             );
                         }
@@ -4229,34 +4261,14 @@ impl EditApp {
                                     .gap(px(4.0))
                                     .child(label)
                                     .child(
-                                        div()
-                                            .w_full()
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .bg(theme.bg)
-                                            .border_1()
-                                            .border_color(if is_focused {
-                                                theme.sig
-                                            } else {
-                                                theme.line
-                                            })
-                                            .cursor(CursorStyle::IBeam)
-                                            .map(|d| {
-                                                self.field_mouse_handlers(
-                                                    d,
-                                                    ActiveInput::FrontmatterField(idx),
-                                                    cx,
-                                                )
-                                            })
-                                            .child(buf.render_content(
-                                                "comma, separated",
-                                                is_focused,
-                                                false,
-                                                false,
-                                                12.5,
-                                                18.0,
-                                                theme,
-                                            )),
+                                        self.fm_field_input(
+                                            idx,
+                                            buf,
+                                            "comma, separated",
+                                            theme,
+                                            cx,
+                                        )
+                                        .w_full(),
                                     )
                                     .when(!items.is_empty(), |d| d.child(chips)),
                             );
@@ -4266,7 +4278,9 @@ impl EditApp {
             }
 
             // Quick-add buttons for common Hugo fields not yet present
-            let suggestions: [(&'static str, FrontmatterValue); 5] = [
+            // A date suggestion gets the current datetime when it is added.
+            let suggestions: [(&'static str, FrontmatterValue); 6] = [
+                ("date", FrontmatterValue::Date(String::new())),
                 ("description", FrontmatterValue::Text(String::new())),
                 ("tags", FrontmatterValue::List(Vec::new())),
                 ("categories", FrontmatterValue::List(Vec::new())),
@@ -4294,7 +4308,11 @@ impl EditApp {
                             .cursor_pointer()
                             .hover(|s| s.border_color(theme.sig).text_color(theme.ink))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_fm_field(k, v.clone(), cx);
+                                let value = match v {
+                                    FrontmatterValue::Date(_) => FrontmatterValue::Date(hugo_now()),
+                                    _ => v.clone(),
+                                };
+                                this.add_fm_field(k, value, cx);
                             }))
                             .child(format!("+ {k}")),
                     );

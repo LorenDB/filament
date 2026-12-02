@@ -27,6 +27,28 @@ pub enum FrontmatterValue {
     Text(String),
     Bool(bool),
     List(Vec<String>),
+    /// A date or datetime, kept as written (e.g. `2026-12-01` or
+    /// `2026-12-01T09:30:00-05:00`). Native TOML datetimes and string values of
+    /// Hugo's date keys (see [`is_hugo_date_key`]) parse as this.
+    Date(String),
+}
+
+/// Front matter keys Hugo reads as dates (it matches keys case-insensitively).
+const HUGO_DATE_KEYS: &[&str] = &[
+    "date",
+    "lastmod",
+    "modified",
+    "publishdate",
+    "pubdate",
+    "published",
+    "expirydate",
+    "unpublishdate",
+];
+
+/// Whether Hugo treats front matter `key` as a date (`date`, `lastmod`,
+/// `publishDate`, `expiryDate`, or one of their aliases).
+pub fn is_hugo_date_key(key: &str) -> bool {
+    HUGO_DATE_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,10 +109,11 @@ pub fn parse_frontmatter(text: &str) -> Option<FrontmatterBlock> {
 
         if line == delim {
             let body = &text[body_start..line_start];
-            let fields = match format {
+            let mut fields = match format {
                 FrontmatterFormat::Toml => parse_toml_fields(body),
                 FrontmatterFormat::Yaml => parse_yaml_fields(body),
             };
+            recognize_date_fields(&mut fields);
             return Some(FrontmatterBlock {
                 format,
                 byte_range: 0..line_end,
@@ -164,7 +187,7 @@ fn toml_value_to_fm(val: &toml::Value) -> FrontmatterValue {
     match val {
         toml::Value::Boolean(b) => FrontmatterValue::Bool(*b),
         toml::Value::String(s) => FrontmatterValue::Text(s.clone()),
-        toml::Value::Datetime(dt) => FrontmatterValue::Text(dt.to_string()),
+        toml::Value::Datetime(dt) => FrontmatterValue::Date(dt.to_string()),
         toml::Value::Integer(i) => FrontmatterValue::Text(i.to_string()),
         toml::Value::Float(f) => FrontmatterValue::Text(f.to_string()),
         toml::Value::Array(arr) => {
@@ -178,6 +201,18 @@ fn toml_value_to_fm(val: &toml::Value) -> FrontmatterValue {
             FrontmatterValue::List(items)
         }
         other => FrontmatterValue::Text(other.to_string()),
+    }
+}
+
+/// Hugo's date keys hold strings in YAML (and in TOML when quoted, as Hugo's
+/// default archetype writes them); treat those as dates too.
+fn recognize_date_fields(fields: &mut [FrontmatterField]) {
+    for field in fields {
+        if let FrontmatterValue::Text(s) = &mut field.value
+            && is_hugo_date_key(&field.key)
+        {
+            field.value = FrontmatterValue::Date(std::mem::take(s));
+        }
     }
 }
 
@@ -288,9 +323,14 @@ pub fn serialize_frontmatter(block: &FrontmatterBlock) -> String {
                         if field.key == "weight" && s.parse::<i64>().is_ok() {
                             out.push_str(s);
                         } else {
-                            out.push('"');
-                            out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
-                            out.push('"');
+                            push_quoted(&mut out, s);
+                        }
+                    }
+                    FrontmatterValue::Date(s) => {
+                        if is_plain_datetime(s) {
+                            out.push_str(s);
+                        } else {
+                            push_quoted(&mut out, s);
                         }
                     }
                     FrontmatterValue::List(items) => {
@@ -299,9 +339,7 @@ pub fn serialize_frontmatter(block: &FrontmatterBlock) -> String {
                             if i > 0 {
                                 out.push_str(", ");
                             }
-                            out.push('"');
-                            out.push_str(&item.replace('\\', "\\\\").replace('"', "\\\""));
-                            out.push('"');
+                            push_quoted(&mut out, item);
                         }
                         out.push(']');
                     }
@@ -313,13 +351,12 @@ pub fn serialize_frontmatter(block: &FrontmatterBlock) -> String {
                 out.push_str(": ");
                 match &field.value {
                     FrontmatterValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-                    FrontmatterValue::Text(s) => {
-                        if needs_yaml_quotes(s) {
-                            out.push('"');
-                            out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
-                            out.push('"');
-                        } else {
+                    FrontmatterValue::Text(s) => push_yaml_scalar(&mut out, s),
+                    FrontmatterValue::Date(s) => {
+                        if is_plain_datetime(s) {
                             out.push_str(s);
+                        } else {
+                            push_yaml_scalar(&mut out, s);
                         }
                     }
                     FrontmatterValue::List(items) => {
@@ -328,13 +365,7 @@ pub fn serialize_frontmatter(block: &FrontmatterBlock) -> String {
                             if i > 0 {
                                 out.push_str(", ");
                             }
-                            if needs_yaml_quotes(item) {
-                                out.push('"');
-                                out.push_str(&item.replace('\\', "\\\\").replace('"', "\\\""));
-                                out.push('"');
-                            } else {
-                                out.push_str(item);
-                            }
+                            push_yaml_scalar(&mut out, item);
                         }
                         out.push(']');
                     }
@@ -346,6 +377,28 @@ pub fn serialize_frontmatter(block: &FrontmatterBlock) -> String {
 
     out.push_str(delim);
     out
+}
+
+/// Appends `s` as a double-quoted string, valid in both TOML and YAML.
+fn push_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
+    out.push('"');
+}
+
+fn push_yaml_scalar(out: &mut String, s: &str) {
+    if needs_yaml_quotes(s) {
+        push_quoted(out, s);
+    } else {
+        out.push_str(s);
+    }
+}
+
+/// Whether `s` is an RFC 3339 date or datetime that can be written unquoted,
+/// making it a native datetime in TOML and a timestamp in YAML.
+fn is_plain_datetime(s: &str) -> bool {
+    s.parse::<toml::value::Datetime>()
+        .is_ok_and(|dt| dt.date.is_some())
 }
 
 fn needs_yaml_quotes(s: &str) -> bool {
@@ -361,7 +414,8 @@ fn needs_yaml_quotes(s: &str) -> bool {
 }
 
 /// Default Hugo TOML frontmatter template when adding frontmatter to a file.
-pub fn default_hugo_frontmatter(title: &str) -> String {
+/// `date` is written as the post's `date` (normally the current datetime).
+pub fn default_hugo_frontmatter(title: &str, date: &str) -> String {
     let block = FrontmatterBlock {
         format: FrontmatterFormat::Toml,
         byte_range: 0..0,
@@ -373,7 +427,7 @@ pub fn default_hugo_frontmatter(title: &str) -> String {
             },
             FrontmatterField {
                 key: "date".into(),
-                value: FrontmatterValue::Text("2026-12-01".into()),
+                value: FrontmatterValue::Date(date.to_string()),
             },
             FrontmatterField {
                 key: "draft".into(),
@@ -437,6 +491,100 @@ mod tests {
                 "markdown".into(),
                 "hugo".into()
             ]))
+        );
+    }
+
+    fn value<'a>(fm: &'a FrontmatterBlock, key: &str) -> Option<&'a FrontmatterValue> {
+        fm.get(key).map(|f| &f.value)
+    }
+
+    #[test]
+    fn toml_dates_parse_as_dates_and_stay_native() {
+        let doc =
+            "+++\ntitle = \"Hi\"\ndate = 2026-12-01\nlastmod = 2026-12-02T09:30:00-05:00\n+++\n";
+        let fm = parse_frontmatter(doc).unwrap();
+        assert_eq!(
+            value(&fm, "date"),
+            Some(&FrontmatterValue::Date("2026-12-01".into()))
+        );
+        assert_eq!(
+            value(&fm, "lastmod"),
+            Some(&FrontmatterValue::Date("2026-12-02T09:30:00-05:00".into()))
+        );
+
+        let serialized = serialize_frontmatter(&fm);
+        assert!(serialized.contains("\ndate = 2026-12-01\n"), "{serialized}");
+        assert!(
+            serialized.contains("\nlastmod = 2026-12-02T09:30:00-05:00\n"),
+            "{serialized}"
+        );
+        let reparsed = parse_frontmatter(&format!("{serialized}\n")).unwrap();
+        assert_eq!(reparsed.fields, fm.fields);
+    }
+
+    #[test]
+    fn quoted_hugo_date_keys_parse_as_dates() {
+        // Hugo's default archetype writes `date = '{{ .Date }}'`, a string.
+        let doc = "+++\ndate = '2026-12-01T10:00:00Z'\npublishDate = \"\"\nsubtitle = \"2026-12-01\"\n+++\n";
+        let fm = parse_frontmatter(doc).unwrap();
+        assert_eq!(
+            value(&fm, "date"),
+            Some(&FrontmatterValue::Date("2026-12-01T10:00:00Z".into()))
+        );
+        assert_eq!(
+            value(&fm, "publishDate"),
+            Some(&FrontmatterValue::Date(String::new()))
+        );
+        // Only Hugo's date keys are dates when they hold a string.
+        assert_eq!(
+            value(&fm, "subtitle"),
+            Some(&FrontmatterValue::Text("2026-12-01".into()))
+        );
+
+        // An empty or unparseable date is written quoted, so the TOML stays valid.
+        let serialized = serialize_frontmatter(&fm);
+        assert!(
+            serialized.contains("\npublishDate = \"\"\n"),
+            "{serialized}"
+        );
+        assert!(
+            toml::from_str::<toml::Table>(serialized.trim_matches(|c| c == '+' || c == '\n'))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn yaml_dates_parse_as_dates_and_serialize_unquoted() {
+        let doc =
+            "---\ntitle: Post\ndate: 2026-12-02T09:30:00-05:00\nexpiryDate: \"2027-01-01\"\n---\n";
+        let fm = parse_frontmatter(doc).unwrap();
+        assert_eq!(
+            value(&fm, "date"),
+            Some(&FrontmatterValue::Date("2026-12-02T09:30:00-05:00".into()))
+        );
+        assert_eq!(
+            value(&fm, "expiryDate"),
+            Some(&FrontmatterValue::Date("2027-01-01".into()))
+        );
+
+        let serialized = serialize_frontmatter(&fm);
+        assert!(
+            serialized.contains("\ndate: 2026-12-02T09:30:00-05:00\n"),
+            "{serialized}"
+        );
+        assert!(
+            serialized.contains("\nexpiryDate: 2027-01-01\n"),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn default_frontmatter_uses_the_given_date() {
+        let text = default_hugo_frontmatter("Hello", "2026-12-02T09:30:00-05:00");
+        let fm = parse_frontmatter(&text).unwrap();
+        assert_eq!(
+            value(&fm, "date"),
+            Some(&FrontmatterValue::Date("2026-12-02T09:30:00-05:00".into()))
         );
     }
 }

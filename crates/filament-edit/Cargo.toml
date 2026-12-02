@@ -12,3 +12,4 @@ anyhow.workspace = true
 rfd.workspace = true
 futures = "0.3"
 notify = "8.2"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
