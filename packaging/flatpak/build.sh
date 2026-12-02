@@ -53,22 +53,34 @@ tar -C "$root" \
   --exclude ./packaging/flatpak/cargo-sources.json \
   -cf - . | tar -C "$stage" -xf -
 
-# GitHub Actions has no per-user Flatpak session. FLATPAK_SYSTEM=1 uses the
-# system installation, which `sudo flatpak install` populates on the runner.
-# That mode needs flatpak-builder on PATH. Locally, leave it unset.
+# FLATPAK_CACHE_DIR=<dir> keeps compiler output in <dir> between builds:
+# flatpak-builder --ccache mounts it at /run/ccache, where the manifests put
+# Cargo's target directory, so the next build only recompiles what changed.
+# CI saves and restores it. Cargo judges path crates by modification time, so
+# it is only correct when unchanged files keep their dates (see date-sources.sh).
+#
+# FLATPAK_INSTALL_DEPS=0 builds with the SDK already installed instead of
+# installing or updating it from Flathub first. CI installs it itself.
 args=(
+  --user
   --force-clean
   --keep-build-dirs
   --disable-rofiles-fuse
-  --install-deps-from=flathub
 )
-if [[ ${FLATPAK_SYSTEM:-} == 1 ]]; then
-  if ! command -v flatpak-builder >/dev/null 2>&1; then
-    echo "FLATPAK_SYSTEM=1 needs flatpak-builder on PATH." >&2
-    exit 1
-  fi
-else
-  args+=(--user)
+if [[ ${FLATPAK_INSTALL_DEPS:-1} != 0 ]]; then
+  args+=(--install-deps-from=flathub)
+fi
+# flatpak-builder sets SOURCE_DATE_EPOCH to the manifest's modification time
+# unless told otherwise. Build scripts that compile C rerun when it changes,
+# taking everything that depends on them along, so CI pins it.
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  args+=(--override-source-date-epoch="$SOURCE_DATE_EPOCH")
+fi
+cache_dir=${FLATPAK_CACHE_DIR:-}
+if [[ -n $cache_dir ]]; then
+  mkdir -p "$cache_dir"
+  cache_dir=$(cd "$cache_dir" && pwd)
+  args+=(--ccache)
 fi
 if [[ $install_app -eq 1 ]]; then
   args+=(--install)
@@ -76,10 +88,17 @@ fi
 args+=("$here/_build/$app" "$here/$app_id.yml")
 
 if command -v flatpak-builder >/dev/null 2>&1; then
+  if [[ -n $cache_dir ]]; then
+    export CCACHE_DIR=$cache_dir
+  fi
   flatpak-builder "${args[@]}"
 else
   # The app's wrapper points flatpak-builder at the host flatpak and the
   # host user repository. Overriding --command skips that and cannot see
   # the flathub remote.
-  flatpak run --filesystem="$root" org.flatpak.Builder "${args[@]}"
+  run_args=(--filesystem="$root")
+  if [[ -n $cache_dir ]]; then
+    run_args+=(--filesystem="$cache_dir" --env=CCACHE_DIR="$cache_dir")
+  fi
+  flatpak run "${run_args[@]}" org.flatpak.Builder "${args[@]}"
 fi

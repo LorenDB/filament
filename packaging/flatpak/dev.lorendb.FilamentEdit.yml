@@ -31,10 +31,13 @@ modules:
   - name: filamentedit
     buildsystem: simple
     build-commands:
+      # build.sh with FLATPAK_CACHE_DIR mounts a cache folder at /run/ccache.
+      # Cargo's output kept there is reused by the next build.
+      - if [ "$CCACHE_DIR" = /run/ccache ]; then mkdir -p /run/ccache/cargo-target && ln -s /run/ccache/cargo-target target; fi
       - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
       - cargo --offline build --release --locked -p filament-edit
-      - strip --strip-unneeded target/release/filament-edit
       - install -Dm755 target/release/filament-edit ${FLATPAK_DEST}/bin/filament-edit
+      - strip --strip-unneeded ${FLATPAK_DEST}/bin/filament-edit
       - install -Dm644 assets/dev.lorendb.FilamentEdit.desktop ${FLATPAK_DEST}/share/applications/dev.lorendb.FilamentEdit.desktop
       - install -Dm644 assets/dev.lorendb.FilamentEdit.metainfo.xml ${FLATPAK_DEST}/share/metainfo/dev.lorendb.FilamentEdit.metainfo.xml
       - install -Dm644 assets/icons/filamentedit.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/dev.lorendb.FilamentEdit.svg

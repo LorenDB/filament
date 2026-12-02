@@ -39,17 +39,34 @@ flatpak run dev.lorendb.FilamentMCP
 
 `build.sh` copies the source into `packaging/flatpak/stage` (gitignored) without `target/`, `.git`, or `android/`, then runs `flatpak-builder` into `packaging/flatpak/_build/<app>`. There is no network during the build. Dependencies come from `cargo-sources.json`, which covers the whole workspace's `Cargo.lock`, so every app shares it.
 
+Each build compiles every dependency from scratch. To keep Cargo's output between builds, name a folder for it:
+
+```bash
+FLATPAK_CACHE_DIR=~/.cache/filament-flatpak/mail packaging/flatpak/build.sh mail
+```
+
+`build.sh` then runs `flatpak-builder --ccache`, which mounts that folder at `/run/ccache` in the build sandbox, and the manifests link `target` into it. Cargo decides what to rebuild from file modification times, so this is only correct while unchanged files keep their dates, as they do in a working tree. `FLATPAK_INSTALL_DEPS=0` skips installing or updating the SDK from Flathub before building. `build.sh` passes `SOURCE_DATE_EPOCH` on to flatpak-builder. Without it, flatpak-builder uses the manifest's modification time, and every crate that compiles C, and everything above it, rebuilds when that changes.
+
 ## Rolling releases (GitHub Pages OSTree repo)
 
 `.github/workflows/flatpak.yml` publishes one OSTree repository holding every app, at `https://lorendb.github.io/filament/repo/`. GitHub Pages serves it (deployed with `actions/deploy-pages`, so no binary blobs are committed to git). Each app gets a `.flatpakref` beside it, and `filament.flatpakrepo` adds the whole repository as a remote.
 
 On every push to `master`:
 
-1. The `build` job builds each app in parallel inside `org.freedesktop.Sdk//26.08` (`FLATPAK_SYSTEM=1 packaging/flatpak/build.sh <app>`).
+1. The `build` job builds each app in parallel inside `org.freedesktop.Sdk//26.08` (`packaging/flatpak/build.sh <app>`). The SDK and each app's compiler output come from the Actions cache (see below).
 2. The `repo` job runs `packaging/flatpak/make-repo.sh`. It mirrors the apps already published on GitHub Pages, so `flatpak update` gets static deltas and an app whose build failed keeps its last published build. It then exports and GPG-signs the new builds, prunes older history (`--prune-depth=2`), and writes a `.flatpakref` per app, `filament.flatpakrepo`, and `index.html` from what the repository now holds.
 3. `deploy-pages` publishes `packaging/flatpak/_site/` to GitHub Pages.
 
 A newer push cancels a run that is still building. Installed apps follow `master`: `flatpak update` always installs the latest published build.
+
+### Build caches
+
+Without caches an app takes 10–15 minutes to build: about 8 compiling, and the rest installing Flatpak from Ubuntu's mirror and the SDK from Flathub. Two caches cut that down:
+
+- **The SDK.** It goes in the runner's user installation (`~/.local/share/flatpak`), which is cached under a key naming the installed commits. Each run asks Flathub only for updates; when Flathub is unreachable, the build uses the cached SDK. The Mail job saves a new cache after an update.
+- **Compiler output.** Each app's `FLATPAK_CACHE_DIR` holds Cargo's target directory and ccache's objects, keyed by the SDK and the commit, so a push only recompiles the crates it changed. A fresh checkout dates every file now, which would make Cargo rebuild every workspace and patched crate. `date-sources.sh` therefore dates every file 2000-01-01 and the files changed since the cached build's commit (`source-rev` in the cache) now. CI also pins `SOURCE_DATE_EPOCH`. When the SDK changes, the compiler cache starts over.
+
+To force a clean build, delete the caches under **Actions → Caches**.
 
 Pushing a tag `vX.Y.Z` that matches the `version` in the root `Cargo.toml` does the same, and the `release` job also creates (or updates) the GitHub Release for that tag with every `.flatpakref` attached. Tags are occasional markers; they publish to the same repository and branch as `master`.
 
