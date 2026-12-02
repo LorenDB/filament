@@ -4,7 +4,7 @@ import android.view.Surface
 
 object NativeBridge {
     init {
-        System.loadLibrary("filament_app")
+        System.loadLibrary("filament_mail")
     }
 
     external fun nativeInit(activity: MainActivity, demoMode: Boolean, darkMode: Boolean)

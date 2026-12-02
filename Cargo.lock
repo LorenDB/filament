@@ -2147,7 +2147,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "filament-app"
+name = "filament-edit"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "filament-ui",
+ "futures",
+ "gpui",
+ "md-core",
+ "notify",
+ "rfd",
+]
+
+[[package]]
+name = "filament-mail"
 version = "0.2.0"
 dependencies = [
  "android_logger",
@@ -2176,20 +2190,6 @@ dependencies = [
  "smallvec",
  "ureq",
  "zbus",
-]
-
-[[package]]
-name = "filament-edit"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "chrono",
- "filament-ui",
- "futures",
- "gpui",
- "md-core",
- "notify",
- "rfd",
 ]
 
 [[package]]

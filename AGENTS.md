@@ -6,14 +6,14 @@ Filament Mail is a keyboard-first Linux email client (Rust 1.98+, edition 2024) 
 
 - `crates/mail-core` — UI-free protocol and storage layer: IMAP/SMTP, OAuth, MIME parsing, SQLite cache, sync state, bug-report bundles. Most tests live here.
 - `crates/filament-ui` — GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, Braille field. No mail logic.
-- `crates/filament-app` — the desktop binary. `app.rs` holds most app state and rendering; `app/{shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
-- `crates/filament-mcp` — read-only MCP server over the cache. It never migrates or writes.
+- `apps/filament-mail` — the desktop binary. `app.rs` holds most app state and rendering; `app/{shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
+- `apps/filament-mcp` — read-only MCP server over the cache. It never migrates or writes.
 
 Keep `mail-core` free of GPUI and `filament-ui` free of mail logic.
 
 ## Build and run
 
-- `cargo run --release -p filament-app -- --demo` — sample inbox; no account or network needed. Use this for UI work.
+- `cargo run --release -p filament-mail -- --demo` — sample inbox; no account or network needed. Use this for UI work.
 - `cargo build --release -p filament-mcp` — then run `target/release/filament-mcp --offline ...` (flags in `README.md`).
 - Native build dependencies and distro package lists are in `README.md`.
 - Dev builds intentionally optimize all dependencies (and `filament-ui`) at `opt-level = 3`; keep those profile overrides. First/clean builds are slow, so avoid `cargo clean`.
@@ -22,7 +22,7 @@ Keep `mail-core` free of GPUI and `filament-ui` free of mail logic.
 
 - `cargo test --workspace` — headless and fast; tests use temp dirs and loopback sockets, with no external network or keyring access.
 - `cargo test -p mail-core <filter>` — run one test.
-- `cargo test -p filament-app html_view::bench -- --ignored --nocapture` — HTML renderer benchmark.
+- `cargo test -p filament-mail html_view::bench -- --ignored --nocapture` — HTML renderer benchmark.
 - `cargo clippy --workspace --all-targets` passes with pre-existing warnings; don't chase unrelated ones.
 - There is no test/lint CI, only the release workflow. `cargo fmt` is not enforced and would reformat much of the tree; format only code you touch.
 

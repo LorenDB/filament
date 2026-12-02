@@ -35,7 +35,7 @@ fn portal_request(auto_start: bool) -> Result<(), String> {
         Background::request()
             .reason(REASON)
             .auto_start(auto_start)
-            .command(&["filament-app"])
+            .command(&["filament-mail"])
             .dbus_activatable(false)
             .send()
             .await?
@@ -116,12 +116,12 @@ mod tests {
 
     #[test]
     fn exec_paths_are_quoted_when_needed() {
-        assert_eq!(exec_arg("/usr/bin/filament-app"), "/usr/bin/filament-app");
+        assert_eq!(exec_arg("/usr/bin/filament-mail"), "/usr/bin/filament-mail");
         assert_eq!(
-            exec_arg("/home/me/My Apps/filament-app"),
-            "\"/home/me/My Apps/filament-app\""
+            exec_arg("/home/me/My Apps/filament-mail"),
+            "\"/home/me/My Apps/filament-mail\""
         );
         assert_eq!(exec_arg("/opt/a$b/100%"), "\"/opt/a\\$b/100%%\"");
-        assert!(entry("/usr/bin/filament-app").contains("\nExec=/usr/bin/filament-app\n"));
+        assert!(entry("/usr/bin/filament-mail").contains("\nExec=/usr/bin/filament-mail\n"));
     }
 }

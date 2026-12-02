@@ -4,9 +4,9 @@ members = [
     "crates/filament-ui",
     "crates/mail-core",
     "crates/md-core",
-    "crates/filament-app",
-    "crates/filament-mcp",
-    "crates/filament-edit",
+    "apps/filament-mail",
+    "apps/filament-mcp",
+    "apps/filament-edit",
 ]
 
 [workspace.package]

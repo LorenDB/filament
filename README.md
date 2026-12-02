@@ -4,7 +4,7 @@ A fast, native email client for Linux written in Rust with GPUI. It syncs over I
 
 ![Filament Mail running in demo mode with a sample inbox](assets/screenshot.png)
 
-*Shown in demo mode (`filament-app --demo`), which loads a local sample inbox without touching your mail or requiring an account.*
+*Shown in demo mode (`filament-mail --demo`), which loads a local sample inbox without touching your mail or requiring an account.*
 
 ## Features
 
@@ -27,7 +27,7 @@ Filament Mail targets **Linux** on **Wayland** and **X11** with **Vulkan**.
 If you want to look around before connecting a real mailbox, launch with `--demo`:
 
 ```bash
-cargo run --release -p filament-app -- --demo
+cargo run --release -p filament-mail -- --demo
 ```
 
 Demo mode uses an in-memory sample inbox and leaves your real configuration and local mail cache untouched.
@@ -74,7 +74,7 @@ sudo apt install \
 Build and run:
 
 ```bash
-cargo run --release -p filament-app
+cargo run --release -p filament-mail
 ```
 
 Bundled fonts: **Geist** and **Geist Mono** (SIL Open Font License 1.1) are embedded in the binary — no separate font installation is required.

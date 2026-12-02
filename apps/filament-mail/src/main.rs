@@ -4,8 +4,8 @@ fn demo_requested() -> bool {
 }
 
 fn main() {
-    filament_app::run_desktop(
+    filament_mail::run_desktop(
         demo_requested(),
-        filament_app::Launch::from_args(std::env::args().skip(1)),
+        filament_mail::Launch::from_args(std::env::args().skip(1)),
     );
 }

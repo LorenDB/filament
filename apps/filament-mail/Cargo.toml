@@ -1,16 +1,16 @@
 [package]
-name = "filament-app"
+name = "filament-mail"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [lib]
-name = "filament_app"
+name = "filament_mail"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "filament-app"
+name = "filament-mail"
 path = "src/main.rs"
 
 [dependencies]

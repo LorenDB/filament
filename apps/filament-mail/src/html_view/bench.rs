@@ -1,6 +1,6 @@
 //! Headless tests of the worker pipeline, plus a before/after benchmark.
 //!
-//! `cargo test -p filament-app html_view::bench -- --ignored --nocapture`
+//! `cargo test -p filament-mail html_view::bench -- --ignored --nocapture`
 //! runs the benchmarks:
 //!
 //! * a heavy fixture (many large data: images, ~20 000 px tall body), with

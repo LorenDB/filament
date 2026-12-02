@@ -5,7 +5,7 @@ default-branch: stable
 runtime: org.freedesktop.Platform
 runtime-version: "26.08"
 sdk: org.freedesktop.Sdk
-command: filament-app
+command: filament-mail
 separate-locales: false
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -39,9 +39,12 @@ modules:
     buildsystem: simple
     build-commands:
       - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
-      - cargo --offline build --release --locked -p filament-app
-      - strip --strip-unneeded target/release/filament-app
-      - install -Dm755 target/release/filament-app ${FLATPAK_DEST}/bin/filament-app
+      - cargo --offline build --release --locked -p filament-mail
+      - strip --strip-unneeded target/release/filament-mail
+      - install -Dm755 target/release/filament-mail ${FLATPAK_DEST}/bin/filament-mail
+      # The binary used to be filament-app, and "Start at login" entries the
+      # Background portal wrote before the rename still run that command.
+      - ln -s filament-mail ${FLATPAK_DEST}/bin/filament-app
       - install -Dm644 assets/dev.lorendb.FilamentMail.desktop ${FLATPAK_DEST}/share/applications/dev.lorendb.FilamentMail.desktop
       - install -Dm644 assets/dev.lorendb.FilamentMail.metainfo.xml ${FLATPAK_DEST}/share/metainfo/dev.lorendb.FilamentMail.metainfo.xml
       - install -Dm644 assets/icons/filamentmail.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/dev.lorendb.FilamentMail.svg

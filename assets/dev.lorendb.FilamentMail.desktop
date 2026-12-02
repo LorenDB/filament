@@ -3,7 +3,7 @@ Type=Application
 Name=Filament Mail
 GenericName=Email Client
 Comment=A fast, native email client for Linux
-Exec=filament-app %u
+Exec=filament-mail %u
 Icon=dev.lorendb.FilamentMail
 Terminal=false
 Categories=Network;Email;
@@ -15,4 +15,4 @@ Actions=NewMessage;
 
 [Desktop Action NewMessage]
 Name=New message
-Exec=filament-app --compose
+Exec=filament-mail --compose

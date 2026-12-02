@@ -89,8 +89,8 @@ build_abi() {
             ;;
     esac
 
-    echo "==> Building libfilament_app.so for $abi ($target, $PROFILE)..."
-    local cargo_args=(build -p filament-app --lib --target "$target")
+    echo "==> Building libfilament_mail.so for $abi ($target, $PROFILE)..."
+    local cargo_args=(build -p filament-mail --lib --target "$target")
     if [[ "$PROFILE" == "release" ]]; then
         cargo_args+=(--release)
     fi
@@ -103,7 +103,7 @@ build_abi() {
         cargo "${cargo_args[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
 
     mkdir -p "$JNI_LIBS_DIR/$abi"
-    cp "$ROOT_DIR/target/$target/$PROFILE/libfilament_app.so" "$JNI_LIBS_DIR/$abi/libfilament_app.so"
+    cp "$ROOT_DIR/target/$target/$PROFILE/libfilament_mail.so" "$JNI_LIBS_DIR/$abi/libfilament_mail.so"
 }
 
 rm -rf "$JNI_LIBS_DIR"
