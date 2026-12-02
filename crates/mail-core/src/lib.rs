@@ -18,7 +18,7 @@ pub mod ui_state;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
 pub use drafts::ReplyCompose;
-pub use mime::{ParsedAttachment, is_synthetic_plain_html, markdown_to_simple_html};
+pub use mime::{ParsedAttachment, is_synthetic_plain_html};
 pub use model::{
     Account, AccountStatus, Address, Attachment, BodyBlock, FilterMode, Folder, FolderRole,
     FolderSelection, MailStore, MailboxInfo, Message, MessageCopy, ProviderKind, Thread,

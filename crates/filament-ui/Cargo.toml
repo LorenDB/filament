@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 gpui.workspace = true
 image.workspace = true
+md-core.workspace = true
 smallvec.workspace = true

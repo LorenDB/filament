@@ -357,9 +357,13 @@ pub fn personal_dictionary_path() -> Option<PathBuf> {
 }
 
 pub fn load_personal_words() -> Vec<String> {
-    let Some(path) = personal_dictionary_path() else {
-        return Vec::new();
-    };
+    personal_dictionary_path()
+        .map(|path| load_personal_words_from(&path))
+        .unwrap_or_default()
+}
+
+/// The words in the personal word list at `path`, one per line.
+pub fn load_personal_words_from(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .map(|text| {
             text.lines()
@@ -372,9 +376,14 @@ pub fn load_personal_words() -> Vec<String> {
 }
 
 pub fn save_personal_word(word: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let path = personal_dictionary_path()
         .ok_or_else(|| std::io::Error::other("no configuration folder"))?;
+    save_personal_word_to(&path, word)
+}
+
+/// Appends `word` to the personal word list at `path`.
+pub fn save_personal_word_to(path: &Path, word: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -417,6 +426,22 @@ impl SpellChecker {
     /// locale when that is `None` or not installed, then adds the personal
     /// word list.
     pub fn load(preferred: Option<&str>) -> Result<Self, String> {
+        Self::load_with_words(preferred, load_personal_words())
+    }
+
+    /// Like [`Self::load`], with the personal word list read from `path`
+    /// instead of Filament Edit's.
+    pub fn load_with_personal(
+        preferred: Option<&str>,
+        path: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::load_with_words(
+            preferred,
+            path.map(load_personal_words_from).unwrap_or_default(),
+        )
+    }
+
+    fn load_with_words(preferred: Option<&str>, personal: Vec<String>) -> Result<Self, String> {
         let available = find_dictionaries(&dictionary_dirs());
         let mut wanted: Vec<String> = preferred.map(normalize_language).into_iter().collect();
         wanted.extend(locale_languages());
@@ -425,7 +450,7 @@ impl SpellChecker {
         let aff = read_dictionary_text(&files.aff)?;
         let dic = read_dictionary_text(&files.dic)?;
         let mut checker = Self::new(files.language.clone(), &aff, &dic)?;
-        for word in load_personal_words() {
+        for word in personal {
             checker.accept(&word);
         }
         Ok(checker)

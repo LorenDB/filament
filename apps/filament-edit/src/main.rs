@@ -1,6 +1,5 @@
 mod app;
 mod document;
-mod editor;
 mod shell;
 mod watcher;
 mod workspace;

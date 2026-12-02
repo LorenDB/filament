@@ -1,18 +1,28 @@
-use filament_ui::{FONT_MONO, FONT_SANS, FilamentTheme, TextBuffer, caret_bounds};
+//! The live-rendered Markdown editor that Filament Edit and Filament Mail's
+//! composer share. Every Markdown syntax character stays visible and editable;
+//! the editor styles the text in place as it is typed.
+
+use crate::{
+    FONT_MONO, FONT_SANS, FilamentTheme, InputKeyOutcome, SelectUnit, TextBuffer, canonical_key,
+    caret_bounds,
+};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, Font, FontStyle,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point,
-    Position, ScrollHandle, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun,
-    UnderlineStyle, Window, canvas, deferred, div, fill, point, prelude::*, px, size,
+    AnyElement, App, AvailableSpace, Bounds, CursorStyle, Display, Element, ElementId, Font,
+    FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, Keystroke,
+    LayoutId, MouseDownEvent, Pixels, Point, Position, ScrollHandle, ShapedLine, SharedString,
+    Size, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, canvas, deferred, div, fill,
+    point, prelude::*, px, size,
 };
 use md_core::{
-    AnalyzedDocument, AnalyzedLine, BlockKind, DocStats, SpanStyle, SpellChecker, analyze_document,
-    compute_stats, spell::line_has_prose,
+    AnalyzeOptions, AnalyzedDocument, AnalyzedLine, BlockKind, DocStats, LinePrefix, SpanStyle,
+    SpellChecker, TextEdit, analyze_document_with, compute_stats, indent_selection, smart_enter,
+    spell::line_has_prose, toggle_checkbox, toggle_heading, toggle_line_prefix,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 /// Custom prose-aware wrapped line layout using GPUI's `ShapedLine` directly.
 ///
@@ -265,24 +275,28 @@ struct WordPopup {
     child: AnyElement,
 }
 
+/// The top-left of the text at document offset `byte` and its line height
+/// in `layouts`, or `None` when that line is not laid out (or is folded away).
+fn layout_position(layouts: &[LineLayoutEntry], byte: usize) -> Option<(Point<Pixels>, Pixels)> {
+    let entry = layouts.iter().find(|e| {
+        e.byte_start <= byte
+            && byte <= e.byte_end
+            && e.layout.borrow().bounds().size.height > px(0.0)
+    })?;
+    let layout = entry.layout.borrow();
+    let local = if entry.is_empty {
+        0
+    } else {
+        byte - entry.byte_start
+    };
+    Some((layout.position_for_index(local)?, layout.line_height()))
+}
+
 impl WordPopup {
     /// The top-left of the text at `self.byte` and its line height, from the
     /// line layouts of the current frame.
     fn anchor(&self) -> Option<(Point<Pixels>, Pixels)> {
-        let layouts = self.layouts.borrow();
-        let entry = layouts
-            .iter()
-            .find(|e| e.byte_start <= self.byte && self.byte <= e.byte_end)?;
-        let layout = entry.layout.borrow();
-        if layout.bounds().size.height <= px(0.0) {
-            return None;
-        }
-        let local = if entry.is_empty {
-            0
-        } else {
-            self.byte - entry.byte_start
-        };
-        Some((layout.position_for_index(local)?, layout.line_height()))
+        layout_position(&self.layouts.borrow(), self.byte)
     }
 }
 
@@ -542,6 +556,178 @@ struct SpellCache {
     previous: HashMap<String, Rc<[Range<usize>]>>,
 }
 
+/// How often an app should call [`MarkdownEditor::drag_tick`] while
+/// [`MarkdownEditor::is_dragging`].
+pub const DRAG_TICK: Duration = Duration::from_millis(16);
+/// How far the pointer moves, pressed on selected text, before the text is
+/// dragged rather than clicked.
+const TEXT_DRAG_THRESHOLD: f32 = 6.0;
+/// While dragging text, how close to the top or bottom of the editor the
+/// pointer scrolls it.
+const DRAG_SCROLL_MARGIN: f32 = 32.0;
+/// Fastest drag autoscroll, in pixels per tick.
+const DRAG_SCROLL_MAX_STEP: f32 = 60.0;
+
+/// A pointer drag that began in the editor.
+#[derive(Clone, Debug)]
+enum EditorDrag {
+    /// Selecting. `origin` is what the press selected (a word after a
+    /// double click), which the selection always keeps.
+    Select {
+        unit: SelectUnit,
+        origin: Range<usize>,
+    },
+    /// Pressed on selected text. Moving away drags the text; releasing first
+    /// places the caret at `click`.
+    PressOnSelection { at: Point<Pixels>, click: usize },
+    /// Dragging the text in `source`. `drop` is where it would land (`None`
+    /// over nowhere it can go); `copy` (Ctrl) leaves the source; `outside` is
+    /// whether the pointer is off the editor, where releasing drops nothing.
+    Text {
+        source: Range<usize>,
+        drop: Option<usize>,
+        copy: bool,
+        outside: bool,
+    },
+}
+
+/// How a drag in the editor ended, so the app can follow up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragEnd {
+    /// There was no drag, or it was abandoned.
+    None,
+    /// A selection drag ended: publish the primary selection.
+    Selected,
+    /// A press on the selection was released without moving: the caret went
+    /// there.
+    Clicked,
+    /// Dragged text was dropped: the text changed.
+    Moved,
+}
+
+/// A formatting command, from the toolbar, a shortcut or a menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownFormat {
+    Bold,
+    Italic,
+    Strikethrough,
+    Code,
+    Link,
+    Heading(u8),
+    BulletList,
+    NumberedList,
+    TaskList,
+    Quote,
+}
+
+impl MarkdownFormat {
+    /// The format a shortcut applies: Ctrl+B, Ctrl+I, Ctrl+E (code),
+    /// Ctrl+Shift+X (strikethrough), Ctrl+L (link), Ctrl+1 to Ctrl+4
+    /// (headings), Ctrl+Shift+7 (numbered list), Ctrl+Shift+8 (bulleted list)
+    /// and Ctrl+Shift+9 (quote).
+    pub fn for_keystroke(ks: &Keystroke) -> Option<Self> {
+        let m = &ks.modifiers;
+        if !(m.control || m.platform) || m.alt {
+            return None;
+        }
+        let key = canonical_key(&ks.key);
+        Some(match (key.as_str(), m.shift) {
+            ("b", false) => Self::Bold,
+            ("i", false) => Self::Italic,
+            ("e", false) => Self::Code,
+            ("x", true) => Self::Strikethrough,
+            ("l", false) => Self::Link,
+            ("1", false) => Self::Heading(1),
+            ("2", false) => Self::Heading(2),
+            ("3", false) => Self::Heading(3),
+            ("4", false) => Self::Heading(4),
+            // GPUI reports Shift+8 as `*` without Shift (Shift stays only on
+            // letters), but other keyboards may send the digit with Shift.
+            ("7", true) | ("&", _) => Self::NumberedList,
+            ("8", true) | ("*", _) => Self::BulletList,
+            ("9", true) | ("(", _) => Self::Quote,
+            _ => return None,
+        })
+    }
+
+    /// The shortcut, as shown in tooltips and menus.
+    pub fn hint(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Bold => "Ctrl+B",
+            Self::Italic => "Ctrl+I",
+            Self::Strikethrough => "Ctrl+Shift+X",
+            Self::Code => "Ctrl+E",
+            Self::Link => "Ctrl+L",
+            Self::Heading(1) => "Ctrl+1",
+            Self::Heading(2) => "Ctrl+2",
+            Self::Heading(3) => "Ctrl+3",
+            Self::Heading(4) => "Ctrl+4",
+            Self::Heading(_) => return None,
+            Self::NumberedList => "Ctrl+Shift+7",
+            Self::BulletList => "Ctrl+Shift+8",
+            Self::Quote => "Ctrl+Shift+9",
+            Self::TaskList => return None,
+        })
+    }
+
+    /// A short name for tooltips and menus.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bold => "Bold",
+            Self::Italic => "Italic",
+            Self::Strikethrough => "Strikethrough",
+            Self::Code => "Code",
+            Self::Link => "Link",
+            Self::Heading(1) => "Heading 1",
+            Self::Heading(2) => "Heading 2",
+            Self::Heading(3) => "Heading 3",
+            Self::Heading(_) => "Heading",
+            Self::BulletList => "Bulleted list",
+            Self::NumberedList => "Numbered list",
+            Self::TaskList => "Checklist",
+            Self::Quote => "Quote",
+        }
+    }
+}
+
+/// What [`MarkdownEditor::render_lines`] draws besides the text.
+pub struct RenderOptions<'a> {
+    /// Whether the editor has keyboard focus: draws the caret and accents
+    /// the line it is on.
+    pub focused: bool,
+    /// Find-in-document matches to highlight, in order.
+    pub find_matches: &'a [Range<usize>],
+    /// The index in `find_matches` of the current match.
+    pub active_match: Option<usize>,
+    /// Folds a frontmatter block into a one-line summary.
+    pub frontmatter_collapsed: bool,
+    /// Underlines misspelled words.
+    pub spell: Option<&'a SpellChecker>,
+    /// Styles the Markdown. When false, every line is drawn as plain body
+    /// text, for writing plain-text email.
+    pub markdown: bool,
+    /// Shown, muted, while the document is empty.
+    pub placeholder: &'a str,
+    /// Blank space below the last line, so the end of the text can be
+    /// scrolled up from the bottom edge.
+    pub overscroll: Pixels,
+}
+
+impl Default for RenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            focused: false,
+            find_matches: &[],
+            active_match: None,
+            frontmatter_collapsed: false,
+            spell: None,
+            markdown: true,
+            placeholder: "Start writing Markdown…",
+            overscroll: px(120.0),
+        }
+    }
+}
+
 /// Core state for the live-rendered Markdown editor.
 pub struct MarkdownEditor {
     pub buffer: TextBuffer,
@@ -555,14 +741,26 @@ pub struct MarkdownEditor {
     /// Caret position right after the last edit. A word ending there is still
     /// being typed, so it is not marked as misspelled yet.
     typing_at: Option<usize>,
+    analyze: AnalyzeOptions,
+    drag: Option<EditorDrag>,
+    /// Whether quoted lines (`> ...`) are spell checked. An email turns this
+    /// off: what it quotes is someone else's writing. The line introducing a
+    /// quote ("On Monday, Sam wrote:") is skipped with it.
+    pub check_quoted_spelling: bool,
 }
 
 impl MarkdownEditor {
     pub fn new(initial_text: impl Into<String>) -> Self {
+        Self::with_options(initial_text, AnalyzeOptions::default())
+    }
+
+    /// An editor whose text is analyzed with `analyze` (for example without
+    /// frontmatter, for an email).
+    pub fn with_options(initial_text: impl Into<String>, analyze: AnalyzeOptions) -> Self {
         let mut buffer = TextBuffer::from_text(initial_text);
         buffer.place_cursor(0, false);
         buffer.clear_needs_reveal();
-        let doc = analyze_document(buffer.as_str());
+        let doc = analyze_document_with(buffer.as_str(), analyze);
         let stats = compute_stats(buffer.as_str());
         Self {
             buffer,
@@ -573,13 +771,158 @@ impl MarkdownEditor {
             pending_scroll_line: Rc::new(RefCell::new(None)),
             spell_cache: RefCell::new(SpellCache::default()),
             typing_at: None,
+            analyze,
+            drag: None,
+            check_quoted_spelling: true,
         }
     }
 
+    /// Re-reads the text after it changed. Every change to `buffer` must be
+    /// followed by this before the next render.
     pub fn reanalyze(&mut self) {
-        self.doc = analyze_document(self.buffer.as_str());
+        self.doc = analyze_document_with(self.buffer.as_str(), self.analyze);
         self.stats = compute_stats(self.buffer.as_str());
         self.typing_at = Some(self.buffer.cursor());
+    }
+
+    /// Replaces the whole text, emptying the undo history, with the caret at
+    /// the start, scrolled to the top.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.buffer = TextBuffer::from_text(text);
+        self.buffer.place_cursor(0, false);
+        self.buffer.clear_needs_reveal();
+        self.drag = None;
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reanalyze();
+        self.typing_at = None;
+    }
+
+    /// Applies a structural edit as one undo step. Reanalyze afterwards.
+    pub fn apply_edit(&mut self, edit: TextEdit) {
+        self.buffer
+            .replace_range_undoable(edit.range, &edit.replacement, edit.cursor, edit.anchor);
+    }
+
+    /// Applies a formatting command at the caret or to the selection.
+    /// Reanalyze afterwards.
+    pub fn apply_format(&mut self, format: MarkdownFormat) {
+        let text = self.buffer.as_str();
+        let (cursor, anchor) = (self.buffer.cursor(), self.buffer.anchor());
+        let line_prefix = |prefix| toggle_line_prefix(text, cursor, anchor, prefix);
+        let edit = match format {
+            MarkdownFormat::Bold => return self.buffer.wrap_selection("**", "**", "bold"),
+            MarkdownFormat::Italic => return self.buffer.wrap_selection("*", "*", "italic"),
+            MarkdownFormat::Strikethrough => {
+                return self.buffer.wrap_selection("~~", "~~", "strikethrough");
+            }
+            MarkdownFormat::Code => return self.buffer.wrap_selection("`", "`", "code"),
+            MarkdownFormat::Link => {
+                return self.buffer.wrap_selection("[", "](https://)", "link");
+            }
+            MarkdownFormat::Heading(level) => toggle_heading(text, cursor, level),
+            MarkdownFormat::BulletList => line_prefix(LinePrefix::Bullet),
+            MarkdownFormat::NumberedList => line_prefix(LinePrefix::Numbered),
+            MarkdownFormat::TaskList => line_prefix(LinePrefix::Task),
+            MarkdownFormat::Quote => line_prefix(LinePrefix::Quote),
+        };
+        self.apply_edit(edit);
+    }
+
+    /// Checks or unchecks the task on line `line_idx`, leaving the caret
+    /// where it is. Returns false when that line is not a task. Reanalyze
+    /// afterwards.
+    pub fn toggle_task_at_line(&mut self, line_idx: usize) -> bool {
+        let Some(line) = self.doc.lines.get(line_idx) else {
+            return false;
+        };
+        let Some(mut edit) = toggle_checkbox(self.buffer.as_str(), line.byte_range.start) else {
+            return false;
+        };
+        edit.cursor = self.buffer.cursor();
+        edit.anchor = self.buffer.anchor();
+        self.apply_edit(edit);
+        true
+    }
+
+    /// Checks or unchecks the task the caret is on. Returns false when it is
+    /// not on a task. Reanalyze afterwards.
+    pub fn toggle_task_at_cursor(&mut self) -> bool {
+        match toggle_checkbox(self.buffer.as_str(), self.buffer.cursor()) {
+            Some(edit) => {
+                self.apply_edit(edit);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether Tab would indent here rather than do nothing useful: on a list
+    /// or task line, or with a selection over several lines. Apps where Tab
+    /// also moves between fields ask this first.
+    pub fn tab_indents(&self) -> bool {
+        let text = self.buffer.as_str();
+        if self
+            .buffer
+            .selection()
+            .is_some_and(|sel| text[sel].contains('\n'))
+        {
+            return true;
+        }
+        let line = self.line_index_for_byte(self.buffer.cursor());
+        self.doc.lines.get(line).is_some_and(|l| {
+            matches!(
+                l.kind,
+                BlockKind::ListItem { .. } | BlockKind::TaskListItem { .. }
+            )
+        })
+    }
+
+    /// Handles a key for the editor: Up/Down and Page Up/Down by what is on
+    /// screen, Home/End to the wrapped row's edge first, Tab and Shift+Tab
+    /// indenting lines, Enter continuing lists and quotes, then everything
+    /// [`TextBuffer::handle_keystroke`] does. Reanalyze after any outcome but
+    /// `Ignored`.
+    pub fn handle_key(&mut self, ks: &Keystroke, cx: &mut App) -> InputKeyOutcome {
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let key = canonical_key(&ks.key);
+        match key.as_str() {
+            "up" | "down" if !ctrl => {
+                self.move_vertical_visual(if key == "up" { -1 } else { 1 }, shift);
+                return InputKeyOutcome::Consumed;
+            }
+            "pageup" | "pagedown" if !ctrl => {
+                self.move_page(if key == "pageup" { -1 } else { 1 }, shift);
+                return InputKeyOutcome::Consumed;
+            }
+            // Pressed again, Home and End go on to the edge of the whole line
+            // (below).
+            "home" | "end" if !ctrl => {
+                if let Some(edge) = self.visual_row_edge(key == "home") {
+                    self.buffer.set_preferred_x(None);
+                    self.buffer.move_to(edge, shift);
+                    return InputKeyOutcome::Consumed;
+                }
+            }
+            "tab" if !ctrl => {
+                let edit = indent_selection(
+                    self.buffer.as_str(),
+                    self.buffer.cursor(),
+                    self.buffer.anchor(),
+                    shift,
+                );
+                self.apply_edit(edit);
+                return InputKeyOutcome::Consumed;
+            }
+            "enter" if !ctrl && !shift && self.buffer.selection().is_none() => {
+                if let Some(edit) = smart_enter(self.buffer.as_str(), self.buffer.cursor()) {
+                    self.apply_edit(edit);
+                    return InputKeyOutcome::Consumed;
+                }
+            }
+            _ => {}
+        }
+        self.buffer.handle_keystroke(ks, true, false, cx)
     }
 
     /// Line-relative ranges of the misspelled words on `line`.
@@ -589,7 +932,7 @@ impl MarkdownEditor {
         checker: &SpellChecker,
     ) -> Rc<[Range<usize>]> {
         let text = &self.buffer.as_str()[line.byte_range.clone()];
-        if text.is_empty() || !line_has_prose(&line.kind) {
+        if text.is_empty() || !line_has_prose(&line.kind) || self.is_unchecked_quote(line, text) {
             return Rc::from([]);
         }
         let mut cache = self.spell_cache.borrow_mut();
@@ -608,6 +951,22 @@ impl MarkdownEditor {
         let found: Rc<[Range<usize>]> = checker.misspelled_words(line, text).into();
         cache.current.insert(text.to_string(), Rc::clone(&found));
         found
+    }
+
+    /// Whether `line` is quoted text, or the line ending in `:` that
+    /// introduces a quote, while [`Self::check_quoted_spelling`] is off.
+    fn is_unchecked_quote(&self, line: &AnalyzedLine, text: &str) -> bool {
+        if self.check_quoted_spelling {
+            return false;
+        }
+        let quote = |kind: &BlockKind| matches!(kind, BlockKind::Blockquote { .. });
+        quote(&line.kind)
+            || (text.trim_end().ends_with(':')
+                && self
+                    .doc
+                    .lines
+                    .get(line.line_index + 1)
+                    .is_some_and(|next| quote(&next.kind)))
     }
 
     /// The misspelled word (as a document byte range) that contains or ends
@@ -758,19 +1117,7 @@ impl MarkdownEditor {
 
     /// The caret's top-left and line height in the last frame's layout.
     fn caret_position(&self) -> Option<(Point<Pixels>, Pixels)> {
-        let cursor = self.buffer.cursor();
-        let layouts = self.line_layouts.borrow();
-        let entry = layouts.get(self.line_index_for_byte(cursor))?;
-        let l = entry.layout.borrow();
-        if l.bounds().size.height <= px(0.0) {
-            return None;
-        }
-        let local = if entry.is_empty {
-            0
-        } else {
-            cursor.saturating_sub(entry.byte_start)
-        };
-        Some((l.position_for_index(local)?, l.line_height()))
+        self.position_for_byte(self.buffer.cursor())
     }
 
     /// Page Up / Page Down: moves the caret about a screenful (`dir` < 0 is
@@ -959,25 +1306,254 @@ impl MarkdownEditor {
         }
     }
 
+    /// The top-left of the text at document offset `byte` and its line
+    /// height, from the last frame's layout.
+    fn position_for_byte(&self, byte: usize) -> Option<(Point<Pixels>, Pixels)> {
+        layout_position(&self.line_layouts.borrow(), byte)
+    }
+
+    /// The UTF-16 offset nearest `pt`, for input methods.
+    pub fn utf16_index_for_point(&self, pt: Point<Pixels>) -> usize {
+        self.buffer.byte_to_utf16(self.byte_index_for_point(pt))
+    }
+
+    /// Where the text in UTF-16 `range` is on screen, for placing an input
+    /// method's candidate window.
+    pub fn bounds_for_utf16(&self, range: Range<usize>) -> Option<Bounds<Pixels>> {
+        let start = self.buffer.utf16_to_byte(range.start);
+        let end = self.buffer.utf16_to_byte(range.end);
+        let (origin, line_height) = self.position_for_byte(start)?;
+        let width = self
+            .position_for_byte(end)
+            .filter(|(p, _)| p.y == origin.y && p.x > origin.x)
+            .map_or(px(1.0), |(p, _)| p.x - origin.x);
+        Some(Bounds {
+            origin,
+            size: size(width, line_height),
+        })
+    }
+
+    // ---- pointer drags ---------------------------------------------------------------
+
+    /// A left press: places the caret, or selects the word (double click) or
+    /// line (triple click) there, and a drag from it selects. A press on
+    /// selected text instead starts dragging that text. While
+    /// [`Self::is_dragging`], the app feeds the pointer to
+    /// [`Self::drag_to`] and [`Self::drag_tick`] and ends with
+    /// [`Self::end_drag`].
+    pub fn press(&mut self, event: &MouseDownEvent) {
+        let unit = SelectUnit::for_click_count(event.click_count);
+        let shift = event.modifiers.shift;
+        let idx = self.byte_index_for_point(event.position);
+        self.drag = Some(
+            if unit == SelectUnit::Char && !shift && self.is_on_selection(event.position) {
+                EditorDrag::PressOnSelection {
+                    at: event.position,
+                    click: idx,
+                }
+            } else {
+                let origin = self
+                    .buffer
+                    .click_select(idx, unit, shift && unit == SelectUnit::Char);
+                EditorDrag::Select { unit, origin }
+            },
+        );
+    }
+
+    /// A middle click pastes `text` (the primary selection) where it was
+    /// clicked. Reanalyze afterwards.
+    pub fn paste_at(&mut self, pos: Point<Pixels>, text: &str) {
+        let idx = self.byte_index_for_point(pos);
+        self.buffer.place_cursor(idx, false);
+        self.buffer.paste_text(text, true);
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Whether a press on selected text is being dragged (or might be).
+    /// Escape cancels those with [`Self::cancel_text_drag`].
+    pub fn is_dragging_text(&self) -> bool {
+        matches!(
+            self.drag,
+            Some(EditorDrag::Text { .. } | EditorDrag::PressOnSelection { .. })
+        )
+    }
+
+    /// Follows the pointer at `pos` through a drag; `copy` is whether Ctrl
+    /// is held. Returns whether anything visible changed.
+    pub fn drag_to(&mut self, pos: Point<Pixels>, copy: bool) -> bool {
+        let Some(drag) = self.drag.clone() else {
+            return false;
+        };
+        match drag {
+            EditorDrag::Select { unit, origin } => {
+                let viewport = self.scroll.bounds();
+                // Past the top or bottom, select to the edge that is
+                // scrolling into view, not to text still out of sight.
+                let y = if viewport.size.height > px(1.0) {
+                    pos.y.max(viewport.top()).min(viewport.bottom() - px(1.0))
+                } else {
+                    pos.y
+                };
+                let idx = self.byte_index_for_point(point(pos.x, y));
+                self.buffer.drag_select(&origin, idx, unit)
+            }
+            EditorDrag::PressOnSelection { at, .. } => {
+                let moved = pos - at;
+                let far = moved.x.abs().max(moved.y.abs()) >= px(TEXT_DRAG_THRESHOLD);
+                match self.buffer.selection() {
+                    Some(source) if far => {
+                        self.drag = Some(EditorDrag::Text {
+                            source,
+                            drop: None,
+                            copy: false,
+                            outside: false,
+                        });
+                        self.drag_to(pos, copy);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            EditorDrag::Text {
+                source,
+                drop,
+                copy: was_copy,
+                outside,
+            } => {
+                let outside_now = !self.scroll.bounds().contains(&pos);
+                let new_drop = (!outside_now)
+                    .then(|| self.byte_index_for_point(pos))
+                    .filter(|&dest| self.buffer.can_move_text(&source, dest, copy));
+                if new_drop == drop && copy == was_copy && outside_now == outside {
+                    return false;
+                }
+                self.drag = Some(EditorDrag::Text {
+                    source,
+                    drop: new_drop,
+                    copy,
+                    outside: outside_now,
+                });
+                true
+            }
+        }
+    }
+
+    /// One tick of a drag, every [`DRAG_TICK`] while it lasts: scrolls while
+    /// the pointer is past the top or bottom of the editor (or, dragging
+    /// text, close to them), faster the further it is, and keeps the
+    /// selection or drop spot under the pointer as the text scrolls (by
+    /// wheel, too) or Ctrl changes. Returns whether anything visible changed.
+    pub fn drag_tick(&mut self, pos: Point<Pixels>, copy: bool) -> bool {
+        let margin = match &self.drag {
+            Some(EditorDrag::Select { .. }) => px(0.0),
+            Some(EditorDrag::Text { .. }) => px(DRAG_SCROLL_MARGIN),
+            Some(EditorDrag::PressOnSelection { .. }) => return self.drag_to(pos, copy),
+            None => return false,
+        };
+        let mut changed = self.drag_to(pos, copy);
+        let viewport = self.scroll.bounds();
+        let beside = pos.x >= viewport.left() && pos.x <= viewport.right();
+        let dragging_text = matches!(self.drag, Some(EditorDrag::Text { .. }));
+        if viewport.size.height <= margin * 2.0 || (!beside && dragging_text) {
+            return changed;
+        }
+        let top = viewport.top() + margin;
+        let bottom = viewport.bottom() - margin;
+        let past = if pos.y < top {
+            pos.y - top
+        } else if pos.y > bottom {
+            pos.y - bottom
+        } else {
+            return changed;
+        };
+        let step = (past.abs() * 0.5)
+            .max(px(2.0))
+            .min(px(DRAG_SCROLL_MAX_STEP));
+        changed |= self.scroll_by(if past < px(0.0) { -step } else { step });
+        changed
+    }
+
+    /// Ends the drag. `release` holds whether Ctrl was down when the button
+    /// came up, and is `None` when the drag was abandoned, which drops no
+    /// text. Reanalyze when this returns [`DragEnd::Moved`].
+    pub fn end_drag(&mut self, release: Option<bool>) -> DragEnd {
+        match self.drag.take() {
+            None => DragEnd::None,
+            Some(EditorDrag::Select { .. }) => DragEnd::Selected,
+            Some(EditorDrag::PressOnSelection { click, .. }) => {
+                self.buffer.place_cursor(click, false);
+                DragEnd::Clicked
+            }
+            Some(EditorDrag::Text { source, drop, .. }) => {
+                // A reload or a switch of document during the drag leaves a
+                // different selection, and nothing to move.
+                if let (Some(copy), Some(dest)) = (release, drop)
+                    && self.buffer.selection() == Some(source.clone())
+                    && self.buffer.move_text(source, dest, copy)
+                {
+                    DragEnd::Moved
+                } else {
+                    DragEnd::None
+                }
+            }
+        }
+    }
+
+    /// Escape while dragging text puts it back: nothing moves, and the rest
+    /// of the press does nothing. Returns false when no text was dragged.
+    pub fn cancel_text_drag(&mut self) -> bool {
+        if !self.is_dragging_text() {
+            return false;
+        }
+        self.drag = None;
+        true
+    }
+
+    /// The pointer shape a drag shows everywhere in the window.
+    pub fn drag_cursor(&self) -> Option<CursorStyle> {
+        match &self.drag {
+            Some(EditorDrag::Select { .. }) => Some(CursorStyle::IBeam),
+            Some(EditorDrag::Text { outside: true, .. }) => Some(CursorStyle::OperationNotAllowed),
+            Some(EditorDrag::Text { copy: true, .. }) => Some(CursorStyle::DragCopy),
+            Some(EditorDrag::Text { .. }) => Some(CursorStyle::Arrow),
+            Some(EditorDrag::PressOnSelection { .. }) | None => None,
+        }
+    }
+
+    /// Where dragged text would land.
+    fn drop_caret(&self) -> Option<usize> {
+        match &self.drag {
+            Some(EditorDrag::Text { drop, .. }) => *drop,
+            _ => None,
+        }
+    }
+
     /// Renders all analyzed lines with live typography while keeping every
-    /// Markdown syntax character visible and editable. When `frontmatter_collapsed`
-    /// is true and the document has a frontmatter block, the frontmatter lines fold
-    /// into a compact interactive summary bar. With a `spell` checker,
-    /// misspelled words get a wavy underline. `drop_caret` marks where
-    /// dragged text would land.
-    #[allow(clippy::too_many_arguments)]
+    /// Markdown syntax character visible and editable. With
+    /// `frontmatter_collapsed` and a frontmatter block, the frontmatter lines
+    /// fold into a compact interactive summary bar. With a `spell` checker,
+    /// misspelled words get a wavy underline. While text is dragged, a caret
+    /// marks where it would land.
     pub fn render_lines(
         &self,
         theme: &FilamentTheme,
-        focused: bool,
-        find_matches: &[Range<usize>],
-        active_match: Option<usize>,
-        frontmatter_collapsed: bool,
-        spell: Option<&SpellChecker>,
-        drop_caret: Option<usize>,
+        options: RenderOptions<'_>,
         on_toggle_task: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
         on_toggle_frontmatter: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static + Clone,
     ) -> AnyElement {
+        let RenderOptions {
+            focused,
+            find_matches,
+            active_match,
+            frontmatter_collapsed,
+            spell,
+            markdown,
+            placeholder,
+            overscroll,
+        } = options;
         let text = self.buffer.as_str();
         let cursor = self.buffer.cursor();
         let active_line_idx = self.line_index_for_byte(cursor);
@@ -996,6 +1572,7 @@ impl MarkdownEditor {
         let fm_range = fm_block.map(|fm| fm.line_range.clone());
         // If the user explicitly moved the caret inside frontmatter while collapsed, unfold it visually.
         let collapse_fm = frontmatter_collapsed
+            && markdown
             && fm_range
                 .as_ref()
                 .is_some_and(|r| !r.contains(&active_line_idx));
@@ -1069,8 +1646,21 @@ impl MarkdownEditor {
             let raw_slice = &text[line.byte_range.clone()];
             let is_empty = raw_slice.is_empty();
             let show_placeholder = text.is_empty() && line.line_index == 0;
+            // Plain text: the same line, without its Markdown.
+            let plain_line;
+            let styled_line = if markdown {
+                line
+            } else {
+                plain_line = AnalyzedLine {
+                    line_index: line.line_index,
+                    byte_range: line.byte_range.clone(),
+                    kind: BlockKind::Paragraph,
+                    spans: Vec::new(),
+                };
+                &plain_line
+            };
             let display_str = if show_placeholder {
-                SharedString::from("Start writing Markdown…")
+                SharedString::from(placeholder.to_string())
             } else if is_empty {
                 SharedString::from(" ")
             } else {
@@ -1078,7 +1668,7 @@ impl MarkdownEditor {
             };
 
             let (font_size, line_height, default_font, default_color) =
-                line_typography(&line.kind, theme);
+                line_typography(&styled_line.kind, theme);
 
             let misspelled: Vec<Range<usize>> = match spell {
                 Some(checker) if !is_empty => {
@@ -1112,7 +1702,7 @@ impl MarkdownEditor {
                 }]
             } else {
                 build_line_runs(
-                    line,
+                    styled_line,
                     raw_slice,
                     default_font,
                     default_color,
@@ -1153,7 +1743,7 @@ impl MarkdownEditor {
             };
 
             line_elements.push(render_line_row(
-                line,
+                styled_line,
                 wrapped,
                 layout,
                 line_height,
@@ -1184,7 +1774,7 @@ impl MarkdownEditor {
             .flex()
             .flex_col()
             .children(line_elements)
-            .child(div().w_full().h(px(120.0)).flex_shrink_0())
+            .child(div().w_full().h(overscroll).flex_shrink_0())
             .child(
                 canvas(
                     move |_bounds, window, _cx| {
@@ -1244,7 +1834,7 @@ impl MarkdownEditor {
                 .w(px(0.0))
                 .h(px(0.0)),
             )
-            .when_some(drop_caret, |d, byte| {
+            .when_some(self.drop_caret(), |d, byte| {
                 d.child(self.drop_caret_marker(byte, theme.sig))
             })
             .into_any_element()
@@ -1257,24 +1847,10 @@ impl MarkdownEditor {
         canvas(
             |_, _, _| {},
             move |_, _, window, _| {
-                let layouts = layouts.borrow();
-                let Some(entry) = layouts.iter().find(|e| {
-                    e.byte_start <= byte
-                        && byte <= e.byte_end
-                        && e.layout.borrow().bounds().size.height > px(0.0)
-                }) else {
+                let Some((pos, line_height)) = layout_position(&layouts.borrow(), byte) else {
                     return;
                 };
-                let l = entry.layout.borrow();
-                let local = if entry.is_empty {
-                    0
-                } else {
-                    byte - entry.byte_start
-                };
-                let Some(pos) = l.position_for_index(local) else {
-                    return;
-                };
-                let mut bounds = caret_bounds(pos, l.line_height(), window.scale_factor());
+                let mut bounds = caret_bounds(pos, line_height, window.scale_factor());
                 bounds.size.width *= 2.0;
                 window.paint_quad(fill(bounds, color));
             },
@@ -1793,6 +2369,53 @@ fn render_line_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_shortcuts_match_shifted_symbols() {
+        let parse = |spec: &str| MarkdownFormat::for_keystroke(&Keystroke::parse(spec).unwrap());
+        // What GPUI sends on Linux for Ctrl+Shift+8: the symbol, no Shift.
+        assert_eq!(parse("ctrl-*"), Some(MarkdownFormat::BulletList));
+        assert_eq!(parse("ctrl-shift-8"), Some(MarkdownFormat::BulletList));
+        assert_eq!(parse("ctrl-&"), Some(MarkdownFormat::NumberedList));
+        assert_eq!(parse("ctrl-("), Some(MarkdownFormat::Quote));
+        assert_eq!(parse("ctrl-8"), None);
+        assert_eq!(parse("ctrl-shift-x"), Some(MarkdownFormat::Strikethrough));
+        assert_eq!(parse("ctrl-b"), Some(MarkdownFormat::Bold));
+        assert_eq!(parse("ctrl-shift-b"), None);
+    }
+
+    #[test]
+    fn quoted_spelling_can_be_skipped() {
+        let checker = SpellChecker::new(
+            "test",
+            "SET UTF-8\nTRY esianrtolcdugmphbyfvkwz\n",
+            "3\nhello\nworld\nthe\n",
+        )
+        .unwrap();
+        let text =
+            "hello wrold\n\nOn Monday, Sam wrote:\n> teh world\n> hello\n\nhello:\nthe wrold";
+        let mut editor = MarkdownEditor::with_options(text, AnalyzeOptions { frontmatter: false });
+        let misspelled = |editor: &MarkdownEditor| -> Vec<&str> {
+            let mut words = Vec::new();
+            let mut from = 0;
+            while let Some(range) = editor.next_misspelling(from, true, &checker) {
+                if range.start < from || words.len() > 10 {
+                    break;
+                }
+                from = range.end;
+                words.push(&text[range]);
+            }
+            words
+        };
+        assert_eq!(
+            misspelled(&editor),
+            ["wrold", "On", "Monday", "Sam", "wrote", "teh", "wrold"]
+        );
+        editor.check_quoted_spelling = false;
+        // The quote and the line introducing it are skipped; a colon before
+        // ordinary text is not.
+        assert_eq!(misspelled(&editor), ["wrold", "wrold"]);
+    }
 
     fn wrap_monospace(text: &str, max_cols: usize) -> Vec<String> {
         let ranges = compute_prose_wrap_ranges(text, px(max_cols as f32 * 10.0), |ix| {

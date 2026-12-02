@@ -2186,6 +2186,7 @@ dependencies = [
  "keyboard-types",
  "log",
  "mail-core",
+ "md-core",
  "resvg",
  "smallvec",
  "ureq",
@@ -2207,6 +2208,7 @@ version = "0.2.0"
 dependencies = [
  "gpui",
  "image",
+ "md-core",
  "smallvec",
 ]
 

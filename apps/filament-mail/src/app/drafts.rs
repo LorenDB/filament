@@ -70,7 +70,7 @@ impl MailApp {
                 cc: parse_address_list(self.compose_cc.as_str()),
                 bcc: parse_address_list(self.compose_bcc.as_str()),
                 subject: self.compose_subject.as_str().trim().to_string(),
-                body_text: self.compose_body.as_str().to_string(),
+                body_text: self.compose_body.buffer.as_str().to_string(),
                 attachments,
                 in_reply_to: self.compose_in_reply_to.clone(),
                 references: self.compose_references.clone(),
@@ -93,7 +93,7 @@ impl MailApp {
             && self.compose_cc.as_str().trim().is_empty()
             && self.compose_bcc.as_str().trim().is_empty()
             && self.compose_subject.as_str().trim().is_empty()
-            && self.compose_body.as_str().trim().is_empty()
+            && self.compose_body.buffer.as_str().trim().is_empty()
             && self.compose_attachments.is_empty();
         if blank {
             if let Some((account, row)) = self.compose_draft.take() {
@@ -454,7 +454,7 @@ impl MailApp {
         match origin {
             SendOrigin::Compose(snap) => {
                 let busy = self.compose_open
-                    && !(self.compose_to.is_empty() && self.compose_body.is_empty());
+                    && !(self.compose_to.is_empty() && self.compose_body.buffer.is_empty());
                 if busy {
                     // The message stays as the draft it already is.
                     if snap.draft.is_none() {

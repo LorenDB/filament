@@ -96,11 +96,35 @@ pub struct AnalyzedDocument {
     pub frontmatter: Option<FrontmatterBlock>,
 }
 
+/// Options for [`analyze_document_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalyzeOptions {
+    /// Recognize a leading TOML (`+++`) or YAML (`---`) frontmatter block.
+    /// When `false`, every line is analyzed as ordinary Markdown, so a leading
+    /// `---` is a thematic break.
+    pub frontmatter: bool,
+}
+
+impl Default for AnalyzeOptions {
+    fn default() -> Self {
+        Self { frontmatter: true }
+    }
+}
+
 /// Parses `text` into per-line block classifications, inline style spans,
 /// optional TOML/YAML frontmatter, and a heading outline. Every byte of every
 /// line is preserved 1:1.
 pub fn analyze_document(text: &str) -> AnalyzedDocument {
-    let frontmatter = parse_frontmatter(text);
+    analyze_document_with(text, AnalyzeOptions::default())
+}
+
+/// [`analyze_document`] with explicit [`AnalyzeOptions`].
+pub fn analyze_document_with(text: &str, options: AnalyzeOptions) -> AnalyzedDocument {
+    let frontmatter = if options.frontmatter {
+        parse_frontmatter(text)
+    } else {
+        None
+    };
     let fm_lines = frontmatter.as_ref().map(|fm| fm.line_range.clone());
 
     let mut lines = Vec::new();
@@ -688,6 +712,13 @@ fn parse_table_spans(line: &str) -> Vec<StyledSpan> {
     spans
 }
 
+/// Inline spans for a standalone fragment of Markdown (a table cell, the text of
+/// a list item, ...), with ranges relative to `text`. Plain text without any
+/// style is not covered by a span.
+pub(crate) fn inline_spans(text: &str) -> Vec<StyledSpan> {
+    parse_inline(text, 0, text.len(), SpanStyle::default())
+}
+
 /// Parses inline Markdown spans within `line[start..end]`, preserving all syntax
 /// characters with `SpanStyle { syntax: true, .. }`.
 fn parse_inline(line: &str, start: usize, end: usize, base: SpanStyle) -> Vec<StyledSpan> {
@@ -1107,10 +1138,22 @@ fn find_link(bytes: &[u8], open_bracket: usize, end: usize) -> Option<(usize, us
 
 fn find_bare_url_end(line: &str, start: usize, end: usize) -> usize {
     let mut i = start;
+    // Parentheses inside a URL are kept while they balance, as in GFM, so
+    // `https://en.wikipedia.org/wiki/Rust_(programming_language)` stays whole
+    // but `(see https://example.com)` leaves out the closing one.
+    let mut depth = 0usize;
     while i < end {
         let ch = line[i..end].chars().next().unwrap();
-        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | ')') {
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'') {
             break;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
         }
         i += ch.len_utf8();
     }
@@ -1214,10 +1257,57 @@ mod tests {
     }
 
     #[test]
+    fn bare_urls_keep_balanced_parentheses() {
+        let urls = |line: &str| -> Vec<String> {
+            analyze_document(line).lines[0]
+                .spans
+                .iter()
+                .filter(|s| s.style.link_label)
+                .map(|s| line[s.range.clone()].to_string())
+                .collect()
+        };
+        assert_eq!(
+            urls("See https://en.wikipedia.org/wiki/Rust_(programming_language)."),
+            ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+        assert_eq!(
+            urls("(see https://example.com/a)"),
+            ["https://example.com/a"]
+        );
+        assert_eq!(
+            urls("https://example.com/a_(b))"),
+            ["https://example.com/a_(b)"]
+        );
+    }
+
+    #[test]
     fn does_not_italicize_snake_case_identifiers() {
         let line = "foo_bar_baz";
         let doc = analyze_document(line);
         assert!(!doc.lines[0].spans.iter().any(|s| s.style.italic));
+    }
+
+    #[test]
+    fn frontmatter_can_be_turned_off() {
+        let text = "---\ntitle: Hello\n---\nBody";
+        let doc = analyze_document(text);
+        assert!(doc.frontmatter.is_some());
+        assert_eq!(
+            doc.lines[0].kind,
+            BlockKind::FrontmatterFence { is_opening: true }
+        );
+        assert_eq!(
+            analyze_document_with(text, AnalyzeOptions::default()).lines,
+            doc.lines
+        );
+
+        let doc = analyze_document_with(text, AnalyzeOptions { frontmatter: false });
+        assert!(doc.frontmatter.is_none());
+        assert_eq!(doc.lines.len(), 4);
+        assert_eq!(doc.lines[0].kind, BlockKind::ThematicBreak);
+        assert_eq!(doc.lines[1].kind, BlockKind::Paragraph);
+        assert_eq!(doc.lines[2].kind, BlockKind::ThematicBreak);
+        assert_eq!(doc.lines[3].kind, BlockKind::Paragraph);
     }
 
     #[test]

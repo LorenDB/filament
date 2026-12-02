@@ -46,6 +46,8 @@ pub(super) enum ContextTarget {
     FilterMenu,
     /// The app menu (☰) in the title bar.
     AppMenu,
+    /// The composer's From button: which account sends.
+    ComposeFrom,
     HtmlBody {
         message_id: String,
         link: Option<String>,
@@ -102,6 +104,12 @@ pub(super) enum ContextAction {
     OpenKeyboardShortcuts,
     OpenAbout,
     Quit,
+    /// Send from the composer with the account at this index.
+    ComposeFrom(usize),
+    /// Replace the misspelled word with the suggestion at this index.
+    SpellReplace(usize),
+    /// Add the misspelled word to the personal dictionary.
+    SpellAddWord,
 }
 
 pub(super) struct ContextMenuState {
@@ -115,6 +123,11 @@ pub(super) struct ContextMenuState {
 impl ContextMenuState {
     pub(super) fn target(&self) -> &ContextTarget {
         &self.target
+    }
+
+    /// Highlights the first item, for a menu opened from the keyboard.
+    pub(super) fn highlight_first(&mut self) {
+        self.highlighted = menu_step(&self.items, None, 1);
     }
 }
 
@@ -325,6 +338,12 @@ impl MailApp {
             // Right-clicking a field focuses it, so Cut/Paste land where the menu points.
             self.active_input = input;
         }
+        // The message's menu starts with spelling suggestions for the word at the caret.
+        self.spell_menu = if target == ContextTarget::Input(ActiveInput::ComposeBody) {
+            self.misspelling_at(self.compose_body.buffer.cursor())
+        } else {
+            None
+        };
         let (items, actions) = self.context_items(&target, cx);
         if items.is_empty() {
             self.context_menu = None;
@@ -644,9 +663,25 @@ impl MailApp {
                 m.item("Save to Downloads", None, A::SaveAttachment);
                 m.item("Save as…", None, A::SaveAttachmentAs);
             }
+            ContextTarget::ComposeFrom => {
+                for (idx, acc) in self.store.accounts.iter().enumerate() {
+                    m.item(format!("{} · {}", acc.label, acc.email), None, A::ComposeFrom(idx));
+                }
+            }
             ContextTarget::Input(input) => {
                 let input = *input;
                 let masked = input.is_masked();
+                if let Some((_, suggestions)) = &self.spell_menu {
+                    if suggestions.is_empty() {
+                        m.item_enabled("No suggestions", None, A::SpellAddWord, false);
+                    }
+                    for (idx, word) in suggestions.iter().enumerate() {
+                        m.item(word.clone(), None, A::SpellReplace(idx));
+                    }
+                    m.separator();
+                    m.item("Add to dictionary", None, A::SpellAddWord);
+                    m.separator();
+                }
                 let (can_copy, has_text) = self
                     .buffer_for(input)
                     .map(|b| (b.can_copy(masked), !b.is_empty()))
@@ -1026,6 +1061,14 @@ impl MailApp {
             A::Quit => {
                 self.run_command(Cmd::Quit, cx);
             }
+            A::ComposeFrom(idx) => {
+                if let Some(acc) = self.store.accounts.get(idx) {
+                    self.compose_account_id = acc.id.clone();
+                    cx.notify();
+                }
+            }
+            A::SpellReplace(idx) => self.replace_misspelling(idx, cx),
+            A::SpellAddWord => self.add_misspelling_to_dictionary(cx),
         }
         cx.notify();
     }

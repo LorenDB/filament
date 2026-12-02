@@ -452,7 +452,8 @@ impl TextBuffer {
 
     // ---- input methods (UTF-16 offsets, as the platform reports them) ----------------
 
-    fn utf16_to_byte(&self, offset: usize) -> usize {
+    /// The byte offset of UTF-16 offset `offset`.
+    pub fn utf16_to_byte(&self, offset: usize) -> usize {
         let mut units = 0;
         for (i, ch) in self.text.char_indices() {
             if units >= offset {
@@ -463,7 +464,8 @@ impl TextBuffer {
         self.text.len()
     }
 
-    fn byte_to_utf16(&self, byte: usize) -> usize {
+    /// The UTF-16 offset of byte offset `byte`.
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
         let byte = self.clamp_boundary(byte);
         self.text[..byte].chars().map(char::len_utf16).sum()
     }

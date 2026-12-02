@@ -19,6 +19,14 @@ use crate::{
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+/// MIME types under which a drag source hands over a FileTransfer portal key
+/// rather than paths (`application/vnd.portal.files` is GTK 3's older name).
+/// A sandboxed app cannot see host paths, so it redeems the key with the
+/// portal for document-portal copies it can open.
+pub(crate) const PORTAL_FILES_MIME_TYPES: [&str; 2] = [
+    "application/vnd.portal.filetransfer",
+    "application/vnd.portal.files",
+];
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];

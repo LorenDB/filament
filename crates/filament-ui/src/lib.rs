@@ -3,6 +3,7 @@ pub mod components;
 pub mod fonts;
 pub mod icons;
 pub mod input;
+pub mod markdown_editor;
 pub mod menu;
 pub mod scrollbar;
 pub mod selectable;
@@ -21,6 +22,7 @@ pub use components::{
 pub use fonts::{BUNDLED_FONTS, register_bundled_fonts};
 pub use icons::{ICON_SIZE, Icon, fl_icon};
 pub use input::{InputKeyOutcome, SelectUnit, TextBuffer, canonical_key, caret_bounds};
+pub use markdown_editor::{DRAG_TICK, DragEnd, MarkdownEditor, MarkdownFormat, RenderOptions};
 pub use menu::{
     MENU_MIN_WIDTH, MenuItem, fl_menu, menu_first_selectable, menu_last_selectable, menu_step,
 };

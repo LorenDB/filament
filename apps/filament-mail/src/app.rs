@@ -1,4 +1,5 @@
 mod account_edit;
+mod composer;
 mod context_menu;
 mod drafts;
 mod find;
@@ -29,8 +30,9 @@ use moving::{DragGhost, ThreadDrag};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
-    DEFAULT_ZOOM_PERCENT, FONT_SANS, FieldSlot, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome,
-    MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, NoticeKind,
+    DEFAULT_ZOOM_PERCENT, DragEnd, FONT_SANS, FieldSlot, FilamentTheme, ICON_SIZE, Icon,
+    InputKeyOutcome, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MarkdownEditor, MarkdownFormat,
+    NoticeKind,
     SCROLLBAR_SIZE, SPINNER_FRAME_COUNT, SelectableText, StatusKind, TextBuffer, ThemeMode,
     ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent, clamped_scroll_offset,
     fl_button, fl_button_with_icon, fl_chip, fl_divider_h, fl_icon,
@@ -56,11 +58,12 @@ use mail_core::{
     FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, InboxWatcher, MailDb,
     MailStore, MailboxInfo, Message, PaneState, ProviderKind, ReplyCompose, SendDraft, WindowState,
     WorkerEvent,
-    human_size_bytes, imap_smtp, markdown_to_simple_html, mock, oauth, secrets,
+    human_size_bytes, imap_smtp, mock, oauth, secrets,
 };
+use md_core::{SpellChecker, email_html};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -581,76 +584,138 @@ fn validate_attachment_paths(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-/// Appends unique regular files from `paths` into `target`, returning
-/// `(added, duplicates, skipped_non_files, single_added_name)`.
+/// What became of paths offered as attachments (dropped or picked).
+#[derive(Debug, Default)]
+struct AddedAttachments {
+    added: usize,
+    duplicates: usize,
+    folders: usize,
+    /// Paths that could not be read: missing (often a file outside a sandbox
+    /// the app cannot see), unreadable, or not a regular file.
+    unreadable: usize,
+    /// The first added file's name.
+    first_added: Option<String>,
+    /// The first unreadable path's name, and why it could not be read.
+    first_unreadable: Option<(String, std::io::ErrorKind)>,
+}
+
+/// Appends unique regular files from `paths` into `target`.
 fn add_attachment_paths(
     target: &mut Vec<PathBuf>,
     paths: impl IntoIterator<Item = PathBuf>,
-) -> (usize, usize, usize, Option<String>) {
-    let mut added = 0usize;
-    let mut duplicates = 0usize;
-    let mut skipped_non_files = 0usize;
-    let mut first_name = None;
+) -> AddedAttachments {
+    let mut out = AddedAttachments::default();
+    let name_of = |path: &Path| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string())
+    };
     for path in paths {
-        if !path.is_file() {
-            skipped_non_files += 1;
-            continue;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.is_dir() => {
+                out.folders += 1;
+                continue;
+            }
+            result => {
+                out.unreadable += 1;
+                if out.first_unreadable.is_none() {
+                    let kind = result.err().map_or(std::io::ErrorKind::InvalidInput, |e| e.kind());
+                    out.first_unreadable = Some((name_of(&path), kind));
+                }
+                continue;
+            }
         }
         if target.contains(&path) {
-            duplicates += 1;
+            out.duplicates += 1;
             continue;
         }
-        if first_name.is_none() {
-            first_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string);
+        if out.first_added.is_none() {
+            out.first_added = Some(name_of(&path));
         }
         target.push(path);
-        added += 1;
+        out.added += 1;
     }
-    (added, duplicates, skipped_non_files, first_name)
+    out
 }
 
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A status line for `result`, and whether it is an error. `sandboxed` says
+/// the app runs in a Flatpak, where files outside the sandbox are invisible.
 fn summarize_added_attachments(
-    added: usize,
-    duplicates: usize,
-    skipped_non_files: usize,
-    first_name: Option<String>,
+    result: AddedAttachments,
+    sandboxed: bool,
 ) -> Option<(String, bool)> {
+    let AddedAttachments {
+        added,
+        duplicates,
+        folders,
+        unreadable,
+        first_added,
+        first_unreadable,
+    } = result;
     if added > 0 {
         let base = if added == 1 {
-            format!("Attached {}", first_name.as_deref().unwrap_or("1 file"))
+            format!("Attached {}", first_added.as_deref().unwrap_or("1 file"))
         } else {
             format!("Attached {added} files")
         };
-        let suffix = if skipped_non_files > 0 {
-            format!(
-                " (skipped {} non-file{})",
-                skipped_non_files,
-                if skipped_non_files == 1 { "" } else { "s" }
-            )
+        let mut skipped = Vec::new();
+        if folders > 0 {
+            skipped.push(plural(folders, "folder", "folders"));
+        }
+        if unreadable > 0 {
+            skipped.push(plural(unreadable, "unreadable file", "unreadable files"));
+        }
+        if skipped.is_empty() {
+            return Some((base, false));
+        }
+        return Some((format!("{base} (skipped {})", skipped.join(" and ")), false));
+    }
+    if let Some((name, kind)) = first_unreadable {
+        let what = if unreadable == 1 {
+            format!("\u{201c}{name}\u{201d}")
         } else {
-            String::new()
+            plural(unreadable, "file", "files")
         };
-        Some((format!("{base}{suffix}"), false))
-    } else if skipped_non_files > 0 {
-        Some((
-            "Only files can be attached (folders were skipped)".to_string(),
+        let message = match kind {
+            std::io::ErrorKind::NotFound if sandboxed => format!(
+                "Could not attach {what}: Filament Mail cannot see it from its sandbox. \
+                 Use Attach to choose it instead."
+            ),
+            std::io::ErrorKind::NotFound => format!("Could not attach {what}: it no longer exists."),
+            std::io::ErrorKind::PermissionDenied => {
+                format!("Could not attach {what}: permission denied.")
+            }
+            _ => format!("Could not attach {what}: only regular files can be attached."),
+        };
+        return Some((message, true));
+    }
+    if folders > 0 {
+        return Some((
+            "Folders cannot be attached. Attach the files inside them instead.".to_string(),
             true,
-        ))
-    } else if duplicates > 0 {
-        Some((
+        ));
+    }
+    if duplicates > 0 {
+        return Some((
             if duplicates == 1 {
                 "File is already attached".to_string()
             } else {
                 "Those files are already attached".to_string()
             },
             false,
-        ))
-    } else {
-        None
+        ));
     }
+    None
+}
+
+/// Whether the app runs in a Flatpak sandbox.
+fn sandboxed() -> bool {
+    Path::new("/.flatpak-info").exists()
 }
 
 fn total_attachment_bytes(paths: &[PathBuf]) -> u64 {
@@ -796,7 +861,8 @@ pub struct MailApp {
     compose_show_cc: bool,
     compose_show_bcc: bool,
     compose_subject: TextBuffer,
-    compose_body: TextBuffer,
+    /// The message, in the live Markdown editor Filament Edit uses.
+    compose_body: MarkdownEditor,
     compose_rich_html: bool,
     compose_attachments: Vec<PathBuf>,
     compose_in_reply_to: Option<String>,
@@ -922,8 +988,17 @@ pub struct MailApp {
     /// The thread `reader_scroll` belongs to; another thread starts at the top.
     reader_scroll_thread: Option<String>,
     reply_scroll: ScrollHandle,
-    compose_body_scroll: ScrollHandle,
     compose_fields_scroll: ScrollHandle,
+    /// Ticks while the mouse drags in the composer's body, to scroll it when
+    /// the pointer is past its top or bottom.
+    compose_drag_ticker: Option<gpui::Task<()>>,
+    /// The spelling dictionary, loaded in the background when the composer
+    /// first opens. `None` while loading or when no dictionary is installed.
+    spell: Option<SpellChecker>,
+    spell_requested: bool,
+    /// The misspelled word a context menu was opened on, with its
+    /// suggestions.
+    spell_menu: Option<(std::ops::Range<usize>, Vec<String>)>,
     palette_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     about_scroll: ScrollHandle,
@@ -1301,7 +1376,7 @@ impl MailApp {
             compose_show_cc: false,
             compose_show_bcc: false,
             compose_subject: TextBuffer::new(),
-            compose_body: TextBuffer::new(),
+            compose_body: composer::new_body_editor(""),
             compose_rich_html: true,
             compose_attachments: Vec::new(),
             compose_in_reply_to: None,
@@ -1390,8 +1465,11 @@ impl MailApp {
             reader_scroll: ScrollHandle::new(),
             reader_scroll_thread: None,
             reply_scroll: ScrollHandle::new(),
-            compose_body_scroll: ScrollHandle::new(),
             compose_fields_scroll: ScrollHandle::new(),
+            compose_drag_ticker: None,
+            spell: None,
+            spell_requested: false,
+            spell_menu: None,
             palette_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             about_scroll: ScrollHandle::new(),
@@ -3721,7 +3799,7 @@ impl MailApp {
         let split = |raw: &str| -> Vec<String> {
             raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
         };
-        let body_html = outgoing.rich_html.then(|| markdown_to_simple_html(&outgoing.body));
+        let body_html = outgoing.rich_html.then(|| email_html(&outgoing.body));
         let draft = SendDraft {
             account_id: cfg.id.clone(),
             to: split(&outgoing.to),
@@ -3868,6 +3946,7 @@ impl MailApp {
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.ensure_spell_checker(cx);
         self.compose_kind = ComposeKind::Reply;
         self.compose_reply_thread = Some(thread_id.clone());
         self.compose_draft = None;
@@ -3913,9 +3992,8 @@ impl MailApp {
         self.compose_reply_suffix = suffix;
         self.compose_reply_opened_rich = self.compose_rich_html;
         self.compose_body.set_text(body);
-        self.compose_body.place_cursor(cursor, false);
+        self.compose_body.buffer.place_cursor(cursor, false);
         self.compose_attachments = attachments;
-        self.compose_body_scroll.set_offset(point(px(0.0), px(0.0)));
         self.compose_fields_scroll.set_offset(point(px(0.0), px(0.0)));
         self.mark_compose_baseline();
         self.active_input = ActiveInput::ComposeBody;
@@ -3953,7 +4031,7 @@ impl MailApp {
     fn capture_expanded_reply(&self) -> ReturnedReply {
         let thread_id = self.compose_reply_thread.as_deref().unwrap_or("");
         let (typed, suffix) =
-            drafts::collapse_reply_text(self.compose_body.as_str(), self.compose_reply_suffix.as_deref());
+            drafts::collapse_reply_text(self.compose_body.buffer.as_str(), self.compose_reply_suffix.as_deref());
         let verbatim = suffix.is_none();
         let format_changed = self.compose_rich_html != self.compose_reply_opened_rich;
         let headers_differ = match self.plain_reply_fields(thread_id) {
@@ -4057,11 +4135,9 @@ impl MailApp {
         if self.selected_thread_id.is_none() {
             return;
         }
-        let (added, duplicates, skipped, first_name) =
-            add_attachment_paths(&mut self.quick_reply_attachments, paths);
-        if let Some((msg, is_err)) =
-            summarize_added_attachments(added, duplicates, skipped, first_name)
-        {
+        let result = add_attachment_paths(&mut self.quick_reply_attachments, paths);
+        let added = result.added;
+        if let Some((msg, is_err)) = summarize_added_attachments(result, sandboxed()) {
             if is_err {
                 self.set_error_in(ErrorScope::Reader, msg);
             } else {
@@ -4076,8 +4152,8 @@ impl MailApp {
     }
 
     fn attach_paths_to_compose(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let (added, duplicates, skipped, first_name) =
-            add_attachment_paths(&mut self.compose_attachments, paths);
+        let result = add_attachment_paths(&mut self.compose_attachments, paths);
+        let added = result.added;
         if added > 0
             && self
                 .compose_error
@@ -4086,9 +4162,7 @@ impl MailApp {
         {
             self.compose_error = None;
         }
-        if let Some((msg, is_err)) =
-            summarize_added_attachments(added, duplicates, skipped, first_name)
-        {
+        if let Some((msg, is_err)) = summarize_added_attachments(result, sandboxed()) {
             if is_err {
                 self.set_error_in(ErrorScope::Compose, msg);
             } else {
@@ -4133,12 +4207,12 @@ impl MailApp {
             self.compose_kind = ComposeKind::New;
         }
         self.compose_open = true;
+        self.ensure_spell_checker(cx);
         if let Some(acc) = &self.active_account {
             self.compose_account_id = acc.clone();
         }
         if fresh && let Some(sig) = self.signature_block(&self.compose_account_id) {
             self.compose_body.set_text(format!("\n\n{sig}"));
-            self.compose_body.place_cursor(0, false);
         }
         self.mark_compose_baseline();
         self.active_input = ActiveInput::ComposeTo;
@@ -4153,7 +4227,7 @@ impl MailApp {
         self.compose_cc.as_str().hash(&mut h);
         self.compose_bcc.as_str().hash(&mut h);
         self.compose_subject.as_str().hash(&mut h);
-        self.compose_body.as_str().hash(&mut h);
+        self.compose_body.buffer.as_str().hash(&mut h);
         self.compose_attachments.hash(&mut h);
         h.finish()
     }
@@ -4175,7 +4249,7 @@ impl MailApp {
                     && self.compose_cc.as_str().trim().is_empty()
                     && self.compose_bcc.as_str().trim().is_empty()
                     && self.compose_subject.as_str().trim().is_empty()
-                    && self.compose_body.as_str().trim().is_empty()
+                    && self.compose_body.buffer.as_str().trim().is_empty()
                     && self.compose_attachments.is_empty())
             }
         }
@@ -4242,6 +4316,7 @@ impl MailApp {
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.ensure_spell_checker(cx);
         self.compose_kind = ComposeKind::ReplyAll;
         self.compose_account_id = account_id;
         self.compose_to.set_text(to_addr);
@@ -4260,7 +4335,6 @@ impl MailApp {
             body.push_str(&quote);
         }
         self.compose_body.set_text(body);
-        self.compose_body.place_cursor(0, false);
         self.compose_attachments.clear();
         self.compose_in_reply_to = in_reply_to;
         self.compose_references = references;
@@ -4344,6 +4418,7 @@ impl MailApp {
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.ensure_spell_checker(cx);
         self.compose_kind = ComposeKind::Draft;
         self.compose_draft = Some((account_id.clone(), msg.id.clone()));
         self.compose_saved = None;
@@ -4354,7 +4429,7 @@ impl MailApp {
         self.compose_bcc.set_text(bcc_text);
         self.compose_show_bcc = !self.compose_bcc.is_empty();
         self.compose_subject.set_text(subject);
-        self.compose_body = TextBuffer::from_text(body);
+        self.compose_body.set_text(body);
         self.compose_attachments = attachments;
         self.compose_in_reply_to = msg.in_reply_to;
         self.compose_references = msg.references;
@@ -4382,6 +4457,7 @@ impl MailApp {
         self.about_open = false;
         self.close_settings();
         self.compose_open = true;
+        self.ensure_spell_checker(cx);
         self.compose_kind = ComposeKind::Forward;
         self.compose_account_id = account_id;
         self.compose_to.clear();
@@ -4394,8 +4470,7 @@ impl MailApp {
             Some(sig) => format!("\n\n{sig}{body}"),
             None => body,
         };
-        self.compose_body = TextBuffer::from_text(body);
-        self.compose_body.place_cursor(0, false);
+        self.compose_body.set_text(body);
         self.compose_attachments = attachments;
         self.compose_in_reply_to = None;
         self.compose_references.clear();
@@ -4601,7 +4676,7 @@ impl MailApp {
         } else {
             self.compose_subject.as_str().trim().to_string()
         };
-        let body = self.compose_body.as_str().trim().to_string();
+        let body = self.compose_body.buffer.as_str().trim().to_string();
 
         self.compose_discard_prompt = false;
         if let Err(err) = validate_compose(
@@ -4651,7 +4726,7 @@ impl MailApp {
             show_cc: self.compose_show_cc,
             show_bcc: self.compose_show_bcc,
             subject: self.compose_subject.as_str().to_string(),
-            body: self.compose_body.as_str().to_string(),
+            body: self.compose_body.buffer.as_str().to_string(),
             rich_html: self.compose_rich_html,
             attachments: self.compose_attachments.clone(),
             in_reply_to: self.compose_in_reply_to.clone(),
@@ -4716,7 +4791,7 @@ impl MailApp {
         };
         let body_html = snapshot
             .rich_html
-            .then(|| markdown_to_simple_html(&body));
+            .then(|| email_html(&body));
         let draft = SendDraft {
             account_id: cfg.id.clone(),
             to: split_addrs(&to_raw),
@@ -4746,7 +4821,7 @@ impl MailApp {
         self.compose_show_cc = false;
         self.compose_show_bcc = false;
         self.compose_subject.clear();
-        self.compose_body.clear();
+        self.compose_body.set_text("");
         self.compose_attachments.clear();
         self.compose_in_reply_to = None;
         self.compose_references.clear();
@@ -4777,7 +4852,7 @@ impl MailApp {
         self.compose_show_cc = snap.show_cc;
         self.compose_show_bcc = snap.show_bcc;
         self.compose_subject.set_text(snap.subject);
-        self.compose_body = TextBuffer::from_text(snap.body);
+        self.compose_body.set_text(snap.body);
         self.compose_rich_html = snap.rich_html;
         self.compose_attachments = snap.attachments;
         self.compose_in_reply_to = snap.in_reply_to;
@@ -6098,7 +6173,7 @@ impl MailApp {
             ActiveInput::ComposeCc => Some(&self.compose_cc),
             ActiveInput::ComposeBcc => Some(&self.compose_bcc),
             ActiveInput::ComposeSubject => Some(&self.compose_subject),
-            ActiveInput::ComposeBody => Some(&self.compose_body),
+            ActiveInput::ComposeBody => Some(&self.compose_body.buffer),
             ActiveInput::AddDisplayName => Some(&self.add_display_name),
             ActiveInput::AddEmail => Some(&self.add_email),
             ActiveInput::AddPassword => Some(&self.add_password),
@@ -6122,7 +6197,7 @@ impl MailApp {
             ActiveInput::ComposeCc => Some(&mut self.compose_cc),
             ActiveInput::ComposeBcc => Some(&mut self.compose_bcc),
             ActiveInput::ComposeSubject => Some(&mut self.compose_subject),
-            ActiveInput::ComposeBody => Some(&mut self.compose_body),
+            ActiveInput::ComposeBody => Some(&mut self.compose_body.buffer),
             ActiveInput::AddDisplayName => Some(&mut self.add_display_name),
             ActiveInput::AddEmail => Some(&mut self.add_email),
             ActiveInput::AddPassword => Some(&mut self.add_password),
@@ -6152,6 +6227,9 @@ impl MailApp {
             | ActiveInput::ComposeBcc
             | ActiveInput::ComposeSubject
             | ActiveInput::ComposeBody => {
+                if input == ActiveInput::ComposeBody {
+                    self.compose_body.reanalyze();
+                }
                 self.suggest_index = 0;
                 self.suggest_hidden = false;
                 self.autosave_compose_soon(cx)
@@ -6235,6 +6313,17 @@ impl MailApp {
             }
             return;
         }
+        if self.compose_body.is_dragging() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                if self.compose_body.drag_to(ev.position, ev.modifiers.control) {
+                    cx.notify();
+                }
+            } else {
+                // The button came up where this window could not see it.
+                self.end_compose_drag(None, cx);
+            }
+            return;
+        }
         let Some(input) = self.text_drag else {
             return;
         };
@@ -6258,10 +6347,13 @@ impl MailApp {
 
     fn on_text_drag_up(
         &mut self,
-        _ev: &MouseUpEvent,
+        ev: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.compose_body.is_dragging() {
+            self.end_compose_drag(Some(ev.modifiers.control), cx);
+        }
         self.finish_pane_drag(cx);
         self.finish_text_drag(cx);
         self.finish_plain_drag();
@@ -6328,6 +6420,14 @@ impl MailApp {
             return;
         }
 
+        // Escape while dragging text in the composer puts it back.
+        if key == "escape" && self.compose_body.cancel_text_drag() {
+            self.compose_drag_ticker = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // "Delete permanently?" takes every key: Enter deletes, Esc keeps it.
         if self.pending_permanent_delete.is_some() {
             match key {
@@ -6377,6 +6477,16 @@ impl MailApp {
         {
             self.compose_error = None;
             cx.notify();
+        }
+
+        // Formatting and spelling keys in the message win over app shortcuts (Ctrl+B
+        // is bold there, not the sidebar).
+        if self.compose_open
+            && self.active_input == ActiveInput::ComposeBody
+            && self.compose_body_shortcut(ks, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
 
         // Shortcuts that work anywhere, over dialogs too. Single keys among them are
@@ -6493,7 +6603,12 @@ impl MailApp {
                 return;
             }
 
-            if key == "tab" && self.compose_open {
+            // Tab moves between the composer's fields, except on a list in the
+            // message, where it indents (Shift+Tab outdents).
+            if key == "tab"
+                && self.compose_open
+                && !(self.active_input == ActiveInput::ComposeBody && self.compose_body.tab_indents())
+            {
                 // Shift+Tab goes back a field.
                 let order = self.compose_tab_order();
                 self.active_input = step_in_order(&order, self.active_input, !ks.modifiers.shift);
@@ -6516,7 +6631,9 @@ impl MailApp {
             let multiline = active.is_multiline();
             let masked = active.is_masked();
 
-            let outcome = if let Some(buf) = self.active_buffer_mut() {
+            let outcome = if active == ActiveInput::ComposeBody {
+                self.compose_body.handle_key(ks, cx)
+            } else if let Some(buf) = self.active_buffer_mut() {
                 buf.handle_keystroke(ks, multiline, masked, cx)
             } else {
                 InputKeyOutcome::Ignored
@@ -10337,682 +10454,6 @@ impl MailApp {
         col.into_any_element()
     }
 
-    /// The composer. `page` is the desktop layout: an editor that takes over the reading
-    /// pane (beside the rail and list) until the message is sent, saved or closed. Otherwise it is the modal dialog the phone layout uses.
-    fn render_compose_modal(
-        &self,
-        theme: &FilamentTheme,
-        viewport_w: f32,
-        viewport_h: Pixels,
-        page: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut account_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
-        for acc in &self.store.accounts {
-            let acc_id = acc.id.clone();
-            let active = self.compose_account_id == acc.id;
-            account_row = account_row.child(
-                fl_button(
-                    SharedString::from(format!("comp-acc-{}", acc.id)),
-                    format!("{} ({})", acc.label, acc.email),
-                    None,
-                    if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.compose_account_id = acc_id.clone();
-                    cx.notify();
-                })),
-            );
-        }
-
-        let to_active = self.active_input == ActiveInput::ComposeTo;
-        let cc_active = self.active_input == ActiveInput::ComposeCc;
-        let bcc_active = self.active_input == ActiveInput::ComposeBcc;
-        let subj_active = self.active_input == ActiveInput::ComposeSubject;
-        let body_active = self.active_input == ActiveInput::ComposeBody;
-
-        let has_error = |field: ComposeField| {
-            self.compose_error
-                .as_ref()
-                .is_some_and(|e| e.field == Some(field))
-        };
-        let field_error = |field: ComposeField| {
-            self.compose_error
-                .as_ref()
-                .filter(|e| e.field == Some(field))
-                .map(|e| {
-                    div()
-                        .text_color(theme.sig)
-                        .text_size(px(13.0))
-                        .child(e.message.clone())
-                })
-        };
-        let send_error = self
-            .compose_error
-            .as_ref()
-            .filter(|e| e.field.is_none())
-            .map(|e| {
-                fl_notice(NoticeKind::Error, "Message not sent", e.message.clone(), None, theme)
-            });
-
-        // On the page the body takes the height the header, fields and toolbar leave.
-        let body_h = (viewport_h - px(TITLEBAR_HEIGHT + 400.0)).max(px(280.0));
-        let mut fields_col = div()
-            .id("compose-fields")
-            .when(page, |d| d.w_full().max_w(px(940.0)).mx_auto().px(px(28.0)).py(px(20.0)))
-            .when(!page, |d| d.p(px(20.0)))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .children(send_error)
-            .children(self.render_error_banner(ErrorScope::Compose, theme, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_color(theme.mute).text_size(px(13.0)).child("From"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(
-                                        fl_button(
-                                            "comp-toggle-cc",
-                                            if self.compose_show_cc { "Hide Cc" } else { "+ Cc" },
-                                            None,
-                                            ButtonVariant::Ghost,
-                                            theme,
-                                        )
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.compose_show_cc = !this.compose_show_cc;
-                                            if this.compose_show_cc {
-                                                this.active_input = ActiveInput::ComposeCc;
-                                            }
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        fl_button(
-                                            "comp-toggle-bcc",
-                                            if self.compose_show_bcc { "Hide Bcc" } else { "+ Bcc" },
-                                            None,
-                                            ButtonVariant::Ghost,
-                                            theme,
-                                        )
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.compose_show_bcc = !this.compose_show_bcc;
-                                            if this.compose_show_bcc {
-                                                this.active_input = ActiveInput::ComposeBcc;
-                                            }
-                                            cx.notify();
-                                        })),
-                                    ),
-                            ),
-                    )
-                    .child(account_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("To"))
-                    .child(
-                        div()
-                            .id("compose-to-field")
-                            .h(theme.sp(38.0))
-                            .px(px(12.0))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(if to_active {
-                                theme.sig
-                            } else if has_error(ComposeField::To) {
-                                theme.danger
-                            } else {
-                                theme.line
-                            })
-                            .flex()
-                            .items_center()
-                            .editor_pointer(ActiveInput::ComposeTo, cx)
-                            .context_menu(ContextTarget::Input(ActiveInput::ComposeTo), cx)
-                            .child(self.compose_to.render_content(
-                                "recipient@example.com (comma-separated)",
-                                to_active,
-                                false,
-                                false,
-                                14.0,
-                                20.0,
-                                theme,
-                            )),
-                    )
-                    .children(self.render_suggestions(ActiveInput::ComposeTo, theme, cx))
-                    .children(field_error(ComposeField::To)),
-            );
-
-        if self.compose_show_cc {
-            fields_col = fields_col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Cc"))
-                    .child(
-                        div()
-                            .id("compose-cc-field")
-                            .h(theme.sp(36.0))
-                            .px(px(12.0))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(if cc_active {
-                                theme.sig
-                            } else if has_error(ComposeField::Cc) {
-                                theme.danger
-                            } else {
-                                theme.line
-                            })
-                            .flex()
-                            .items_center()
-                            .editor_pointer(ActiveInput::ComposeCc, cx)
-                            .context_menu(ContextTarget::Input(ActiveInput::ComposeCc), cx)
-                            .child(self.compose_cc.render_content(
-                                "cc@example.com",
-                                cc_active,
-                                false,
-                                false,
-                                14.0,
-                                20.0,
-                                theme,
-                            )),
-                    )
-                    .children(self.render_suggestions(ActiveInput::ComposeCc, theme, cx))
-                    .children(field_error(ComposeField::Cc)),
-            );
-        }
-
-        if self.compose_show_bcc {
-            fields_col = fields_col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Bcc"))
-                    .child(
-                        div()
-                            .id("compose-bcc-field")
-                            .h(theme.sp(36.0))
-                            .px(px(12.0))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(if bcc_active {
-                                theme.sig
-                            } else if has_error(ComposeField::Bcc) {
-                                theme.danger
-                            } else {
-                                theme.line
-                            })
-                            .flex()
-                            .items_center()
-                            .editor_pointer(ActiveInput::ComposeBcc, cx)
-                            .context_menu(ContextTarget::Input(ActiveInput::ComposeBcc), cx)
-                            .child(self.compose_bcc.render_content(
-                                "bcc@example.com",
-                                bcc_active,
-                                false,
-                                false,
-                                14.0,
-                                20.0,
-                                theme,
-                            )),
-                    )
-                    .children(self.render_suggestions(ActiveInput::ComposeBcc, theme, cx))
-                    .children(field_error(ComposeField::Bcc)),
-            );
-        }
-
-        let fmt_toolbar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .child(
-                        fl_button("fmt-bold", "B", None, ButtonVariant::Secondary, theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compose_body.wrap_selection("**", "**", "bold");
-                                this.active_input = ActiveInput::ComposeBody;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        fl_button("fmt-italic", "I", None, ButtonVariant::Secondary, theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compose_body.wrap_selection("*", "*", "italic");
-                                this.active_input = ActiveInput::ComposeBody;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        fl_button("fmt-code", "Code", None, ButtonVariant::Secondary, theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compose_body.wrap_selection("`", "`", "code");
-                                this.active_input = ActiveInput::ComposeBody;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        fl_button("fmt-quote", "Quote", None, ButtonVariant::Secondary, theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compose_body.prefix_current_line("> ");
-                                this.active_input = ActiveInput::ComposeBody;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        fl_button("fmt-list", "List", None, ButtonVariant::Secondary, theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compose_body.prefix_current_line("- ");
-                                this.active_input = ActiveInput::ComposeBody;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        fl_button("fmt-link", "Link", None, ButtonVariant::Secondary, theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compose_body.wrap_selection("[", "](https://)", "text");
-                                this.active_input = ActiveInput::ComposeBody;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                fl_button(
-                    "fmt-mode",
-                    if self.compose_rich_html {
-                        "Format: Rich MD→HTML"
-                    } else {
-                        "Format: Plain text"
-                    },
-                    None,
-                    ButtonVariant::Ghost,
-                    theme,
-                )
-                .h(px(26.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.compose_rich_html = !this.compose_rich_html;
-                    cx.notify();
-                })),
-            );
-
-        fields_col = fields_col
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_color(theme.mute).text_size(px(13.0)).child("Subject"))
-                    .child(
-                        div()
-                            .id("compose-subj-field")
-                            .h(theme.sp(38.0))
-                            .px(px(12.0))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(if subj_active { theme.sig } else { theme.line })
-                            .flex()
-                            .items_center()
-                            .editor_pointer(ActiveInput::ComposeSubject, cx)
-                            .context_menu(ContextTarget::Input(ActiveInput::ComposeSubject), cx)
-                            .child(self.compose_subject.render_content(
-                                "Subject line",
-                                subj_active,
-                                false,
-                                false,
-                                14.0,
-                                20.0,
-                                theme,
-                            )),
-                    ),
-            )
-            .child(fmt_toolbar)
-            .child(fl_yscroll_max(
-                &self.compose_body_scroll,
-                theme,
-                "compose-body-sb",
-                if page { body_h } else { px(260.0) },
-                div()
-                    .id("compose-body-field")
-                    .w_full()
-                    .min_w_0()
-                    .min_h(if page { body_h } else { theme.sp(160.0) })
-                    .p(px(12.0))
-                    .bg(theme.bg)
-                    .border_1()
-                    .border_color(if body_active {
-                        theme.sig
-                    } else if has_error(ComposeField::Body) {
-                        theme.danger
-                    } else {
-                        theme.line
-                    })
-                    .editor_pointer(ActiveInput::ComposeBody, cx)
-                    .context_menu(ContextTarget::Input(ActiveInput::ComposeBody), cx)
-                    .child(self.compose_body.render_in(
-                        "Write your message (supports **bold**, *italic*, `code`, > quote, - lists)…",
-                        body_active,
-                        false,
-                        true,
-                        14.0,
-                        20.0,
-                        theme,
-                        Some(self.compose_body_scroll.clone()),
-                    )),
-            ));
-
-        fields_col = fields_col.children(field_error(ComposeField::Body));
-
-        if !self.compose_attachments.is_empty() {
-            fields_col = fields_col.child(self.render_outgoing_attachments(
-                "comp-att",
-                &self.compose_attachments,
-                true,
-                theme,
-                cx,
-            ));
-        }
-
-        let drop_sig = theme.sig;
-        let drop_bg = theme.surf2;
-        let title = if page && !self.compose_subject.is_empty() {
-            self.compose_subject.as_str().trim().to_string()
-        } else {
-            self.compose_kind.title().to_string()
-        };
-        let panel = fl_panel(theme, false, true)
-            .id("compose-modal-panel")
-            .occlude()
-            .when(page, |p| p.w_full().flex_1().min_h_0().border_0())
-            .when(!page, |p| p.w(responsive_modal_width(viewport_w, 680.0)))
-            .flex()
-            .flex_col()
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_color(drop_sig).bg(drop_bg)
-            })
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.attach_paths_to_compose(paths.paths().to_vec(), cx);
-            }))
-            .child(
-                div()
-                    .px(px(20.0))
-                    .pt(px(16.0))
-                    .pb(px(12.0))
-                    .border_b_1()
-                    .border_color(theme.line.opacity(0.45))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(theme.ink)
-                            .text_size(theme.sz(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(self.compose_reply_thread.is_some(), |row| {
-                                row.child(
-                                    fl_icon_button(
-                                        "btn-compose-collapse",
-                                        Icon::Collapse,
-                                        "Back to reply",
-                                        self.hint(Command::ExpandReply),
-                                        ButtonVariant::Ghost,
-                                        None,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.collapse_reply_composer(true, cx);
-                                    })),
-                                )
-                            })
-                            .child(
-                                fl_icon_button(
-                                    "btn-compose-close",
-                                    Icon::Close,
-                                    "Close",
-                                    Some("Esc".into()),
-                                    ButtonVariant::Ghost,
-                                    None,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.request_close_compose(cx))),
-                            ),
-                    ),
-            )
-            .child(
-                fl_yscroll_max(
-                    &self.compose_fields_scroll,
-                    theme,
-                    "compose-fields-sb",
-                    if page {
-                        viewport_h
-                    } else {
-                        dialog_body_max(viewport_h, 112.0, 200.0)
-                    },
-                    fields_col,
-                )
-                .when(page, |d| d.flex_1().min_h_0()),
-            )
-            .child({
-                let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
-                if self.compose_discard_prompt {
-                    div()
-                        .px(px(if mobile { 14.0 } else { 20.0 }))
-                        .py(px(12.0))
-                        .border_t_1()
-                        .border_color(theme.line.opacity(0.45))
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .text_color(theme.ink)
-                                .text_size(theme.sz(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Discard this message?"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .child(
-                                    fl_button(
-                                        "btn-compose-keep",
-                                        "Keep editing",
-                                        None,
-                                        ButtonVariant::Secondary,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.compose_discard_prompt = false;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    fl_button(
-                                        "btn-compose-save-instead",
-                                        "Save draft",
-                                        None,
-                                        ButtonVariant::Secondary,
-                                        theme,
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_and_close_compose(cx)),
-                                    ),
-                                )
-                                .child(
-                                    fl_button(
-                                        "btn-compose-discard",
-                                        "Discard",
-                                        None,
-                                        ButtonVariant::Danger,
-                                        theme,
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.discard_compose(cx)),
-                                    ),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    let attach_btn: AnyElement = if mobile {
-                        fl_icon_button_untipped(
-                            "btn-compose-attach",
-                            Icon::Paperclip,
-                            ButtonVariant::Secondary,
-                            None,
-                            theme,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
-                        )
-                        .into_any_element()
-                    } else {
-                        fl_button_with_icon(
-                            "btn-compose-attach",
-                            Icon::Paperclip,
-                            "Attach file",
-                            None,
-                            ButtonVariant::Secondary,
-                            theme,
-                        )
-                        .tooltip(fl_tooltip(
-                            "Attach files (or drag & drop onto this dialog)",
-                            None,
-                            theme,
-                        ))
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.pick_compose_attachments(cx)),
-                        )
-                        .into_any_element()
-                    };
-                    div()
-                        .px(px(if mobile { 12.0 } else { 20.0 }))
-                        .pt(px(8.0))
-                        .pb(px(16.0))
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(attach_btn)
-                                .child(
-                                    fl_button(
-                                        "btn-compose-draft",
-                                        if mobile { "Draft" } else { "Save draft" },
-                                        None,
-                                        ButtonVariant::Ghost,
-                                        theme,
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_compose_draft(cx)),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    fl_button(
-                                        "btn-compose-cancel",
-                                        "Cancel",
-                                        None,
-                                        ButtonVariant::Secondary,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_close_compose(cx)
-                                    })),
-                                )
-                                .child(
-                                    fl_button_with_icon(
-                                        "btn-compose-send",
-                                        Icon::Send,
-                                        "Send",
-                                        None,
-                                        ButtonVariant::Signal,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx))),
-                                ),
-                        )
-                        .into_any_element()
-                }
-            });
-
-        panel.into_any_element()
-    }
-
     fn render_add_account_modal(
         &self,
         theme: &FilamentTheme,
@@ -12777,19 +12218,37 @@ mod ui_tests {
         std::fs::write(&f2, b"png").unwrap();
         std::fs::create_dir_all(&sub).unwrap();
 
+        let missing = dir.join("outside-the-sandbox.pdf");
         let mut list = Vec::new();
-        let (added, dups, skipped, first) =
-            add_attachment_paths(&mut list, vec![f1.clone(), f1.clone(), sub.clone(), f2.clone()]);
-        assert_eq!((added, dups, skipped), (2, 1, 1));
-        assert_eq!(first.as_deref(), Some("notes.txt"));
+        let result = add_attachment_paths(
+            &mut list,
+            vec![f1.clone(), f1.clone(), sub.clone(), missing.clone(), f2.clone()],
+        );
+        assert_eq!(
+            (result.added, result.duplicates, result.folders, result.unreadable),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(result.first_added.as_deref(), Some("notes.txt"));
         assert_eq!(list, vec![f1.clone(), f2.clone()]);
         assert!(validate_attachment_paths(&list).is_ok());
         assert_eq!(total_attachment_bytes(&list), 8);
 
-        let (summary, is_err) = summarize_added_attachments(added, dups, skipped, first).unwrap();
+        let (summary, is_err) = summarize_added_attachments(result, false).unwrap();
         assert!(!is_err);
-        assert!(summary.contains("Attached 2 files"), "{summary}");
-        assert!(summary.contains("skipped 1 non-file"), "{summary}");
+        assert_eq!(summary, "Attached 2 files (skipped 1 folder and 1 unreadable file)");
+
+        // A path the app cannot see is not reported as a folder.
+        let only_missing = add_attachment_paths(&mut list, vec![missing.clone()]);
+        let (summary, is_err) = summarize_added_attachments(only_missing, true).unwrap();
+        assert!(is_err);
+        assert!(summary.contains("\u{201c}outside-the-sandbox.pdf\u{201d}"), "{summary}");
+        assert!(summary.contains("sandbox"), "{summary}");
+        assert!(!summary.to_lowercase().contains("folder"), "{summary}");
+
+        let only_folder = add_attachment_paths(&mut list, vec![sub.clone()]);
+        let (summary, is_err) = summarize_added_attachments(only_folder, false).unwrap();
+        assert!(is_err);
+        assert!(summary.starts_with("Folders cannot be attached"), "{summary}");
 
         assert!(validate_attachment_paths(&[sub]).is_err());
         assert!(validate_attachment_paths(&[dir.join("missing.pdf")]).is_err());

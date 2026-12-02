@@ -1,7 +1,7 @@
 //! An open document: its text and undo history (in the editor), where it
 //! lives on disk, and how the buffer relates to what is on disk now.
 
-use crate::editor::MarkdownEditor;
+use filament_ui::MarkdownEditor;
 use md_core::HugoSite;
 use std::path::{Path, PathBuf};
 

@@ -83,9 +83,9 @@ Bundled fonts: **Geist** and **Geist Mono** (SIL Open Font License 1.1) are embe
 
 ## Workspace
 
-- `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` text editing, menus, scrollbars, the Braille field, and the bundled fonts.
+- `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` text editing, the live Markdown editor both apps write in, menus, scrollbars, the Braille field, and the bundled fonts.
 - `crates/mail-core` — Filament Mail's UI-free protocol and storage layer (IMAP/SMTP, OAuth, MIME, SQLite cache).
-- `crates/md-core` — Filament Edit's UI-free Markdown analysis, editing transforms, spell checking, and config.
+- `crates/md-core` — UI-free Markdown analysis, editing transforms, spell checking, and Edit's config, plus the HTML Filament Mail sends for Markdown messages.
 - `apps/filament-mail` — the Filament Mail app (desktop binary and Android library).
 - `apps/filament-edit` — the Filament Edit app.
 - `apps/filament-mcp` — a read-only MCP server over Filament Mail's local cache.

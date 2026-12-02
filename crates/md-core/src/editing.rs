@@ -290,9 +290,229 @@ pub fn indent_selection(text: &str, cursor: usize, anchor: usize, outdent: bool)
     }
 }
 
+/// A block prefix that [`toggle_line_prefix`] adds to or removes from lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinePrefix {
+    /// `- `
+    Bullet,
+    /// `1. `, `2. `, …
+    Numbered,
+    /// `- [ ] `
+    Task,
+    /// `> `
+    Quote,
+}
+
+/// The list marker a line starts with (after `indent` bytes), as
+/// `(kind, length)`. Quotes are not list markers.
+fn list_marker(rest: &str) -> Option<(LinePrefix, usize)> {
+    let b = rest.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'-' | b'*' | b'+') && b[1] == b' ' {
+        if b.len() >= 5
+            && b[2] == b'['
+            && matches!(b[3], b' ' | b'x' | b'X')
+            && b[4] == b']'
+            && (b.len() == 5 || b[5] == b' ')
+        {
+            return Some((LinePrefix::Task, if b.len() == 5 { 5 } else { 6 }));
+        }
+        return Some((LinePrefix::Bullet, 2));
+    }
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=9).contains(&digits)
+        && b.len() >= digits + 2
+        && matches!(b[digits], b'.' | b')')
+        && b[digits + 1] == b' '
+    {
+        return Some((LinePrefix::Numbered, digits + 2));
+    }
+    None
+}
+
+/// The prefix of kind `kind` that `rest` (a line after its indent) starts
+/// with, as its byte length.
+fn prefix_len_of(rest: &str, kind: LinePrefix) -> Option<usize> {
+    match kind {
+        LinePrefix::Quote => {
+            if rest.starts_with("> ") {
+                Some(2)
+            } else if rest.starts_with('>') {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        _ => list_marker(rest)
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, len)| len),
+    }
+}
+
+/// Turns the line(s) covered by `anchor..cursor` into bullet, numbered, task
+/// or quoted lines, or back into plain lines when every one already is.
+/// Switching between list kinds replaces the old marker; quoting keeps a list
+/// marker inside the quote. In a selection of several lines, blank lines are
+/// left alone. A numbered list continues the numbering of a numbered line
+/// right above it.
+pub fn toggle_line_prefix(text: &str, cursor: usize, anchor: usize, kind: LinePrefix) -> TextEdit {
+    let sel_start = cursor.min(anchor);
+    let sel_end = cursor.max(anchor);
+    let (first_line_start, _) = line_bounds(text, sel_start);
+    let (_, last_line_end) = line_bounds(text, sel_end);
+    let slice = &text[first_line_start..last_line_end];
+    let lines: Vec<&str> = slice.split('\n').collect();
+    let single = lines.len() == 1;
+    let counts = |line: &str| single || !line.trim().is_empty();
+    let indent_of = |line: &str| {
+        line.bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count()
+    };
+
+    let remove = lines
+        .iter()
+        .filter(|l| counts(l))
+        .all(|l| prefix_len_of(&l[indent_of(l)..], kind).is_some());
+
+    let mut number = 1u64;
+    if kind == LinePrefix::Numbered && !remove && first_line_start > 0 {
+        let (prev_start, prev_end) = line_bounds(text, first_line_start - 1);
+        let prev = &text[prev_start..prev_end];
+        let rest = &prev[indent_of(prev)..];
+        if let Some((LinePrefix::Numbered, len)) = list_marker(rest) {
+            number = rest[..len - 2]
+                .parse::<u64>()
+                .unwrap_or(0)
+                .saturating_add(1);
+        }
+    }
+
+    // Per line: (start in `slice`, length, indent, old prefix length, new prefix length).
+    let mut spans: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(lines.len());
+    let mut out = String::with_capacity(slice.len() + lines.len() * 4);
+    let mut offset = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let indent = indent_of(line);
+        let rest = &line[indent..];
+        let (old_len, new_prefix) = if !counts(line) {
+            (0, String::new())
+        } else if remove {
+            (prefix_len_of(rest, kind).unwrap_or(0), String::new())
+        } else {
+            let old_len = match kind {
+                LinePrefix::Quote => 0,
+                _ => list_marker(rest).map_or(0, |(_, len)| len),
+            };
+            let prefix = match kind {
+                LinePrefix::Bullet => "- ".to_string(),
+                LinePrefix::Task => "- [ ] ".to_string(),
+                LinePrefix::Quote => "> ".to_string(),
+                LinePrefix::Numbered => {
+                    let p = format!("{number}. ");
+                    number += 1;
+                    p
+                }
+            };
+            (old_len, prefix)
+        };
+        out.push_str(&line[..indent]);
+        out.push_str(&new_prefix);
+        out.push_str(&rest[old_len..]);
+        spans.push((offset, line.len(), indent, old_len, new_prefix.len()));
+        offset += line.len() + 1;
+    }
+
+    // Maps an offset in the old text to the new text.
+    let map = |pos: usize| -> usize {
+        let rel = pos - first_line_start;
+        let mut delta: isize = 0;
+        for &(start, len, indent, old_len, new_len) in &spans {
+            let prefix_start = start + indent;
+            let line_delta = new_len as isize - old_len as isize;
+            if rel <= start + len {
+                let new_rel = if rel < prefix_start {
+                    rel as isize + delta
+                } else if rel < prefix_start + old_len {
+                    (prefix_start + new_len) as isize + delta
+                } else {
+                    rel as isize + delta + line_delta
+                };
+                return first_line_start + new_rel.max(0) as usize;
+            }
+            delta += line_delta;
+        }
+        (first_line_start as isize + rel as isize + delta) as usize
+    };
+
+    TextEdit {
+        range: first_line_start..last_line_end,
+        replacement: out,
+        cursor: map(cursor),
+        anchor: map(anchor),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply(text: &str, edit: &TextEdit) -> String {
+        let mut s = text.to_string();
+        s.replace_range(edit.range.clone(), &edit.replacement);
+        s
+    }
+
+    #[test]
+    fn line_prefixes_toggle_on_and_off() {
+        let t = "Milk";
+        let e = toggle_line_prefix(t, 2, 2, LinePrefix::Bullet);
+        assert_eq!(apply(t, &e), "- Milk");
+        assert_eq!(e.cursor, 4);
+        let t2 = apply(t, &e);
+        let e2 = toggle_line_prefix(&t2, e.cursor, e.anchor, LinePrefix::Bullet);
+        assert_eq!(apply(&t2, &e2), "Milk");
+        assert_eq!(e2.cursor, 2);
+
+        // A caret inside the old marker lands after the new one.
+        let t = "- Milk";
+        let e = toggle_line_prefix(t, 1, 1, LinePrefix::Task);
+        assert_eq!(apply(t, &e), "- [ ] Milk");
+        assert_eq!(e.cursor, 6);
+    }
+
+    #[test]
+    fn line_prefixes_cover_every_selected_line() {
+        let t = "a\n\nb\nc";
+        let e = toggle_line_prefix(t, t.len(), 0, LinePrefix::Numbered);
+        assert_eq!(apply(t, &e), "1. a\n\n2. b\n3. c");
+        assert_eq!((e.anchor, e.cursor), (3, 15));
+
+        let t = "1. a\n2. b";
+        let e = toggle_line_prefix(t, 0, t.len(), LinePrefix::Numbered);
+        assert_eq!(apply(t, &e), "a\nb");
+
+        // Switching kind replaces the marker; quoting keeps it.
+        let t = "- a\n- b";
+        let e = toggle_line_prefix(t, 0, t.len(), LinePrefix::Numbered);
+        assert_eq!(apply(t, &e), "1. a\n2. b");
+        let e = toggle_line_prefix(t, 0, t.len(), LinePrefix::Quote);
+        assert_eq!(apply(t, &e), "> - a\n> - b");
+
+        // Indentation stays in front of the marker.
+        let t = "- a\n  b";
+        let e = toggle_line_prefix(t, t.len(), t.len(), LinePrefix::Bullet);
+        assert_eq!(apply(t, &e), "- a\n  - b");
+    }
+
+    #[test]
+    fn numbering_continues_the_list_above() {
+        let t = "1. a\n2. b\nc";
+        let e = toggle_line_prefix(t, t.len(), t.len(), LinePrefix::Numbered);
+        assert_eq!(apply(t, &e), "1. a\n2. b\n3. c");
+    }
 
     #[test]
     fn smart_enter_continues_and_exits_lists() {

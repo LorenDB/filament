@@ -9,11 +9,11 @@ The shipped target is Linux (Wayland/X11, Vulkan). The apps share one `Cargo.loc
 
 ## Workspace
 
-- `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` (undo, IME marked text, word/line selection, text moves), menus, scrollbars, the Braille field, bundled fonts. No app logic.
+- `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` (undo, IME marked text, word/line selection, text moves), `MarkdownEditor` (the live Markdown editor in `markdown_editor.rs`, used by Edit and Mail's composer), menus, scrollbars, the Braille field, bundled fonts. No app logic.
 - `crates/mail-core` — Mail's UI-free protocol and storage layer: IMAP/SMTP, OAuth, MIME parsing, SQLite cache, sync state, bug-report bundles. Most of Mail's tests live here.
-- `crates/md-core` — Edit's UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, config.
-- `apps/filament-mail` — Mail's desktop binary and Android library. `app.rs` holds most app state and rendering; `app/{shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
-- `apps/filament-edit` — Edit's binary. `app.rs` holds app state and rendering; `editor.rs` is the live-rendered editor (a `MarkdownEditor` around a `TextBuffer`); `document.rs` tracks each open document against the file on disk; `workspace.rs` scans folders; `watcher.rs` reports file changes.
+- `crates/md-core` — the UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, Edit's config, and `email_html` (the HTML Mail sends for a Markdown message).
+- `apps/filament-mail` — Mail's desktop binary and Android library. `app.rs` holds most app state and rendering; `app/{composer,shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
+- `apps/filament-edit` — Edit's binary. `app.rs` holds app state and rendering; `document.rs` tracks each open document against the file on disk; `workspace.rs` scans folders; `watcher.rs` reports file changes.
 - `apps/filament-mcp` — read-only MCP server over Mail's cache. It never migrates or writes.
 
 Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic. `filament-ui` changes reach every app: build the whole workspace (`cargo build --workspace`), not just the app you are working on.
@@ -41,7 +41,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 
 - Prefer `FilamentTheme` tokens and `fl_*` helpers over hardcoded styling; both light and dark themes must work. When two apps need the same widget, move it into `filament-ui` rather than copying it (the title bar's `fl_window_maximize_glyph` is an example).
 - Each app's `AppShell` paints `BrailleField` as a sibling of the app view. Nesting it inside would re-render the whole app on every animation tick — preserve this split.
-- Text editing lives in `filament-ui`'s `TextBuffer`, so improvements made for Edit's editor reach Mail's text fields and composer too.
+- Text editing lives in `filament-ui`'s `TextBuffer`, so improvements made for Edit's editor reach Mail's text fields too. Edit's document and Mail's message body are both a `MarkdownEditor`; Mail sends the body as `md_core::email_html`, rendered from the same analysis the editor styles, so the email looks like what was written.
 - Touchscreens are handled in `patches/gpui` (`platform/linux/touch.rs`; Android has its own): apps see a tap as a left click, a drag as pixel `ScrollWheelEvent`s with momentum, and a long press as a right click. Mark client-drawn title bars with `.window_control_area(WindowControlArea::Drag)` so a touch drag there moves the window on Wayland.
 
 ### Filament Mail

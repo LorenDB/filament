@@ -7,12 +7,13 @@ use crate::workspace::{
     FolderScan, change_affects_folder, disambiguators, normalize_path, scan_folder,
 };
 use filament_ui::{
-    BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, FONT_MONO,
-    FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MenuItem,
-    SelectUnit, StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT,
-    canonical_key, clamp_zoom_percent, fl_button, fl_button_with_icon, fl_chip, fl_icon,
-    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square,
-    fl_tooltip, fl_window_maximize_glyph, fl_yscroll_overlay, menu_first_selectable, menu_step,
+    BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, DRAG_TICK,
+    DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT,
+    MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit, StatusKind, TextBuffer,
+    ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent, fl_button,
+    fl_button_with_icon, fl_chip, fl_icon, fl_icon_button, fl_icon_button_untipped, fl_kbd,
+    fl_menu, fl_panel, fl_status_square, fl_tooltip, fl_window_maximize_glyph, fl_yscroll_overlay,
+    menu_first_selectable, menu_step,
 };
 use futures::StreamExt;
 use gpui::{
@@ -24,8 +25,8 @@ use gpui::{
 };
 use md_core::{
     EditorConfig, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
-    default_hugo_frontmatter, detect_hugo_site, find_matches, indent_selection, line_col_at,
-    serialize_frontmatter, smart_enter, spell::save_personal_word, toggle_checkbox, toggle_heading,
+    default_hugo_frontmatter, detect_hugo_site, find_matches, line_col_at, serialize_frontmatter,
+    spell::save_personal_word,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -125,6 +126,10 @@ enum PaletteAction {
     Heading1,
     Heading2,
     Heading3,
+    BulletList,
+    NumberedList,
+    Checklist,
+    Quote,
     ToggleTask,
     ToggleSpellCheck,
     SpellingSuggestions,
@@ -263,6 +268,26 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Heading 3",
         shortcut: "Ctrl+3",
         action: PaletteAction::Heading3,
+    },
+    PaletteEntry {
+        label: "Bulleted list",
+        shortcut: "Ctrl+Shift+8",
+        action: PaletteAction::BulletList,
+    },
+    PaletteEntry {
+        label: "Numbered list",
+        shortcut: "Ctrl+Shift+7",
+        action: PaletteAction::NumberedList,
+    },
+    PaletteEntry {
+        label: "Checklist",
+        shortcut: "",
+        action: PaletteAction::Checklist,
+    },
+    PaletteEntry {
+        label: "Quote",
+        shortcut: "Ctrl+Shift+9",
+        action: PaletteAction::Quote,
     },
     PaletteEntry {
         label: "Toggle task checkbox",
@@ -445,41 +470,16 @@ impl ContextMenu {
     }
 }
 
-/// What a press of the left mouse button in a text area is doing, until it
-/// is released.
-#[derive(Debug, Clone, PartialEq)]
-enum MouseDrag {
-    /// Selecting in `input`. `origin` is what the press selected (a word
-    /// after a double click), which the selection always keeps.
-    Select {
-        input: ActiveInput,
-        unit: SelectUnit,
-        origin: Range<usize>,
-    },
-    /// Pressed on selected text in the editor. Moving away drags the text;
-    /// releasing first places the caret at `click`.
-    PressOnSelection { at: Point<Pixels>, click: usize },
-    /// Dragging the editor text in `source`. `drop` is where it would land
-    /// (`None` over nowhere it can go); `copy` (Ctrl) leaves the source;
-    /// `outside` is whether the pointer is off the editor, where releasing
-    /// drops nothing.
-    Text {
-        source: Range<usize>,
-        drop: Option<usize>,
-        copy: bool,
-        outside: bool,
-    },
+/// A selection drag in a one-line field. Drags in the editor are the
+/// editor's own ([`filament_ui::MarkdownEditor::press`]).
+#[derive(Clone)]
+struct FieldDrag {
+    input: ActiveInput,
+    unit: SelectUnit,
+    /// What the press selected (a word after a double click), which the
+    /// selection always keeps.
+    origin: Range<usize>,
 }
-
-/// How far the pointer moves, pressed on selected text, before the text is
-/// dragged rather than clicked.
-const TEXT_DRAG_THRESHOLD: f32 = 6.0;
-/// While dragging text, how close to the top or bottom of the editor the
-/// pointer scrolls it.
-const DRAG_SCROLL_MARGIN: f32 = 32.0;
-/// Fastest drag autoscroll, in pixels per tick.
-const DRAG_SCROLL_MAX_STEP: f32 = 60.0;
-const DRAG_TICK: Duration = Duration::from_millis(16);
 
 /// A folder shown in the sidebar tree.
 struct FolderRoot {
@@ -556,7 +556,8 @@ pub struct EditApp {
     sidebar_scroll: ScrollHandle,
 
     active_input: ActiveInput,
-    mouse_drag: Option<MouseDrag>,
+    /// A selection drag in a one-line field.
+    mouse_drag: Option<FieldDrag>,
     /// Ticks while the mouse drags in the editor, to scroll it when the
     /// pointer is past its top or bottom and to follow wheel scrolling.
     drag_ticker: Option<Task<()>>,
@@ -1059,6 +1060,9 @@ impl EditApp {
         self.active_input = ActiveInput::Editor;
         self.mouse_drag = None;
         self.drag_ticker = None;
+        for doc in std::iter::once(&mut self.doc).chain(&mut self.background_docs) {
+            doc.editor.end_drag(None);
+        }
         self.context_menu = None;
         self.sync_fm_buffers_from_doc(None);
         if self.find_open {
@@ -1925,7 +1929,7 @@ impl EditApp {
     ) {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
-        if self.mouse_drag.is_some() {
+        if self.dragging() {
             return;
         }
         let editor = &mut self.doc.editor;
@@ -1997,16 +2001,7 @@ impl EditApp {
     }
 
     fn toggle_task_at_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
-        if let Some(line) = self.doc.editor.doc.lines.get(line_idx)
-            && let Some(edit) =
-                toggle_checkbox(self.doc.editor.buffer.as_str(), line.byte_range.start)
-        {
-            self.doc.editor.buffer.replace_range_undoable(
-                edit.range,
-                &edit.replacement,
-                self.doc.editor.buffer.cursor(),
-                self.doc.editor.buffer.anchor(),
-            );
+        if self.doc.editor.toggle_task_at_line(line_idx) {
             self.after_editor_edit(cx);
         }
     }
@@ -2096,66 +2091,32 @@ impl EditApp {
             PaletteAction::ZoomIn => self.adjust_zoom(ZOOM_STEP_PERCENT as i16, cx),
             PaletteAction::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             PaletteAction::ZoomReset => self.reset_zoom(cx),
-            PaletteAction::FormatBold => {
-                self.doc.editor.buffer.wrap_selection("**", "**", "bold");
-                self.after_editor_edit(cx);
-            }
-            PaletteAction::FormatItalic => {
-                self.doc.editor.buffer.wrap_selection("*", "*", "italic");
-                self.after_editor_edit(cx);
-            }
-            PaletteAction::FormatCode => {
-                self.doc.editor.buffer.wrap_selection("`", "`", "code");
-                self.after_editor_edit(cx);
-            }
-            PaletteAction::FormatStrike => {
-                self.doc
-                    .editor
-                    .buffer
-                    .wrap_selection("~~", "~~", "strikethrough");
-                self.after_editor_edit(cx);
-            }
-            PaletteAction::FormatLink => {
-                self.doc
-                    .editor
-                    .buffer
-                    .wrap_selection("[", "](https://)", "link");
-                self.after_editor_edit(cx);
-            }
-            PaletteAction::Heading1 => self.apply_heading(1, cx),
-            PaletteAction::Heading2 => self.apply_heading(2, cx),
-            PaletteAction::Heading3 => self.apply_heading(3, cx),
+            PaletteAction::FormatBold => self.apply_format(MarkdownFormat::Bold, cx),
+            PaletteAction::FormatItalic => self.apply_format(MarkdownFormat::Italic, cx),
+            PaletteAction::FormatCode => self.apply_format(MarkdownFormat::Code, cx),
+            PaletteAction::FormatStrike => self.apply_format(MarkdownFormat::Strikethrough, cx),
+            PaletteAction::FormatLink => self.apply_format(MarkdownFormat::Link, cx),
+            PaletteAction::Heading1 => self.apply_format(MarkdownFormat::Heading(1), cx),
+            PaletteAction::Heading2 => self.apply_format(MarkdownFormat::Heading(2), cx),
+            PaletteAction::Heading3 => self.apply_format(MarkdownFormat::Heading(3), cx),
+            PaletteAction::BulletList => self.apply_format(MarkdownFormat::BulletList, cx),
+            PaletteAction::NumberedList => self.apply_format(MarkdownFormat::NumberedList, cx),
+            PaletteAction::Checklist => self.apply_format(MarkdownFormat::TaskList, cx),
+            PaletteAction::Quote => self.apply_format(MarkdownFormat::Quote, cx),
             PaletteAction::ToggleSpellCheck => self.toggle_spell_check(cx),
             PaletteAction::SpellingSuggestions => self.spelling_suggestions_at_caret(cx),
             PaletteAction::NextMisspelling => self.jump_to_misspelling(true, cx),
             PaletteAction::PreviousMisspelling => self.jump_to_misspelling(false, cx),
             PaletteAction::ToggleTask => {
-                let cursor = self.doc.editor.buffer.cursor();
-                if let Some(edit) = toggle_checkbox(self.doc.editor.buffer.as_str(), cursor) {
-                    self.doc.editor.buffer.replace_range_undoable(
-                        edit.range,
-                        &edit.replacement,
-                        edit.cursor,
-                        edit.anchor,
-                    );
+                if self.doc.editor.toggle_task_at_cursor() {
                     self.after_editor_edit(cx);
                 }
             }
         }
     }
 
-    fn apply_heading(&mut self, level: u8, cx: &mut Context<Self>) {
-        let edit = toggle_heading(
-            self.doc.editor.buffer.as_str(),
-            self.doc.editor.buffer.cursor(),
-            level,
-        );
-        self.doc.editor.buffer.replace_range_undoable(
-            edit.range,
-            &edit.replacement,
-            edit.cursor,
-            edit.anchor,
-        );
+    fn apply_format(&mut self, format: MarkdownFormat, cx: &mut Context<Self>) {
+        self.doc.editor.apply_format(format);
         self.after_editor_edit(cx);
     }
 
@@ -2343,6 +2304,14 @@ impl EditApp {
             }
         }
 
+        if self.active_input == ActiveInput::Editor
+            && let Some(format) = MarkdownFormat::for_keystroke(ks)
+        {
+            cx.stop_propagation();
+            self.apply_format(format, cx);
+            return;
+        }
+
         // Global Ctrl shortcuts (when palette is closed)
         if ctrl {
             match key {
@@ -2418,42 +2387,6 @@ impl EditApp {
                     self.reset_zoom(cx);
                     return;
                 }
-                "b" if self.active_input == ActiveInput::Editor => {
-                    self.run_palette_action(PaletteAction::FormatBold, cx);
-                    return;
-                }
-                "i" if self.active_input == ActiveInput::Editor => {
-                    self.run_palette_action(PaletteAction::FormatItalic, cx);
-                    return;
-                }
-                "e" if self.active_input == ActiveInput::Editor => {
-                    self.run_palette_action(PaletteAction::FormatCode, cx);
-                    return;
-                }
-                "x" if shift && self.active_input == ActiveInput::Editor => {
-                    self.run_palette_action(PaletteAction::FormatStrike, cx);
-                    return;
-                }
-                "l" if self.active_input == ActiveInput::Editor => {
-                    self.run_palette_action(PaletteAction::FormatLink, cx);
-                    return;
-                }
-                "1" if self.active_input == ActiveInput::Editor => {
-                    self.apply_heading(1, cx);
-                    return;
-                }
-                "2" if self.active_input == ActiveInput::Editor => {
-                    self.apply_heading(2, cx);
-                    return;
-                }
-                "3" if self.active_input == ActiveInput::Editor => {
-                    self.apply_heading(3, cx);
-                    return;
-                }
-                "4" if self.active_input == ActiveInput::Editor => {
-                    self.apply_heading(4, cx);
-                    return;
-                }
                 "enter" if self.active_input == ActiveInput::Editor => {
                     self.run_palette_action(PaletteAction::ToggleTask, cx);
                     return;
@@ -2520,83 +2453,11 @@ impl EditApp {
         }
 
         // Main Editor input
-        if self.active_input == ActiveInput::Editor {
-            // Up/Down visual motion across per-line StyledText layouts
-            if !ctrl && (key == "up" || key == "down") {
-                cx.stop_propagation();
-                self.doc
-                    .editor
-                    .move_vertical_visual(if key == "up" { -1 } else { 1 }, shift);
-                cx.notify();
-                return;
-            }
-
-            if !ctrl && (key == "pageup" || key == "pagedown") {
-                cx.stop_propagation();
-                self.doc
-                    .editor
-                    .move_page(if key == "pageup" { -1 } else { 1 }, shift);
-                cx.notify();
-                return;
-            }
-
-            // Home/End stop first at the edge of the wrapped row; pressed
-            // again (below), they go to the edge of the whole line.
-            if !ctrl
-                && (key == "home" || key == "end")
-                && let Some(edge) = self.doc.editor.visual_row_edge(key == "home")
-            {
-                cx.stop_propagation();
-                let buffer = &mut self.doc.editor.buffer;
-                buffer.set_preferred_x(None);
-                buffer.move_to(edge, shift);
-                cx.notify();
-                return;
-            }
-
-            // Tab / Shift+Tab line indentation
-            if key == "tab" && !ctrl {
-                cx.stop_propagation();
-                let edit = indent_selection(
-                    self.doc.editor.buffer.as_str(),
-                    self.doc.editor.buffer.cursor(),
-                    self.doc.editor.buffer.anchor(),
-                    shift,
-                );
-                self.doc.editor.buffer.replace_range_undoable(
-                    edit.range,
-                    &edit.replacement,
-                    edit.cursor,
-                    edit.anchor,
-                );
-                self.after_editor_edit(cx);
-                return;
-            }
-
-            // Smart Enter (list/task/blockquote continuation)
-            if key == "enter" && !ctrl && !shift && self.doc.editor.buffer.selection().is_none() {
-                if let Some(edit) = smart_enter(
-                    self.doc.editor.buffer.as_str(),
-                    self.doc.editor.buffer.cursor(),
-                ) {
-                    cx.stop_propagation();
-                    self.doc.editor.buffer.replace_range_undoable(
-                        edit.range,
-                        &edit.replacement,
-                        edit.cursor,
-                        edit.anchor,
-                    );
-                    self.after_editor_edit(cx);
-                    return;
-                }
-            }
-
-            if self.doc.editor.buffer.handle_keystroke(ks, true, false, cx)
-                != InputKeyOutcome::Ignored
-            {
-                cx.stop_propagation();
-                self.after_editor_edit(cx);
-            }
+        if self.active_input == ActiveInput::Editor
+            && self.doc.editor.handle_key(ks, cx) != InputKeyOutcome::Ignored
+        {
+            cx.stop_propagation();
+            self.after_editor_edit(cx);
         }
     }
 
@@ -2611,28 +2472,14 @@ impl EditApp {
     ) {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
-        let unit = SelectUnit::for_click_count(event.click_count);
-        let shift = event.modifiers.shift;
-        let editor = &mut self.doc.editor;
-        let idx = editor.byte_index_for_point(event.position);
-        let drag = if unit == SelectUnit::Char && !shift && editor.is_on_selection(event.position) {
-            MouseDrag::PressOnSelection {
-                at: event.position,
-                click: idx,
-            }
-        } else {
-            let origin = editor
-                .buffer
-                .click_select(idx, unit, shift && unit == SelectUnit::Char);
-            MouseDrag::Select {
-                input: ActiveInput::Editor,
-                unit,
-                origin,
-            }
-        };
-        self.mouse_drag = Some(drag);
+        self.doc.editor.press(event);
         self.start_drag_ticker(window, cx);
         cx.notify();
+    }
+
+    /// Whether a mouse drag (in the editor or a field) is going on.
+    fn dragging(&self) -> bool {
+        self.mouse_drag.is_some() || self.doc.editor.is_dragging()
     }
 
     /// A middle click in the editor pastes the primary selection where it
@@ -2646,17 +2493,14 @@ impl EditApp {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
         cx.notify();
-        if self.mouse_drag.is_some() {
+        if self.dragging() {
             return;
         }
         // Read it before the click collapses a selection it may hold.
         let Some(text) = TextBuffer::primary_text(cx).filter(|t| !t.is_empty()) else {
             return;
         };
-        let editor = &mut self.doc.editor;
-        let idx = editor.byte_index_for_point(event.position);
-        editor.buffer.place_cursor(idx, false);
-        editor.buffer.paste_text(&text, true);
+        self.doc.editor.paste_at(event.position, &text);
         self.after_editor_edit(cx);
     }
 
@@ -2680,7 +2524,7 @@ impl EditApp {
                 .index_for_point(event.position)
                 .unwrap_or(buf.as_str().len());
             let origin = buf.click_select(idx, unit, shift);
-            self.mouse_drag = Some(MouseDrag::Select {
+            self.mouse_drag = Some(FieldDrag {
                 input,
                 unit,
                 origin,
@@ -2701,7 +2545,7 @@ impl EditApp {
         window.focus(&self.focus_handle);
         self.active_input = input;
         cx.notify();
-        if self.mouse_drag.is_some() {
+        if self.dragging() {
             return;
         }
         let Some(text) = TextBuffer::primary_text(cx).filter(|t| !t.is_empty()) else {
@@ -2757,47 +2601,14 @@ impl EditApp {
         }));
     }
 
-    /// One tick of an editor drag. Scrolls while the pointer is past the
-    /// top or bottom of the editor (or, dragging text, close to them), faster
-    /// the further it is, and keeps the selection or drop spot under the
-    /// pointer as the text scrolls (by wheel, too) or Ctrl changes. Returns
-    /// whether the drag goes on.
+    /// One tick of an editor drag ([`filament_ui::MarkdownEditor::drag_tick`]).
+    /// Returns whether the drag goes on.
     fn drag_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let margin = match &self.mouse_drag {
-            Some(MouseDrag::Select {
-                input: ActiveInput::Editor,
-                ..
-            }) => px(0.0),
-            Some(MouseDrag::Text { .. }) => px(DRAG_SCROLL_MARGIN),
-            Some(MouseDrag::PressOnSelection { .. }) => {
-                self.drag_update(window, cx);
-                return true;
-            }
-            _ => return false,
-        };
-        self.drag_update(window, cx);
-        let pos = window.mouse_position();
-        let viewport = self.doc.editor.scroll.bounds();
-        let beside = pos.x >= viewport.left() && pos.x <= viewport.right();
-        if viewport.size.height <= margin * 2.0
-            || (!beside && matches!(self.mouse_drag, Some(MouseDrag::Text { .. })))
-        {
-            return true;
+        if !self.doc.editor.is_dragging() {
+            return false;
         }
-        let top = viewport.top() + margin;
-        let bottom = viewport.bottom() - margin;
-        let past = if pos.y < top {
-            pos.y - top
-        } else if pos.y > bottom {
-            pos.y - bottom
-        } else {
-            return true;
-        };
-        let step = (past.abs() * 0.5)
-            .max(px(2.0))
-            .min(px(DRAG_SCROLL_MAX_STEP));
-        let step = if past < px(0.0) { -step } else { step };
-        if self.doc.editor.scroll_by(step) {
+        let copy = window.modifiers().control;
+        if self.doc.editor.drag_tick(window.mouse_position(), copy) {
             cx.notify();
         }
         true
@@ -2806,79 +2617,22 @@ impl EditApp {
     /// Follows the pointer through a drag.
     fn drag_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pos = window.mouse_position();
-        let Some(drag) = self.mouse_drag.clone() else {
-            return;
-        };
-        match drag {
-            MouseDrag::Select {
-                input: ActiveInput::Editor,
-                unit,
-                origin,
-            } => {
-                let editor = &mut self.doc.editor;
-                let viewport = editor.scroll.bounds();
-                // Past the top or bottom, select to the edge that is
-                // scrolling into view, not to text still out of sight.
-                let y = if viewport.size.height > px(1.0) {
-                    pos.y.max(viewport.top()).min(viewport.bottom() - px(1.0))
-                } else {
-                    pos.y
-                };
-                let idx = editor.byte_index_for_point(point(pos.x, y));
-                if editor.buffer.drag_select(&origin, idx, unit) {
-                    cx.notify();
-                }
+        if let Some(FieldDrag {
+            input,
+            unit,
+            origin,
+        }) = self.mouse_drag.clone()
+        {
+            if let Some(buf) = self.input_buffer_mut(input)
+                && let Some(idx) = buf.index_for_point(pos)
+                && buf.drag_select(&origin, idx, unit)
+            {
+                // Scrolls a long field along with the selection.
+                buf.request_reveal();
+                cx.notify();
             }
-            MouseDrag::Select {
-                input,
-                unit,
-                origin,
-            } => {
-                if let Some(buf) = self.input_buffer_mut(input)
-                    && let Some(idx) = buf.index_for_point(pos)
-                    && buf.drag_select(&origin, idx, unit)
-                {
-                    // Scrolls a long field along with the selection.
-                    buf.request_reveal();
-                    cx.notify();
-                }
-            }
-            MouseDrag::PressOnSelection { at, .. } => {
-                let moved = pos - at;
-                let far = moved.x.abs().max(moved.y.abs()) >= px(TEXT_DRAG_THRESHOLD);
-                if far && let Some(source) = self.doc.editor.buffer.selection() {
-                    self.mouse_drag = Some(MouseDrag::Text {
-                        source,
-                        drop: None,
-                        copy: false,
-                        outside: false,
-                    });
-                    self.drag_update(window, cx);
-                    cx.notify();
-                }
-            }
-            MouseDrag::Text {
-                source,
-                drop,
-                copy,
-                outside,
-            } => {
-                let editor = &self.doc.editor;
-                let copy_now = window.modifiers().control;
-                let outside_now = !editor.scroll.bounds().contains(&pos);
-                let new_drop = (!outside_now)
-                    .then(|| editor.byte_index_for_point(pos))
-                    .filter(|&dest| editor.buffer.can_move_text(&source, dest, copy_now));
-                if new_drop != drop || copy_now != copy || outside_now != outside {
-                    self.mouse_drag = Some(MouseDrag::Text {
-                        source,
-                        drop: new_drop,
-                        copy: copy_now,
-                        outside: outside_now,
-                    });
-                    cx.notify();
-                }
-            }
+        } else if self.doc.editor.drag_to(pos, window.modifiers().control) {
+            cx.notify();
         }
     }
 
@@ -2900,27 +2654,17 @@ impl EditApp {
     /// came up, and is `None` when the drag was abandoned, which drops no
     /// text.
     fn end_mouse_drag(&mut self, release: Option<bool>, cx: &mut Context<Self>) {
-        let Some(drag) = self.mouse_drag.take() else {
-            return;
-        };
         self.drag_ticker = None;
-        match drag {
-            MouseDrag::Select { .. } => self.publish_primary(cx),
-            MouseDrag::PressOnSelection { click, .. } => {
-                self.doc.editor.buffer.place_cursor(click, false);
+        if self.mouse_drag.take().is_some() {
+            self.publish_primary(cx);
+        }
+        match self.doc.editor.end_drag(release) {
+            DragEnd::Selected => self.publish_primary(cx),
+            DragEnd::Moved => {
+                self.after_editor_edit(cx);
+                self.publish_primary(cx);
             }
-            MouseDrag::Text { source, drop, .. } => {
-                let buffer = &mut self.doc.editor.buffer;
-                // A reload or a switch of document during the drag leaves
-                // a different selection, and nothing to move.
-                if let (Some(copy), Some(dest)) = (release, drop)
-                    && buffer.selection() == Some(source.clone())
-                    && buffer.move_text(source, dest, copy)
-                {
-                    self.after_editor_edit(cx);
-                    self.publish_primary(cx);
-                }
-            }
+            DragEnd::Clicked | DragEnd::None => {}
         }
         cx.notify();
     }
@@ -2928,13 +2672,9 @@ impl EditApp {
     /// Escape while dragging text puts it back: nothing moves, and the rest
     /// of the press does nothing.
     fn cancel_text_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        if !matches!(
-            self.mouse_drag,
-            Some(MouseDrag::Text { .. } | MouseDrag::PressOnSelection { .. })
-        ) {
+        if !self.doc.editor.cancel_text_drag() {
             return false;
         }
-        self.mouse_drag = None;
         self.drag_ticker = None;
         cx.notify();
         true
@@ -2944,12 +2684,10 @@ impl EditApp {
     /// past its edges), which elements' own handlers lose sight of once the
     /// pointer leaves them, and shows the drag's cursor everywhere.
     fn render_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cursor = match &self.mouse_drag {
-            Some(MouseDrag::Select { .. }) => Some(CursorStyle::IBeam),
-            Some(MouseDrag::Text { outside: true, .. }) => Some(CursorStyle::OperationNotAllowed),
-            Some(MouseDrag::Text { copy: true, .. }) => Some(CursorStyle::DragCopy),
-            Some(MouseDrag::Text { .. }) => Some(CursorStyle::Arrow),
-            Some(MouseDrag::PressOnSelection { .. }) | None => None,
+        let cursor = if self.mouse_drag.is_some() {
+            Some(CursorStyle::IBeam)
+        } else {
+            self.doc.editor.drag_cursor()
         };
         let entity = cx.entity();
         canvas(
@@ -2960,7 +2698,7 @@ impl EditApp {
                 }
                 let this = entity.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && this.read(cx).mouse_drag.is_some() {
+                    if phase == DispatchPhase::Capture && this.read(cx).dragging() {
                         this.update(cx, |this, cx| this.on_drag_mouse_move(event, window, cx));
                     }
                 });
@@ -2968,7 +2706,7 @@ impl EditApp {
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture
                         && event.button == MouseButton::Left
-                        && this.read(cx).mouse_drag.is_some()
+                        && this.read(cx).dragging()
                     {
                         let copy = event.modifiers.control;
                         this.update(cx, |this, cx| this.end_mouse_drag(Some(copy), cx));
@@ -4781,7 +4519,11 @@ impl EntityInputHandler for EditApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.active_buffer()?.bounds_for_utf16(range_utf16)
+        if self.active_input == ActiveInput::Editor {
+            self.doc.editor.bounds_for_utf16(range_utf16)
+        } else {
+            self.active_buffer()?.bounds_for_utf16(range_utf16)
+        }
     }
 
     fn character_index_for_point(
@@ -4791,12 +4533,7 @@ impl EntityInputHandler for EditApp {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         if self.active_input == ActiveInput::Editor {
-            let byte = self.doc.editor.byte_index_for_point(point);
-            let utf16 = self.doc.editor.buffer.as_str()[..byte]
-                .chars()
-                .map(char::len_utf16)
-                .sum();
-            Some(utf16)
+            Some(self.doc.editor.utf16_index_for_point(point))
         } else {
             self.active_buffer()?.utf16_index_for_point(point)
         }
@@ -4843,14 +4580,13 @@ impl Render for EditApp {
 
         let editor_lines = self.doc.editor.render_lines(
             &theme,
-            self.active_input == ActiveInput::Editor && !self.palette_open,
-            matches_slice,
-            active_match,
-            self.doc.frontmatter_collapsed,
-            self.active_spell(),
-            match &self.mouse_drag {
-                Some(MouseDrag::Text { drop, .. }) => *drop,
-                _ => None,
+            RenderOptions {
+                focused: self.active_input == ActiveInput::Editor && !self.palette_open,
+                find_matches: matches_slice,
+                active_match,
+                frontmatter_collapsed: self.doc.frontmatter_collapsed,
+                spell: self.active_spell(),
+                ..RenderOptions::default()
             },
             on_toggle_task,
             on_toggle_frontmatter,

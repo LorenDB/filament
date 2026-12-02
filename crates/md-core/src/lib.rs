@@ -1,22 +1,28 @@
 pub mod config;
 pub mod editing;
 pub mod frontmatter;
+pub mod html;
 pub mod hugo;
 pub mod spell;
 pub mod stats;
 pub mod syntax;
 
 pub use config::EditorConfig;
-pub use editing::{TextEdit, indent_selection, smart_enter, toggle_checkbox, toggle_heading};
+pub use editing::{
+    LinePrefix, TextEdit, indent_selection, smart_enter, toggle_checkbox, toggle_heading,
+    toggle_line_prefix,
+};
 pub use frontmatter::{
     FrontmatterBlock, FrontmatterField, FrontmatterFormat, FrontmatterValue,
     default_hugo_frontmatter, parse_frontmatter, serialize_frontmatter,
 };
+pub use html::email_html;
 pub use hugo::{HugoSite, detect_hugo_site};
 pub use spell::{SpellChecker, prose_words};
 pub use stats::{DocStats, compute_stats, find_matches, line_col_at};
 pub use syntax::{
-    AnalyzedDocument, AnalyzedLine, BlockKind, OutlineItem, SpanStyle, StyledSpan, analyze_document,
+    AnalyzeOptions, AnalyzedDocument, AnalyzedLine, BlockKind, OutlineItem, SpanStyle, StyledSpan,
+    analyze_document, analyze_document_with,
 };
 
 pub const WELCOME_MARKDOWN: &str = r#"# Filament Edit

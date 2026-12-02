@@ -90,6 +90,9 @@ impl EntityInputHandler for MailApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.active_input == ActiveInput::ComposeBody {
+            return self.compose_body.bounds_for_utf16(range_utf16);
+        }
         self.buffer_for(self.active_input)?.bounds_for_utf16(range_utf16)
     }
 
@@ -99,6 +102,9 @@ impl EntityInputHandler for MailApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.active_input == ActiveInput::ComposeBody {
+            return Some(self.compose_body.utf16_index_for_point(point));
+        }
         self.buffer_for(self.active_input)?.utf16_index_for_point(point)
     }
 }

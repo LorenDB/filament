@@ -76,5 +76,15 @@ Changes from upstream:
   after the last window closes (upstream always stops it), so the app can stay
   in the tray and reopen a window later. The `Platform` method defaults to a
   no-op, so other platforms are unchanged.
+- `src/platform/linux/wayland/{client,clipboard}.rs`: file drops into a Flatpak.
+  A sandboxed app cannot see the host paths in a drag's `text/uri-list`, so a
+  file dropped from a file manager failed to attach. Inside a Flatpak
+  (`/.flatpak-info`), when the source also offers
+  `application/vnd.portal.filetransfer` (or GTK 3's `application/vnd.portal.files`),
+  the drop accepts that type and redeems its key with the FileTransfer portal
+  (`ashpd::documents::FileTransfer::retrieve_files`) for document-portal paths
+  the app can open. Both pipes are read to the end before the portal call; if
+  the portal fails or returns nothing, the URI list is used as before. Outside a
+  sandbox nothing changes. X11 drops still read only `text/uri-list`.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

@@ -87,7 +87,9 @@ use crate::{
         reveal_path_internal,
         touch::{TouchGestures, TouchMotion},
         wayland::{
-            clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+            clipboard::{
+                Clipboard, DataOffer, FILE_LIST_MIME_TYPE, PORTAL_FILES_MIME_TYPES, TEXT_MIME_TYPES,
+            },
             cursor::Cursor,
             serial::{SerialKind, SerialTracker},
             window::WaylandWindow,
@@ -2177,21 +2179,30 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     };
 
-                    // Only accept offers that advertise a file URI list; the Wayland
-                    // protocol requires `accept` with the `Enter` serial (not earlier
-                    // during `wl_data_offer::Event::Offer`, when the serial is stale).
-                    let offers_files = state
+                    // Only accept offers that advertise files; the Wayland protocol
+                    // requires `accept` with the `Enter` serial (not earlier during
+                    // `wl_data_offer::Event::Offer`, when the serial is stale).
+                    let offer = state
                         .data_offers
                         .iter()
-                        .find(|wrapper| wrapper.inner.id() == data_offer.id())
-                        .is_none_or(|wrapper| wrapper.has_mime_type(FILE_LIST_MIME_TYPE));
-                    if !offers_files {
+                        .find(|wrapper| wrapper.inner.id() == data_offer.id());
+                    // Inside a Flatpak the host paths in a URI list are invisible, so
+                    // prefer the FileTransfer portal when the source offers it.
+                    let portal_mime = offer.filter(|_| in_flatpak()).and_then(|wrapper| {
+                        PORTAL_FILES_MIME_TYPES
+                            .into_iter()
+                            .find(|mime| wrapper.has_mime_type(mime))
+                    });
+                    let offers_uri_list =
+                        offer.is_none_or(|wrapper| wrapper.has_mime_type(FILE_LIST_MIME_TYPE));
+                    if portal_mime.is_none() && !offers_uri_list {
                         data_offer.accept(serial, None);
                         return;
                     }
 
                     const ACTIONS: DndAction = DndAction::Copy;
-                    data_offer.accept(serial, Some(FILE_LIST_MIME_TYPE.to_string()));
+                    let accepted = portal_mime.unwrap_or(FILE_LIST_MIME_TYPE);
+                    data_offer.accept(serial, Some(accepted.to_string()));
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
                     let position = Point::new(x.into(), y.into());
@@ -2199,17 +2210,41 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     state.drag.window = Some(drag_window.clone());
                     state.drag.position = position;
 
-                    let pipe = Pipe::new().unwrap();
-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
-                        BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                    });
-                    let fd = pipe.read;
-                    drop(pipe.write);
+                    let receive = |mime: &str| {
+                        let pipe = Pipe::new().unwrap();
+                        data_offer.receive(mime.to_string(), unsafe {
+                            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                        });
+                        pipe.read
+                    };
+                    let portal_fd = portal_mime.map(receive);
+                    let uri_list_fd = offers_uri_list.then(|| receive(FILE_LIST_MIME_TYPE));
 
-                    let read_task = state.common.background_executor.spawn(async {
-                        let buffer = unsafe { read_fd(fd)? };
-                        let text = String::from_utf8(buffer)?;
-                        anyhow::Ok(text)
+                    let read_task = state.common.background_executor.spawn(async move {
+                        // Read both to the end first, so the source never writes to a
+                        // closed pipe.
+                        let uri_list = match uri_list_fd {
+                            Some(fd) => String::from_utf8(unsafe { read_fd(fd)? })?,
+                            None => String::new(),
+                        };
+                        if let Some(fd) = portal_fd {
+                            let key = String::from_utf8(unsafe { read_fd(fd)? })?;
+                            match portal_drop_paths(&key).await {
+                                Ok(paths) if !paths.is_empty() => return anyhow::Ok(paths),
+                                Ok(_) => {}
+                                Err(err) => log::warn!(
+                                    "file transfer portal failed, using the URI list: {err:?}"
+                                ),
+                            }
+                        }
+                        let paths: SmallVec<[PathBuf; 2]> = uri_list
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                            .filter_map(|path| Url::parse(path).log_err())
+                            .filter_map(|url| url.to_file_path().log_err())
+                            .collect();
+                        anyhow::Ok(paths)
                     });
 
                     let this = this.clone();
@@ -2217,21 +2252,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .common
                         .foreground_executor
                         .spawn(async move {
-                            let file_list = match read_task.await {
-                                Ok(list) => list,
+                            let paths = match read_task.await {
+                                Ok(paths) => paths,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
                                     return;
                                 }
                             };
-
-                            let paths: SmallVec<[_; 2]> = file_list
-                                .lines()
-                                .map(str::trim)
-                                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                                .filter_map(|path| Url::parse(path).log_err())
-                                .filter_map(|url| url.to_file_path().log_err())
-                                .collect();
 
                             let client = this.get_client();
                             let mut state = client.borrow_mut();
@@ -2313,6 +2340,21 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
     event_created_child!(WaylandClientStatePtr, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+/// Whether this process runs in a Flatpak sandbox.
+fn in_flatpak() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+}
+
+/// Redeems a FileTransfer portal `key` (what a drag source sends for
+/// [`PORTAL_FILES_MIME_TYPES`]) for paths this sandbox can open.
+async fn portal_drop_paths(key: &str) -> anyhow::Result<SmallVec<[PathBuf; 2]>> {
+    let key = key.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    anyhow::ensure!(!key.is_empty(), "empty file transfer key");
+    let portal = ashpd::documents::FileTransfer::new().await?;
+    let files = portal.retrieve_files(key).await?;
+    Ok(files.into_iter().map(PathBuf::from).collect())
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
