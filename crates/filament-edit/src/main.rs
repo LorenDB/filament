@@ -1,6 +1,9 @@
 mod app;
+mod document;
 mod editor;
 mod shell;
+mod watcher;
+mod workspace;
 
 use app::{EditApp, MIN_WINDOW_SIZE};
 use gpui::{
@@ -14,18 +17,18 @@ const APP_ID: &str = "dev.lorendb.FilamentEdit";
 
 fn main() {
     let mut demo_mode = false;
-    let mut initial_path = None;
+    let mut initial_paths = Vec::new();
     for arg in std::env::args().skip(1) {
         if arg == "--demo" {
             demo_mode = true;
-        } else if initial_path.is_none() {
-            initial_path = Some(PathBuf::from(arg));
+        } else {
+            initial_paths.push(PathBuf::from(arg));
         }
     }
 
     Application::new().run(move |cx: &mut App| {
         let _ = filament_ui::register_bundled_fonts(cx);
-        let app = cx.new(|cx| EditApp::new(initial_path, demo_mode, cx));
+        let app = cx.new(|cx| EditApp::new(initial_paths, demo_mode, cx));
         let window_bounds = app.read(cx).saved_window_bounds(cx);
         let _ = cx.open_window(
             WindowOptions {

@@ -1,4 +1,11 @@
-use crate::editor::MarkdownEditor;
+use crate::document::{
+    DiskOutcome, DiskRead, DiskState, DocId, Document, cycle, neighbor_after_close, read_disk,
+    read_markdown_file,
+};
+use crate::watcher::FsWatcher;
+use crate::workspace::{
+    FolderScan, change_affects_folder, disambiguators, normalize_path, scan_folder,
+};
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, FONT_MONO,
     FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
@@ -6,18 +13,20 @@ use filament_ui::{
     clamp_zoom_percent, fl_button, fl_button_with_icon, fl_chip, fl_icon, fl_icon_button,
     fl_icon_button_untipped, fl_kbd, fl_panel, fl_status_square, fl_tooltip, fl_yscroll_overlay,
 };
+use futures::StreamExt;
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Decorations, Entity, EntityInputHandler,
-    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ResizeEdge, ScrollHandle, Size,
-    UTF16Selection, Window, WindowAppearance, WindowBounds, canvas, div, point, prelude::*, px,
-    size,
+    AnyElement, AnyWindowHandle, Bounds, Context, CursorStyle, Decorations, Div, Entity,
+    EntityInputHandler, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ResizeEdge, ScrollHandle,
+    SharedString, Size, UTF16Selection, Window, WindowAppearance, WindowBounds, canvas, div, point,
+    prelude::*, px, size,
 };
 use md_core::{
-    EditorConfig, FrontmatterValue, HugoSite, WELCOME_MARKDOWN, default_hugo_frontmatter,
-    detect_hugo_site, find_matches, indent_selection, line_col_at, serialize_frontmatter,
-    smart_enter, toggle_checkbox, toggle_heading,
+    EditorConfig, FrontmatterValue, WELCOME_MARKDOWN, default_hugo_frontmatter, detect_hugo_site,
+    find_matches, indent_selection, line_col_at, serialize_frontmatter, smart_enter,
+    toggle_checkbox, toggle_heading,
 };
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -89,6 +98,9 @@ enum PaletteAction {
     OpenFolder,
     Save,
     SaveAs,
+    CloseDocument,
+    NextDocument,
+    PreviousDocument,
     ToggleSidebar,
     ToggleFrontmatterPane,
     ToggleFrontmatterCollapse,
@@ -140,6 +152,21 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Save as…",
         shortcut: "Ctrl+Shift+S",
         action: PaletteAction::SaveAs,
+    },
+    PaletteEntry {
+        label: "Close document",
+        shortcut: "Ctrl+W",
+        action: PaletteAction::CloseDocument,
+    },
+    PaletteEntry {
+        label: "Next open document",
+        shortcut: "Ctrl+Tab",
+        action: PaletteAction::NextDocument,
+    },
+    PaletteEntry {
+        label: "Previous open document",
+        shortcut: "Ctrl+Shift+Tab",
+        action: PaletteAction::PreviousDocument,
     },
     PaletteEntry {
         label: "Find in document",
@@ -233,6 +260,77 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
     },
 ];
 
+/// What to do once a document has been written (possibly after a Save As
+/// dialog), for saves that are part of closing something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSave {
+    Nothing,
+    CloseDoc(DocId),
+    CloseWindow,
+}
+
+/// What an "unsaved changes" prompt is guarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmKind {
+    CloseDoc(DocId),
+    CloseWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+const CONFIRM_CHOICES: [ConfirmChoice; 3] = [
+    ConfirmChoice::Save,
+    ConfirmChoice::Discard,
+    ConfirmChoice::Cancel,
+];
+
+struct ConfirmPrompt {
+    kind: ConfirmKind,
+    selected: usize,
+}
+
+/// A folder shown in the sidebar tree.
+struct FolderRoot {
+    path: PathBuf,
+    /// Workspace folders are scanned recursively. The implicit folder (the
+    /// active file's own folder, shown when no workspace folder is open) is
+    /// listed flat, since it may be something as large as a home directory.
+    recursive: bool,
+    expanded: bool,
+    scan: FolderScan,
+    scanned: bool,
+    scan_generation: u64,
+    /// Open the first file once the scan completes (a folder opened into a
+    /// window that has nothing else open).
+    open_first_after_scan: bool,
+}
+
+impl FolderRoot {
+    fn new(path: PathBuf, recursive: bool) -> Self {
+        Self {
+            path,
+            recursive,
+            expanded: true,
+            scan: FolderScan::default(),
+            scanned: false,
+            scan_generation: 0,
+            open_first_after_scan: false,
+        }
+    }
+
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
 pub struct EditApp {
     focus_handle: FocusHandle,
     field: Entity<BrailleField>,
@@ -241,14 +339,28 @@ pub struct EditApp {
     theme_mode: ThemeMode,
     zoom_percent: u16,
 
-    editor: MarkdownEditor,
-    current_path: Option<PathBuf>,
-    saved_snapshot: String,
-    workspace_dir: Option<PathBuf>,
-    workspace_files: Vec<PathBuf>,
-    hugo_site: Option<HugoSite>,
+    /// The document in the editor. Other open documents wait in
+    /// `background_docs`, each with its own text, undo history, caret, and
+    /// scroll position.
+    doc: Document,
+    background_docs: Vec<Document>,
+    /// Ids of all open documents (including `doc`) in sidebar order.
+    doc_order: Vec<DocId>,
+    next_doc_id: DocId,
+
+    /// Folders opened into the workspace.
+    roots: Vec<FolderRoot>,
+    /// The active file's folder, listed when no workspace folder is open.
+    implicit_root: Option<FolderRoot>,
+    /// Expanded subfolders across all trees (roots track their own state).
+    expanded_dirs: HashSet<PathBuf>,
+    watcher: FsWatcher,
+    window_handle: Option<AnyWindowHandle>,
+    confirm: Option<ConfirmPrompt>,
+    /// Set once the person agreed to close with unsaved changes.
+    closing_window: bool,
+
     frontmatter_pane_open: bool,
-    frontmatter_collapsed: bool,
     frontmatter_scroll: ScrollHandle,
     /// Mirrors text/list fields in `editor.doc.frontmatter` by index.
     fm_buffers: Vec<(String, TextBuffer)>,
@@ -273,7 +385,7 @@ pub struct EditApp {
 }
 
 impl EditApp {
-    pub fn new(initial_path: Option<PathBuf>, demo_mode: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(initial_paths: Vec<PathBuf>, demo_mode: bool, cx: &mut Context<Self>) -> Self {
         let config = EditorConfig::load();
         let theme_pref = ThemePreference::from_config_str(&config.theme);
         let theme_mode = theme_pref.resolve(WindowAppearance::Dark);
@@ -283,6 +395,25 @@ impl EditApp {
             .new(|cx| BrailleField::new(theme_mode, BraillePattern::Drift, BrailleMask::Edges, cx));
 
         let initial_text = if demo_mode { WELCOME_MARKDOWN } else { "" };
+        let first_doc = Document::untitled(1, 1, initial_text);
+
+        let (watcher, mut fs_events) = FsWatcher::new();
+        // Coalesce bursts (a save is often several events) into one pass.
+        cx.spawn(async move |this, cx| {
+            while fs_events.next().await.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                while fs_events.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| this.process_fs_changes(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -293,14 +424,18 @@ impl EditApp {
             theme_pref,
             theme_mode,
             zoom_percent,
-            editor: MarkdownEditor::new(initial_text),
-            current_path: None,
-            saved_snapshot: initial_text.to_string(),
-            workspace_dir: None,
-            workspace_files: Vec::new(),
-            hugo_site: None,
+            doc_order: vec![first_doc.id],
+            doc: first_doc,
+            background_docs: Vec::new(),
+            next_doc_id: 2,
+            roots: Vec::new(),
+            implicit_root: None,
+            expanded_dirs: HashSet::new(),
+            watcher,
+            window_handle: None,
+            confirm: None,
+            closing_window: false,
             frontmatter_pane_open: false,
-            frontmatter_collapsed: false,
             frontmatter_scroll: ScrollHandle::new(),
             fm_buffers: Vec::new(),
             sidebar_scroll: ScrollHandle::new(),
@@ -317,18 +452,20 @@ impl EditApp {
             status_notice: None,
         };
 
-        if let Some(path) = initial_path {
+        for path in initial_paths {
+            let path = normalize_path(&path);
             if path.is_dir() {
-                app.open_folder_path(path);
-            } else if path.is_file() {
-                app.load_file_path(path);
-            } else {
-                // New file path specified on CLI
-                app.current_path = Some(path);
-                app.editor.set_text("");
-                app.saved_snapshot = String::new();
+                app.add_root(path, cx);
+            } else if path.exists() {
+                app.open_path(path, cx);
+            } else if app.find_doc_by_path(&path).is_none() {
+                // A file to be created, named on the command line.
+                let id = app.alloc_doc_id();
+                app.add_doc(Document::not_created(id, path), cx);
             }
         }
+        app.sync_implicit_root(cx);
+        app.sync_watches();
 
         app
     }
@@ -368,6 +505,20 @@ impl EditApp {
             }
         })
         .detach();
+        // Catch changes the watcher cannot see (network file systems, or
+        // folders beyond the OS watch limit) whenever the window comes back.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_from_disk(cx);
+            }
+        })
+        .detach();
+        self.window_handle = Some(window.window_handle());
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            weak.update(cx, |this, cx| this.window_close_allowed(cx))
+                .unwrap_or(true)
+        });
     }
 
     pub fn braille_field(&self) -> Entity<BrailleField> {
@@ -391,8 +542,9 @@ impl EditApp {
         self.zoom_percent as f32 / 100.0
     }
 
+    /// The active document has changes that are not on disk.
     fn is_dirty(&self) -> bool {
-        self.editor.buffer.as_str() != self.saved_snapshot
+        self.doc.needs_save()
     }
 
     fn set_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -416,7 +568,7 @@ impl EditApp {
     }
 
     fn after_editor_edit(&mut self, cx: &mut Context<Self>) {
-        self.editor.reanalyze();
+        self.doc.editor.reanalyze();
         self.sync_fm_buffers_from_doc(None);
         if self.find_open {
             self.recompute_find_matches();
@@ -428,7 +580,7 @@ impl EditApp {
     /// When `skip_idx` is `Some(i)`, that field's buffer is preserved (because
     /// the user is actively typing in it).
     fn sync_fm_buffers_from_doc(&mut self, skip_idx: Option<usize>) {
-        let Some(ref fm) = self.editor.doc.frontmatter else {
+        let Some(ref fm) = self.doc.editor.doc.frontmatter else {
             self.fm_buffers.clear();
             if matches!(self.active_input, ActiveInput::FrontmatterField(_)) {
                 self.active_input = ActiveInput::Editor;
@@ -473,7 +625,7 @@ impl EditApp {
     /// Writes a modified field from the right-sidebar pane back into the
     /// document's frontmatter as an undoable edit.
     fn commit_fm_field(&mut self, field_idx: usize, cx: &mut Context<Self>) {
-        let Some(mut fm) = self.editor.doc.frontmatter.clone() else {
+        let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
             return;
         };
         let Some(field) = fm.fields.get_mut(field_idx) else {
@@ -499,16 +651,19 @@ impl EditApp {
         let serialized = serialize_frontmatter(&fm);
         let old_range = fm.byte_range.clone();
         let delta = serialized.len() as isize - old_range.len() as isize;
-        let old_cursor = self.editor.buffer.cursor();
+        let old_cursor = self.doc.editor.buffer.cursor();
         let new_cursor = if old_cursor > old_range.end {
             (old_cursor as isize + delta).max(0) as usize
         } else {
             old_cursor.min(serialized.len())
         };
-        self.editor
-            .buffer
-            .replace_range_undoable(old_range, &serialized, new_cursor, new_cursor);
-        self.editor.reanalyze();
+        self.doc.editor.buffer.replace_range_undoable(
+            old_range,
+            &serialized,
+            new_cursor,
+            new_cursor,
+        );
+        self.doc.editor.reanalyze();
         if self.find_open {
             self.recompute_find_matches();
         }
@@ -516,7 +671,7 @@ impl EditApp {
     }
 
     fn toggle_fm_bool(&mut self, field_idx: usize, cx: &mut Context<Self>) {
-        let Some(mut fm) = self.editor.doc.frontmatter.clone() else {
+        let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
             return;
         };
         let Some(field) = fm.fields.get_mut(field_idx) else {
@@ -530,73 +685,71 @@ impl EditApp {
         let serialized = serialize_frontmatter(&fm);
         let old_range = fm.byte_range.clone();
         let delta = serialized.len() as isize - old_range.len() as isize;
-        let old_cursor = self.editor.buffer.cursor();
+        let old_cursor = self.doc.editor.buffer.cursor();
         let new_cursor = if old_cursor > old_range.end {
             (old_cursor as isize + delta).max(0) as usize
         } else {
             old_cursor.min(serialized.len())
         };
-        self.editor
-            .buffer
-            .replace_range_undoable(old_range, &serialized, new_cursor, new_cursor);
+        self.doc.editor.buffer.replace_range_undoable(
+            old_range,
+            &serialized,
+            new_cursor,
+            new_cursor,
+        );
         self.after_editor_edit(cx);
     }
 
     fn add_fm_field(&mut self, key: &str, value: FrontmatterValue, cx: &mut Context<Self>) {
-        let Some(mut fm) = self.editor.doc.frontmatter.clone() else {
+        let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
             return;
         };
         fm.set_field(key, value);
         let serialized = serialize_frontmatter(&fm);
         let old_range = fm.byte_range.clone();
         let delta = serialized.len() as isize - old_range.len() as isize;
-        let old_cursor = self.editor.buffer.cursor();
+        let old_cursor = self.doc.editor.buffer.cursor();
         let new_cursor = if old_cursor > old_range.end {
             (old_cursor as isize + delta).max(0) as usize
         } else {
             old_cursor.min(serialized.len())
         };
-        self.editor
-            .buffer
-            .replace_range_undoable(old_range, &serialized, new_cursor, new_cursor);
+        self.doc.editor.buffer.replace_range_undoable(
+            old_range,
+            &serialized,
+            new_cursor,
+            new_cursor,
+        );
         self.after_editor_edit(cx);
     }
 
     fn insert_default_frontmatter(&mut self, cx: &mut Context<Self>) {
-        if self.editor.doc.frontmatter.is_some() {
+        if self.doc.editor.doc.frontmatter.is_some() {
             return;
         }
         let title = self
-            .current_path
+            .doc
+            .path
             .as_ref()
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled")
             .replace('-', " ");
         let template = default_hugo_frontmatter(&title);
-        let new_cursor = self.editor.buffer.cursor() + template.len();
-        self.editor
+        let new_cursor = self.doc.editor.buffer.cursor() + template.len();
+        self.doc
+            .editor
             .buffer
             .replace_range_undoable(0..0, &template, new_cursor, new_cursor);
         self.frontmatter_pane_open = true;
-        self.frontmatter_collapsed = true;
+        self.doc.frontmatter_collapsed = true;
         self.after_editor_edit(cx);
         self.set_notice("Added Hugo frontmatter", cx);
     }
 
-    fn update_hugo_detection(&mut self, path: &Path) {
-        self.hugo_site = detect_hugo_site(path);
-        if self.hugo_site.is_some() {
-            self.frontmatter_pane_open = true;
-            if self.editor.doc.frontmatter.is_some() {
-                self.frontmatter_collapsed = true;
-            }
-        }
-    }
-
     fn recompute_find_matches(&mut self) {
         self.find_matches = find_matches(
-            self.editor.buffer.as_str(),
+            self.doc.editor.buffer.as_str(),
             self.find_input.as_str(),
             self.find_case_sensitive,
         );
@@ -609,8 +762,8 @@ impl EditApp {
 
     fn jump_to_current_match(&mut self) {
         if let Some(m) = self.find_matches.get(self.find_index).cloned() {
-            self.editor.buffer.move_to(m.start, false);
-            self.editor.buffer.move_to(m.end, true);
+            self.doc.editor.buffer.move_to(m.start, false);
+            self.doc.editor.buffer.move_to(m.end, true);
         }
     }
 
@@ -624,122 +777,667 @@ impl EditApp {
         cx.notify();
     }
 
-    fn load_file_path(&mut self, path: PathBuf) {
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => {
-                let normalized = raw.replace("\r\n", "\n");
-                self.editor.set_text(normalized.clone());
-                self.saved_snapshot = normalized;
-                if let Some(parent) = path.parent()
-                    && self.workspace_dir.is_none()
-                {
-                    self.scan_folder(parent.to_path_buf());
+    fn alloc_doc_id(&mut self) -> DocId {
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        id
+    }
+
+    fn all_docs(&self) -> impl Iterator<Item = &Document> {
+        std::iter::once(&self.doc).chain(self.background_docs.iter())
+    }
+
+    /// Open documents in sidebar order.
+    fn ordered_docs(&self) -> Vec<&Document> {
+        self.doc_order
+            .iter()
+            .filter_map(|&id| self.doc_ref(id))
+            .collect()
+    }
+
+    fn doc_ref(&self, id: DocId) -> Option<&Document> {
+        if self.doc.id == id {
+            Some(&self.doc)
+        } else {
+            self.background_docs.iter().find(|d| d.id == id)
+        }
+    }
+
+    fn doc_mut(&mut self, id: DocId) -> Option<&mut Document> {
+        if self.doc.id == id {
+            Some(&mut self.doc)
+        } else {
+            self.background_docs.iter_mut().find(|d| d.id == id)
+        }
+    }
+
+    fn find_doc_by_path(&self, path: &Path) -> Option<DocId> {
+        self.all_docs()
+            .find(|d| d.path.as_deref() == Some(path))
+            .map(|d| d.id)
+    }
+
+    fn next_untitled_index(&self) -> usize {
+        self.all_docs()
+            .filter(|d| d.path.is_none())
+            .map(|d| d.untitled_index)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Adds `doc` after the active document and switches to it. A pristine
+    /// untitled document in the editor is replaced rather than kept.
+    fn add_doc(&mut self, doc: Document, cx: &mut Context<Self>) {
+        let id = doc.id;
+        let replace_active = self.doc.is_pristine();
+        let pos = self
+            .doc_order
+            .iter()
+            .position(|&d| d == self.doc.id)
+            .map_or(self.doc_order.len(), |p| p + 1);
+        self.doc_order.insert(pos, id);
+        let previous = std::mem::replace(&mut self.doc, doc);
+        if replace_active {
+            self.doc_order.retain(|&d| d != previous.id);
+        } else {
+            self.background_docs.push(previous);
+        }
+        self.on_active_doc_changed(cx);
+    }
+
+    fn activate_doc(&mut self, id: DocId, cx: &mut Context<Self>) {
+        if self.doc.id == id {
+            return;
+        }
+        let Some(pos) = self.background_docs.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let next = self.background_docs.swap_remove(pos);
+        let previous = std::mem::replace(&mut self.doc, next);
+        self.background_docs.push(previous);
+        self.on_active_doc_changed(cx);
+    }
+
+    fn on_active_doc_changed(&mut self, cx: &mut Context<Self>) {
+        self.active_input = ActiveInput::Editor;
+        self.dragging_editor = false;
+        self.sync_fm_buffers_from_doc(None);
+        if self.find_open {
+            self.recompute_find_matches();
+        }
+        self.reveal_active_in_tree();
+        self.sync_implicit_root(cx);
+        self.sync_watches();
+        cx.notify();
+    }
+
+    fn cycle_doc(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(id) = cycle(&self.doc_order, self.doc.id, step) {
+            self.activate_doc(id, cx);
+        }
+    }
+
+    /// Opens `path`, or switches to it when it is already open.
+    fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = normalize_path(&path);
+        if let Some(id) = self.find_doc_by_path(&path) {
+            self.activate_doc(id, cx);
+            return;
+        }
+        match read_markdown_file(&path) {
+            Ok(text) => {
+                let id = self.alloc_doc_id();
+                let mut doc = Document::from_disk(id, path.clone(), text);
+                doc.hugo_site = detect_hugo_site(&path);
+                if doc.hugo_site.is_some() {
+                    self.frontmatter_pane_open = true;
+                    doc.frontmatter_collapsed = doc.editor.doc.frontmatter.is_some();
                 }
-                self.config.push_recent(path.clone());
-                self.update_hugo_detection(&path);
-                self.sync_fm_buffers_from_doc(None);
-                self.current_path = Some(path);
+                self.add_doc(doc, cx);
+                self.config.push_recent(path);
                 self.persist_config();
-                if self.find_open {
-                    self.recompute_find_matches();
-                }
             }
             Err(err) => {
-                self.status_notice = Some((
-                    format!("Could not open file: {err}"),
-                    Instant::now() + Duration::from_secs(4),
-                ));
+                self.set_notice(format!("Could not open {}: {err}", display_name(&path)), cx);
             }
         }
-    }
-
-    fn open_folder_path(&mut self, dir: PathBuf) {
-        self.update_hugo_detection(&dir);
-        self.scan_folder(dir);
-        self.sidebar_open = true;
-        if let Some(first) = self.workspace_files.first().cloned() {
-            self.load_file_path(first);
-        }
-    }
-
-    fn scan_folder(&mut self, dir: PathBuf) {
-        let mut files = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && is_markdown_like(&path) {
-                    files.push(path);
-                }
-            }
-        }
-        files.sort();
-        self.workspace_dir = Some(dir);
-        self.workspace_files = files;
     }
 
     fn new_document(&mut self, cx: &mut Context<Self>) {
-        self.current_path = None;
-        self.editor.set_text("");
-        self.saved_snapshot = String::new();
-        self.active_input = ActiveInput::Editor;
+        if self.doc.is_pristine() && self.doc.editor.buffer.is_empty() {
+            self.active_input = ActiveInput::Editor;
+            self.set_notice("New document", cx);
+            return;
+        }
+        let id = self.alloc_doc_id();
+        let untitled_index = self.next_untitled_index();
+        self.add_doc(Document::untitled(id, untitled_index, ""), cx);
         self.set_notice("New document", cx);
     }
 
-    fn save_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.current_path.clone() {
-            self.write_to_path(path, cx);
+    /// Closes document `id`, asking first if that would lose changes.
+    fn close_doc(&mut self, id: DocId, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc_ref(id) else {
+            return;
+        };
+        if doc.needs_save() {
+            // Show the document being asked about.
+            self.activate_doc(id, cx);
+            self.open_confirm(ConfirmKind::CloseDoc(id), cx);
         } else {
-            self.save_as_dialog(cx);
+            self.force_close_doc(id, cx);
         }
     }
 
-    fn write_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let content = self.editor.buffer.as_str().to_string();
-        match std::fs::write(&path, &content) {
-            Ok(()) => {
-                self.saved_snapshot = content;
-                self.config.push_recent(path.clone());
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-                    .to_string();
-                if let Some(parent) = path.parent()
-                    && self.workspace_dir.as_deref() == Some(parent)
-                {
-                    self.scan_folder(parent.to_path_buf());
+    fn force_close_doc(&mut self, id: DocId, cx: &mut Context<Self>) {
+        if self.doc.id == id {
+            match neighbor_after_close(&self.doc_order, id) {
+                Some(next) => self.activate_doc(next, cx),
+                None => {
+                    let fresh_id = self.alloc_doc_id();
+                    self.doc_order.push(fresh_id);
+                    let closed =
+                        std::mem::replace(&mut self.doc, Document::untitled(fresh_id, 1, ""));
+                    self.background_docs.push(closed);
+                    self.on_active_doc_changed(cx);
                 }
-                self.current_path = Some(path);
-                self.persist_config();
-                self.set_notice(format!("Saved {name}"), cx);
-            }
-            Err(err) => {
-                self.set_notice(format!("Save failed: {err}"), cx);
             }
         }
+        self.background_docs.retain(|d| d.id != id);
+        self.doc_order.retain(|&d| d != id);
+        self.sync_watches();
+        cx.notify();
+    }
+
+    fn add_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let dir = normalize_path(&dir);
+        self.sidebar_open = true;
+        if self.roots.iter().any(|r| r.path == dir) {
+            self.set_notice(format!("{} is already open", display_name(&dir)), cx);
+            return;
+        }
+        if detect_hugo_site(&dir).is_some() {
+            self.frontmatter_pane_open = true;
+        }
+        let mut root = FolderRoot::new(dir.clone(), true);
+        root.open_first_after_scan = self.doc.is_pristine() && self.doc_order.len() == 1;
+        self.roots.push(root);
+        self.reveal_active_in_tree();
+        self.sync_implicit_root(cx);
+        self.scan_root(&dir, cx);
+        cx.notify();
+    }
+
+    fn remove_root(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.roots.retain(|r| r.path != dir);
+        let roots = &self.roots;
+        self.expanded_dirs
+            .retain(|p| roots.iter().any(|r| p.starts_with(&r.path)));
+        self.sync_implicit_root(cx);
+        self.sync_watches();
+        cx.notify();
+    }
+
+    fn all_roots(&self) -> impl Iterator<Item = &FolderRoot> {
+        self.roots.iter().chain(self.implicit_root.iter())
+    }
+
+    fn root_mut(&mut self, dir: &Path) -> Option<&mut FolderRoot> {
+        self.roots
+            .iter_mut()
+            .chain(self.implicit_root.iter_mut())
+            .find(|r| r.path == dir)
+    }
+
+    /// Re-reads a folder's tree on a background thread.
+    fn scan_root(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let Some(root) = self.root_mut(dir) else {
+            return;
+        };
+        root.scan_generation += 1;
+        let generation = root.scan_generation;
+        let recursive = root.recursive;
+        let path = root.path.clone();
+        cx.spawn(async move |this, cx| {
+            let scan_path = path.clone();
+            let scan = cx
+                .background_executor()
+                .spawn(async move { scan_folder(&scan_path, recursive) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apply_scan(&path, generation, scan, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_scan(
+        &mut self,
+        dir: &Path,
+        generation: u64,
+        scan: FolderScan,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root_mut(dir) else {
+            return;
+        };
+        // A newer scan was started since this one; let that one win.
+        if root.scan_generation != generation {
+            return;
+        }
+        let changed = !root.scanned || root.scan != scan;
+        root.scanned = true;
+        if changed {
+            root.scan = scan;
+        }
+        let first_file = std::mem::take(&mut root.open_first_after_scan)
+            .then(|| {
+                root.scan
+                    .entries
+                    .iter()
+                    .find(|e| !e.is_dir && e.depth == 0)
+                    .map(|e| e.path.clone())
+            })
+            .flatten();
+        if changed {
+            self.sync_watches();
+            cx.notify();
+        }
+        if let Some(path) = first_file
+            && self.doc.is_pristine()
+            && self.doc_order.len() == 1
+        {
+            self.open_path(path, cx);
+        }
+    }
+
+    /// With no workspace folder open, the sidebar lists the active file's
+    /// folder (and keeps listing it while an untitled document is active).
+    fn sync_implicit_root(&mut self, cx: &mut Context<Self>) {
+        let desired = if !self.roots.is_empty() {
+            None
+        } else if let Some(parent) = self.doc.path.as_ref().and_then(|p| p.parent()) {
+            Some(parent.to_path_buf())
+        } else {
+            self.implicit_root.as_ref().map(|r| r.path.clone())
+        };
+        if self.implicit_root.as_ref().map(|r| &r.path) == desired.as_ref() {
+            return;
+        }
+        self.implicit_root = desired.clone().map(|p| FolderRoot::new(p, false));
+        if let Some(dir) = desired {
+            self.scan_root(&dir, cx);
+        }
+    }
+
+    /// Expands the folders leading to the active file.
+    fn reveal_active_in_tree(&mut self) {
+        let Some(path) = self.doc.path.clone() else {
+            return;
+        };
+        for root in &mut self.roots {
+            let Ok(rel) = path.strip_prefix(&root.path) else {
+                continue;
+            };
+            root.expanded = true;
+            let mut dir = root.path.clone();
+            let parents: Vec<_> = rel
+                .parent()
+                .into_iter()
+                .flat_map(Path::components)
+                .collect();
+            for component in parents {
+                dir.push(component);
+                self.expanded_dirs.insert(dir.clone());
+            }
+        }
+    }
+
+    /// Watches every scanned folder and the folder of every open file.
+    fn sync_watches(&mut self) {
+        let mut desired: HashSet<PathBuf> = HashSet::new();
+        for root in self.all_roots() {
+            desired.insert(root.path.clone());
+            desired.extend(root.scan.dirs.iter().cloned());
+        }
+        for doc in self.all_docs() {
+            if let Some(parent) = doc.path.as_ref().and_then(|p| p.parent()) {
+                desired.insert(parent.to_path_buf());
+            }
+        }
+        self.watcher.sync(desired);
+    }
+
+    fn process_fs_changes(&mut self, cx: &mut Context<Self>) {
+        let changes = self.watcher.take_changes();
+        if changes.is_empty() {
+            return;
+        }
+        if changes.rescan {
+            self.refresh_from_disk(cx);
+            return;
+        }
+        let changed_docs: Vec<DocId> = self
+            .all_docs()
+            .filter(|d| d.path.as_ref().is_some_and(|p| changes.paths.contains(p)))
+            .map(|d| d.id)
+            .collect();
+        for id in changed_docs {
+            self.check_doc_on_disk(id, cx);
+        }
+        let stale_roots: Vec<PathBuf> = self
+            .all_roots()
+            .filter(|r| {
+                changes
+                    .paths
+                    .iter()
+                    .any(|p| change_affects_folder(&r.path, r.recursive, &r.scan.dirs, p))
+            })
+            .map(|r| r.path.clone())
+            .collect();
+        for dir in stale_roots {
+            self.scan_root(&dir, cx);
+        }
+    }
+
+    /// Re-reads every open file and folder.
+    fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
+        let docs: Vec<DocId> = self
+            .all_docs()
+            .filter(|d| d.path.is_some())
+            .map(|d| d.id)
+            .collect();
+        for id in docs {
+            self.check_doc_on_disk(id, cx);
+        }
+        let dirs: Vec<PathBuf> = self.all_roots().map(|r| r.path.clone()).collect();
+        for dir in dirs {
+            self.scan_root(&dir, cx);
+        }
+    }
+
+    fn check_doc_on_disk(&mut self, id: DocId, cx: &mut Context<Self>) {
+        let Some(path) = self.doc_ref(id).and_then(|d| d.path.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let read_path = path.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move { read_disk(&read_path) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply_disk_read(id, &path, read, cx));
+        })
+        .detach();
+    }
+
+    fn apply_disk_read(&mut self, id: DocId, path: &Path, read: DiskRead, cx: &mut Context<Self>) {
+        let is_active = self.doc.id == id;
+        let Some(doc) = self.doc_mut(id) else {
+            return;
+        };
+        // Saved under a new name while the read was in flight.
+        if doc.path.as_deref() != Some(path) {
+            return;
+        }
+        let name = doc.file_name();
+        match doc.apply_disk_read(read) {
+            DiskOutcome::Unchanged => return,
+            DiskOutcome::Synced => {}
+            DiskOutcome::Reloaded => {
+                if is_active {
+                    self.sync_fm_buffers_from_doc(None);
+                    if self.find_open {
+                        self.recompute_find_matches();
+                    }
+                }
+                self.set_notice(format!("Reloaded {name}: it changed on disk"), cx);
+            }
+            DiskOutcome::Conflict => {
+                self.set_notice(
+                    format!("{name} changed on disk while you were editing it"),
+                    cx,
+                );
+            }
+            DiskOutcome::Deleted => {
+                self.set_notice(format!("{name} was deleted or moved on disk"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Replaces the active document with the newer text on disk.
+    fn reload_active_from_disk(&mut self, cx: &mut Context<Self>) {
+        if let DiskState::Changed(text) = self.doc.disk.clone() {
+            self.doc.reload_from(text);
+            self.sync_fm_buffers_from_doc(None);
+            if self.find_open {
+                self.recompute_find_matches();
+            }
+            self.set_notice(format!("Reloaded {}", self.doc.file_name()), cx);
+        }
+        cx.notify();
+    }
+
+    /// Writes the active document over the newer text on disk.
+    fn overwrite_disk_with_active(&mut self, cx: &mut Context<Self>) {
+        if let DiskState::Changed(text) = std::mem::replace(&mut self.doc.disk, DiskState::InSync) {
+            self.doc.saved = text;
+        }
+        self.save_current(cx);
+    }
+
+    fn save_current(&mut self, cx: &mut Context<Self>) {
+        self.save_doc(self.doc.id, AfterSave::Nothing, cx);
+    }
+
+    /// Saves document `id` to its file (asking where, if it has none yet),
+    /// then does `after`.
+    fn save_doc(&mut self, id: DocId, after: AfterSave, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc_ref(id) else {
+            return;
+        };
+        match doc.path.clone() {
+            Some(path) => {
+                if self.write_doc(id, path, cx) {
+                    self.run_after_save(after, cx);
+                }
+            }
+            None => {
+                self.activate_doc(id, cx);
+                self.save_as_dialog(after, cx);
+            }
+        }
+    }
+
+    /// Writes document `id` to `path`. When `path` is the document's own
+    /// file and something else changed it since it was loaded, nothing is
+    /// written: the person is asked to reload or overwrite instead.
+    fn write_doc(&mut self, id: DocId, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        let path = normalize_path(&path);
+        let name = display_name(&path);
+        let Some(doc) = self.doc_ref(id) else {
+            return false;
+        };
+        let same_file = doc.path.as_deref() == Some(path.as_path());
+        if same_file
+            && let DiskRead::Text(on_disk) = read_disk(&path)
+            && on_disk != doc.saved
+            && on_disk != doc.editor.buffer.as_str()
+        {
+            if let Some(doc) = self.doc_mut(id) {
+                doc.disk = DiskState::Changed(on_disk);
+            }
+            self.activate_doc(id, cx);
+            self.set_notice(
+                format!("{name} changed on disk: reload it or overwrite it"),
+                cx,
+            );
+            return false;
+        }
+        let content = doc.editor.buffer.as_str().to_string();
+        if let Err(err) = std::fs::write(&path, &content) {
+            self.set_notice(format!("Could not save {name}: {err}"), cx);
+            return false;
+        }
+        if !same_file {
+            // Another open document for the file just overwritten is stale.
+            let stale: Vec<DocId> = self
+                .all_docs()
+                .filter(|d| d.id != id && d.path.as_deref() == Some(path.as_path()))
+                .map(|d| d.id)
+                .collect();
+            for other in stale {
+                self.force_close_doc(other, cx);
+            }
+        }
+        if let Some(doc) = self.doc_mut(id) {
+            doc.saved = content;
+            doc.disk = DiskState::InSync;
+            if !same_file {
+                doc.hugo_site = detect_hugo_site(&path);
+                doc.path = Some(path.clone());
+                doc.untitled_index = 0;
+            }
+        }
+        self.config.push_recent(path.clone());
+        self.persist_config();
+        if !same_file {
+            if self.doc.id == id {
+                self.reveal_active_in_tree();
+                self.sync_implicit_root(cx);
+            }
+            self.sync_watches();
+        }
+        // List a newly created file right away rather than waiting for the
+        // watcher.
+        let rescan: Vec<PathBuf> = self
+            .all_roots()
+            .filter(|r| path.starts_with(&r.path) && !r.scan.entries.iter().any(|e| e.path == path))
+            .map(|r| r.path.clone())
+            .collect();
+        for dir in rescan {
+            self.scan_root(&dir, cx);
+        }
+        self.set_notice(format!("Saved {name}"), cx);
+        true
+    }
+
+    fn run_after_save(&mut self, after: AfterSave, cx: &mut Context<Self>) {
+        match after {
+            AfterSave::Nothing => {}
+            AfterSave::CloseDoc(id) => {
+                if self.doc_ref(id).is_some_and(|d| !d.needs_save()) {
+                    self.force_close_doc(id, cx);
+                }
+            }
+            AfterSave::CloseWindow => self.close_window(cx),
+        }
+    }
+
+    /// Whether the window may close now. When documents have unsaved
+    /// changes, asks about them instead and returns false.
+    fn window_close_allowed(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.closing_window || !self.all_docs().any(Document::needs_save) {
+            return true;
+        }
+        self.open_confirm(ConfirmKind::CloseWindow, cx);
+        false
+    }
+
+    fn close_window(&mut self, cx: &mut Context<Self>) {
+        if !self.window_close_allowed(cx) {
+            return;
+        }
+        if let Some(handle) = self.window_handle {
+            // The window cannot be updated while it is dispatching the event
+            // that got us here.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+    }
+
+    fn save_all_then_close(&mut self, cx: &mut Context<Self>) {
+        let with_paths: Vec<(DocId, PathBuf)> = self
+            .all_docs()
+            .filter(|d| d.needs_save())
+            .filter_map(|d| d.path.clone().map(|p| (d.id, p)))
+            .collect();
+        for (id, path) in with_paths {
+            if !self.write_doc(id, path, cx) {
+                // write_doc said why; stay open.
+                self.activate_doc(id, cx);
+                return;
+            }
+        }
+        // Untitled documents need a Save As each; closing is retried after.
+        let untitled = self.all_docs().find(|d| d.needs_save()).map(|d| d.id);
+        if let Some(id) = untitled {
+            self.save_doc(id, AfterSave::CloseWindow, cx);
+            return;
+        }
+        self.close_window(cx);
+    }
+
+    fn open_confirm(&mut self, kind: ConfirmKind, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        if matches!(self.active_input, ActiveInput::Palette) {
+            self.active_input = ActiveInput::Editor;
+        }
+        self.confirm = Some(ConfirmPrompt { kind, selected: 0 });
+        cx.notify();
+    }
+
+    fn resolve_confirm(&mut self, choice: ConfirmChoice, cx: &mut Context<Self>) {
+        let Some(prompt) = self.confirm.take() else {
+            return;
+        };
+        match (prompt.kind, choice) {
+            (_, ConfirmChoice::Cancel) => {}
+            (ConfirmKind::CloseDoc(id), ConfirmChoice::Discard) => self.force_close_doc(id, cx),
+            (ConfirmKind::CloseDoc(id), ConfirmChoice::Save) => {
+                self.save_doc(id, AfterSave::CloseDoc(id), cx);
+            }
+            (ConfirmKind::CloseWindow, ConfirmChoice::Discard) => {
+                self.closing_window = true;
+                self.close_window(cx);
+            }
+            (ConfirmKind::CloseWindow, ConfirmChoice::Save) => self.save_all_then_close(cx),
+        }
+        cx.notify();
+    }
+
+    fn dialog_start_dir(&self) -> Option<PathBuf> {
+        self.doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| self.roots.last().map(|r| r.path.clone()))
     }
 
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
-        let start_dir = self
-            .current_path
-            .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .or_else(|| self.workspace_dir.clone());
+        let start_dir = self.dialog_start_dir();
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut dlg = rfd::FileDialog::new()
-                        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"]);
+                    let mut dlg = rfd::FileDialog::new().add_filter(
+                        "Markdown",
+                        &["md", "markdown", "mdown", "mkd", "mdx", "txt"],
+                    );
                     if let Some(dir) = start_dir {
                         dlg = dlg.set_directory(dir);
                     }
-                    dlg.pick_file()
+                    dlg.pick_files()
                 })
                 .await;
-            if let Some(path) = picked {
+            if let Some(paths) = picked {
                 let _ = this.update(cx, |this, cx| {
-                    this.load_file_path(path);
+                    for path in paths {
+                        this.open_path(path, cx);
+                    }
                     this.active_input = ActiveInput::Editor;
                     cx.notify();
                 });
@@ -749,7 +1447,11 @@ impl EditApp {
     }
 
     fn open_folder_dialog(&mut self, cx: &mut Context<Self>) {
-        let start_dir = self.workspace_dir.clone();
+        let start_dir = self
+            .roots
+            .last()
+            .and_then(|r| r.path.parent().map(Path::to_path_buf))
+            .or_else(|| self.dialog_start_dir());
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -758,12 +1460,14 @@ impl EditApp {
                     if let Some(dir) = start_dir {
                         dlg = dlg.set_directory(dir);
                     }
-                    dlg.pick_folder()
+                    dlg.pick_folders()
                 })
                 .await;
-            if let Some(dir) = picked {
+            if let Some(dirs) = picked {
                 let _ = this.update(cx, |this, cx| {
-                    this.open_folder_path(dir);
+                    for dir in dirs {
+                        this.add_root(dir, cx);
+                    }
                     cx.notify();
                 });
             }
@@ -771,19 +1475,10 @@ impl EditApp {
         .detach();
     }
 
-    fn save_as_dialog(&mut self, cx: &mut Context<Self>) {
-        let start_dir = self
-            .current_path
-            .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .or_else(|| self.workspace_dir.clone());
-        let suggested = self
-            .current_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("untitled.md")
-            .to_string();
+    fn save_as_dialog(&mut self, after: AfterSave, cx: &mut Context<Self>) {
+        let id = self.doc.id;
+        let start_dir = self.dialog_start_dir();
+        let suggested = self.doc.file_name();
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -799,7 +1494,9 @@ impl EditApp {
                 .await;
             if let Some(path) = picked {
                 let _ = this.update(cx, |this, cx| {
-                    this.write_to_path(path, cx);
+                    if this.write_doc(id, path, cx) {
+                        this.run_after_save(after, cx);
+                    }
                 });
             }
         })
@@ -832,14 +1529,15 @@ impl EditApp {
     }
 
     fn toggle_task_at_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
-        if let Some(line) = self.editor.doc.lines.get(line_idx)
-            && let Some(edit) = toggle_checkbox(self.editor.buffer.as_str(), line.byte_range.start)
+        if let Some(line) = self.doc.editor.doc.lines.get(line_idx)
+            && let Some(edit) =
+                toggle_checkbox(self.doc.editor.buffer.as_str(), line.byte_range.start)
         {
-            self.editor.buffer.replace_range_undoable(
+            self.doc.editor.buffer.replace_range_undoable(
                 edit.range,
                 &edit.replacement,
-                self.editor.buffer.cursor(),
-                self.editor.buffer.anchor(),
+                self.doc.editor.buffer.cursor(),
+                self.doc.editor.buffer.anchor(),
             );
             self.after_editor_edit(cx);
         }
@@ -864,7 +1562,10 @@ impl EditApp {
             PaletteAction::OpenFile => self.open_file_dialog(cx),
             PaletteAction::OpenFolder => self.open_folder_dialog(cx),
             PaletteAction::Save => self.save_current(cx),
-            PaletteAction::SaveAs => self.save_as_dialog(cx),
+            PaletteAction::SaveAs => self.save_as_dialog(AfterSave::Nothing, cx),
+            PaletteAction::CloseDocument => self.close_doc(self.doc.id, cx),
+            PaletteAction::NextDocument => self.cycle_doc(1, cx),
+            PaletteAction::PreviousDocument => self.cycle_doc(-1, cx),
             PaletteAction::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
                 self.persist_config();
@@ -880,16 +1581,16 @@ impl EditApp {
                 cx.notify();
             }
             PaletteAction::ToggleFrontmatterCollapse => {
-                if self.editor.doc.frontmatter.is_some() {
-                    self.frontmatter_collapsed = !self.frontmatter_collapsed;
-                    if self.frontmatter_collapsed {
+                if self.doc.editor.doc.frontmatter.is_some() {
+                    self.doc.frontmatter_collapsed = !self.doc.frontmatter_collapsed;
+                    if self.doc.frontmatter_collapsed {
                         // Move caret below frontmatter if it was sitting inside it.
-                        if let Some(ref fm) = self.editor.doc.frontmatter
-                            && self.editor.buffer.cursor() <= fm.byte_range.end
+                        if let Some(ref fm) = self.doc.editor.doc.frontmatter
+                            && self.doc.editor.buffer.cursor() <= fm.byte_range.end
                         {
                             let after =
-                                (fm.byte_range.end + 1).min(self.editor.buffer.as_str().len());
-                            self.editor.buffer.place_cursor(after, false);
+                                (fm.byte_range.end + 1).min(self.doc.editor.buffer.as_str().len());
+                            self.doc.editor.buffer.place_cursor(after, false);
                         }
                     }
                     cx.notify();
@@ -913,7 +1614,7 @@ impl EditApp {
             PaletteAction::ToggleFind => {
                 self.find_open = true;
                 self.active_input = ActiveInput::Find;
-                if let Some(sel) = self.editor.buffer.selected_text()
+                if let Some(sel) = self.doc.editor.buffer.selected_text()
                     && !sel.contains('\n')
                     && sel.len() <= 80
                 {
@@ -928,25 +1629,27 @@ impl EditApp {
             PaletteAction::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             PaletteAction::ZoomReset => self.reset_zoom(cx),
             PaletteAction::FormatBold => {
-                self.editor.buffer.wrap_selection("**", "**", "bold");
+                self.doc.editor.buffer.wrap_selection("**", "**", "bold");
                 self.after_editor_edit(cx);
             }
             PaletteAction::FormatItalic => {
-                self.editor.buffer.wrap_selection("*", "*", "italic");
+                self.doc.editor.buffer.wrap_selection("*", "*", "italic");
                 self.after_editor_edit(cx);
             }
             PaletteAction::FormatCode => {
-                self.editor.buffer.wrap_selection("`", "`", "code");
+                self.doc.editor.buffer.wrap_selection("`", "`", "code");
                 self.after_editor_edit(cx);
             }
             PaletteAction::FormatStrike => {
-                self.editor
+                self.doc
+                    .editor
                     .buffer
                     .wrap_selection("~~", "~~", "strikethrough");
                 self.after_editor_edit(cx);
             }
             PaletteAction::FormatLink => {
-                self.editor
+                self.doc
+                    .editor
                     .buffer
                     .wrap_selection("[", "](https://)", "link");
                 self.after_editor_edit(cx);
@@ -955,9 +1658,9 @@ impl EditApp {
             PaletteAction::Heading2 => self.apply_heading(2, cx),
             PaletteAction::Heading3 => self.apply_heading(3, cx),
             PaletteAction::ToggleTask => {
-                let cursor = self.editor.buffer.cursor();
-                if let Some(edit) = toggle_checkbox(self.editor.buffer.as_str(), cursor) {
-                    self.editor.buffer.replace_range_undoable(
+                let cursor = self.doc.editor.buffer.cursor();
+                if let Some(edit) = toggle_checkbox(self.doc.editor.buffer.as_str(), cursor) {
+                    self.doc.editor.buffer.replace_range_undoable(
                         edit.range,
                         &edit.replacement,
                         edit.cursor,
@@ -971,11 +1674,11 @@ impl EditApp {
 
     fn apply_heading(&mut self, level: u8, cx: &mut Context<Self>) {
         let edit = toggle_heading(
-            self.editor.buffer.as_str(),
-            self.editor.buffer.cursor(),
+            self.doc.editor.buffer.as_str(),
+            self.doc.editor.buffer.cursor(),
             level,
         );
-        self.editor.buffer.replace_range_undoable(
+        self.doc.editor.buffer.replace_range_undoable(
             edit.range,
             &edit.replacement,
             edit.cursor,
@@ -990,6 +1693,37 @@ impl EditApp {
         let shift = ks.modifiers.shift;
         let key_owned = canonical_key(&ks.key);
         let key = key_owned.as_str();
+
+        // An open "unsaved changes" prompt takes every key.
+        if let Some(prompt) = self.confirm.as_mut() {
+            cx.stop_propagation();
+            let count = CONFIRM_CHOICES.len();
+            match key {
+                "escape" => self.resolve_confirm(ConfirmChoice::Cancel, cx),
+                "enter" | "space" => {
+                    let choice = CONFIRM_CHOICES[prompt.selected];
+                    self.resolve_confirm(choice, cx);
+                }
+                "left" => {
+                    prompt.selected = (prompt.selected + count - 1) % count;
+                    cx.notify();
+                }
+                "right" => {
+                    prompt.selected = (prompt.selected + 1) % count;
+                    cx.notify();
+                }
+                "tab" => {
+                    prompt.selected = if shift {
+                        (prompt.selected + count - 1) % count
+                    } else {
+                        (prompt.selected + 1) % count
+                    };
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
 
         // Global shortcuts
         if ctrl && key == "k" {
@@ -1066,7 +1800,7 @@ impl EditApp {
             match key {
                 "s" => {
                     if shift {
-                        self.save_as_dialog(cx);
+                        self.save_as_dialog(AfterSave::Nothing, cx);
                     } else {
                         self.save_current(cx);
                     }
@@ -1082,6 +1816,22 @@ impl EditApp {
                 }
                 "n" => {
                     self.new_document(cx);
+                    return;
+                }
+                "w" => {
+                    self.close_doc(self.doc.id, cx);
+                    return;
+                }
+                "tab" => {
+                    self.cycle_doc(if shift { -1 } else { 1 }, cx);
+                    return;
+                }
+                "pagedown" => {
+                    self.cycle_doc(1, cx);
+                    return;
+                }
+                "pageup" => {
+                    self.cycle_doc(-1, cx);
                     return;
                 }
                 "f" => {
@@ -1216,7 +1966,8 @@ impl EditApp {
             // Up/Down visual motion across per-line StyledText layouts
             if !ctrl && (key == "up" || key == "down") {
                 cx.stop_propagation();
-                self.editor
+                self.doc
+                    .editor
                     .move_vertical_visual(if key == "up" { -1 } else { 1 }, shift);
                 cx.notify();
                 return;
@@ -1226,12 +1977,12 @@ impl EditApp {
             if key == "tab" && !ctrl {
                 cx.stop_propagation();
                 let edit = indent_selection(
-                    self.editor.buffer.as_str(),
-                    self.editor.buffer.cursor(),
-                    self.editor.buffer.anchor(),
+                    self.doc.editor.buffer.as_str(),
+                    self.doc.editor.buffer.cursor(),
+                    self.doc.editor.buffer.anchor(),
                     shift,
                 );
-                self.editor.buffer.replace_range_undoable(
+                self.doc.editor.buffer.replace_range_undoable(
                     edit.range,
                     &edit.replacement,
                     edit.cursor,
@@ -1242,12 +1993,13 @@ impl EditApp {
             }
 
             // Smart Enter (list/task/blockquote continuation)
-            if key == "enter" && !ctrl && !shift && self.editor.buffer.selection().is_none() {
-                if let Some(edit) =
-                    smart_enter(self.editor.buffer.as_str(), self.editor.buffer.cursor())
-                {
+            if key == "enter" && !ctrl && !shift && self.doc.editor.buffer.selection().is_none() {
+                if let Some(edit) = smart_enter(
+                    self.doc.editor.buffer.as_str(),
+                    self.doc.editor.buffer.cursor(),
+                ) {
                     cx.stop_propagation();
-                    self.editor.buffer.replace_range_undoable(
+                    self.doc.editor.buffer.replace_range_undoable(
                         edit.range,
                         &edit.replacement,
                         edit.cursor,
@@ -1258,7 +2010,8 @@ impl EditApp {
                 }
             }
 
-            if self.editor.buffer.handle_keystroke(ks, true, false, cx) != InputKeyOutcome::Ignored
+            if self.doc.editor.buffer.handle_keystroke(ks, true, false, cx)
+                != InputKeyOutcome::Ignored
             {
                 cx.stop_propagation();
                 self.after_editor_edit(cx);
@@ -1274,11 +2027,15 @@ impl EditApp {
     ) {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
-        let idx = self.editor.byte_index_for_point(event.position);
+        let idx = self.doc.editor.byte_index_for_point(event.position);
         match event.click_count {
-            2 => self.editor.buffer.select_word_at(idx),
-            3 => self.editor.buffer.select_line_at(idx),
-            _ => self.editor.buffer.place_cursor(idx, event.modifiers.shift),
+            2 => self.doc.editor.buffer.select_word_at(idx),
+            3 => self.doc.editor.buffer.select_line_at(idx),
+            _ => self
+                .doc
+                .editor
+                .buffer
+                .place_cursor(idx, event.modifiers.shift),
         }
         self.dragging_editor = true;
         cx.notify();
@@ -1293,10 +2050,10 @@ impl EditApp {
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
         let primary = TextBuffer::primary_text(cx);
-        let idx = self.editor.byte_index_for_point(event.position);
-        self.editor.buffer.place_cursor(idx, false);
+        let idx = self.doc.editor.byte_index_for_point(event.position);
+        self.doc.editor.buffer.place_cursor(idx, false);
         if let Some(text) = primary {
-            self.editor.buffer.paste_text(&text, true);
+            self.doc.editor.buffer.paste_text(&text, true);
             self.after_editor_edit(cx);
         }
     }
@@ -1308,8 +2065,8 @@ impl EditApp {
         cx: &mut Context<Self>,
     ) {
         if self.dragging_editor && event.pressed_button == Some(MouseButton::Left) {
-            let idx = self.editor.byte_index_for_point(event.position);
-            if self.editor.buffer.extend_to(idx) {
+            let idx = self.doc.editor.byte_index_for_point(event.position);
+            if self.doc.editor.buffer.extend_to(idx) {
                 cx.notify();
             }
         }
@@ -1318,13 +2075,16 @@ impl EditApp {
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging_editor {
             self.dragging_editor = false;
-            self.editor.buffer.publish_primary(false, cx);
+            self.doc.editor.buffer.publish_primary(false, cx);
         }
     }
 
     fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
+        if self.confirm.is_some() {
+            return None;
+        }
         match self.active_input {
-            ActiveInput::Editor => Some(&mut self.editor.buffer),
+            ActiveInput::Editor => Some(&mut self.doc.editor.buffer),
             ActiveInput::Find => Some(&mut self.find_input),
             ActiveInput::Palette => Some(&mut self.palette_input),
             ActiveInput::FrontmatterField(i) => self.fm_buffers.get_mut(i).map(|(_, b)| b),
@@ -1332,8 +2092,11 @@ impl EditApp {
     }
 
     fn active_buffer(&self) -> Option<&TextBuffer> {
+        if self.confirm.is_some() {
+            return None;
+        }
         match self.active_input {
-            ActiveInput::Editor => Some(&self.editor.buffer),
+            ActiveInput::Editor => Some(&self.doc.editor.buffer),
             ActiveInput::Find => Some(&self.find_input),
             ActiveInput::Palette => Some(&self.palette_input),
             ActiveInput::FrontmatterField(i) => self.fm_buffers.get(i).map(|(_, b)| b),
@@ -1350,13 +2113,15 @@ impl EditApp {
         let is_maximized = window.is_maximized();
         let dirty = self.is_dirty();
 
-        let title = self
-            .current_path
+        let title = self.doc.file_name();
+        // The containing folder, since several open files may share a name.
+        let title_folder = self
+            .doc
+            .path
             .as_ref()
+            .and_then(|p| p.parent())
             .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Untitled.md")
-            .to_string();
+            .map(|n| n.to_string_lossy().into_owned());
 
         let left_cluster = div()
             .flex()
@@ -1448,7 +2213,16 @@ impl EditApp {
                     .text_color(theme.ink)
                     .truncate()
                     .child(title),
-            );
+            )
+            .when_some(title_folder, |d, folder| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme.sz(12.0))
+                        .text_color(theme.mute)
+                        .child(folder),
+                )
+            });
 
         let mut right_cluster = div()
             .flex()
@@ -1468,7 +2242,7 @@ impl EditApp {
                     } else {
                         ButtonVariant::Ghost
                     },
-                    if self.hugo_site.is_some() {
+                    if self.doc.hugo_site.is_some() {
                         Some(theme.sig)
                     } else {
                         None
@@ -1577,7 +2351,11 @@ impl EditApp {
                             .justify_center()
                             .hover(|s| s.bg(theme.danger_fill))
                             .cursor_pointer()
-                            .on_click(|_, window, _| window.remove_window())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.window_close_allowed(cx) {
+                                    window.remove_window();
+                                }
+                            }))
                             .child(fl_icon(Icon::Close, 13.0, theme.mute)),
                     );
         }
@@ -1609,10 +2387,14 @@ impl EditApp {
     }
 
     fn render_sidebar(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
-        let active_line = self.editor.line_index_for_byte(self.editor.buffer.cursor());
+        let active_line = self
+            .doc
+            .editor
+            .line_index_for_byte(self.doc.editor.buffer.cursor());
 
         // Find the most recent outline heading at or above active_line
         let active_outline_idx = self
+            .doc
             .editor
             .doc
             .outline
@@ -1620,7 +2402,7 @@ impl EditApp {
             .rposition(|item| item.line_index <= active_line);
 
         let mut outline_list = div().flex().flex_col().gap(px(2.0));
-        if self.editor.doc.outline.is_empty() {
+        if self.doc.editor.doc.outline.is_empty() {
             outline_list = outline_list.child(
                 div()
                     .px(px(12.0))
@@ -1630,7 +2412,7 @@ impl EditApp {
                     .child("No headings yet"),
             );
         } else {
-            for (idx, item) in self.editor.doc.outline.iter().enumerate() {
+            for (idx, item) in self.doc.editor.doc.outline.iter().enumerate() {
                 let is_active = active_outline_idx == Some(idx);
                 let line_idx = item.line_index;
                 let indent = px(12.0 + (item.level.saturating_sub(1) as f32) * 12.0);
@@ -1659,7 +2441,7 @@ impl EditApp {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle);
                             this.active_input = ActiveInput::Editor;
-                            this.editor.jump_to_line(line_idx);
+                            this.doc.editor.jump_to_line(line_idx);
                             cx.notify();
                         }))
                         .child(
@@ -1686,68 +2468,6 @@ impl EditApp {
             }
         }
 
-        // Workspace files or recent files
-        let (files_heading, file_list): (String, &[PathBuf]) =
-            if let Some(ref dir) = self.workspace_dir {
-                let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Folder");
-                (format!("FILES · {name}"), &self.workspace_files)
-            } else {
-                ("RECENT FILES".to_string(), &self.config.recent_files)
-            };
-
-        let mut files_col = div().flex().flex_col().gap(px(2.0));
-        if file_list.is_empty() {
-            files_col = files_col.child(
-                div()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .text_size(theme.sz(12.0))
-                    .text_color(theme.mute)
-                    .child("Drop a .md file or press Ctrl+O"),
-            );
-        } else {
-            for (idx, path) in file_list.iter().enumerate() {
-                let is_current = self.current_path.as_ref() == Some(path);
-                let label = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file.md")
-                    .to_string();
-                let path_clone = path.clone();
-                files_col = files_col.child(
-                    div()
-                        .id(("file-item", idx))
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .cursor_pointer()
-                        .when(is_current, |d| {
-                            d.bg(theme.selected).border_l_2().border_color(theme.sig)
-                        })
-                        .hover(|s| {
-                            s.bg(if is_current {
-                                theme.selected
-                            } else {
-                                theme.hover
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.load_file_path(path_clone.clone());
-                            this.active_input = ActiveInput::Editor;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_size(theme.sz(12.5))
-                                .text_color(if is_current { theme.ink } else { theme.mute })
-                                .truncate()
-                                .child(label),
-                        ),
-                );
-            }
-        }
-
         let section_header = |title: String| {
             div()
                 .px(px(12.0))
@@ -1758,8 +2478,15 @@ impl EditApp {
                 .text_color(theme.mute)
                 .child(title)
         };
+        let divider = || div().w_full().h(px(1.0)).my(px(10.0)).bg(theme.line);
 
-        let content = div()
+        let folders_heading = if self.roots.is_empty() && self.implicit_root.is_some() {
+            "FOLDER"
+        } else {
+            "FOLDERS"
+        };
+
+        let mut content = div()
             .id("sidebar-scroll")
             .size_full()
             .overflow_y_scroll()
@@ -1769,7 +2496,10 @@ impl EditApp {
             .pb(px(16.0))
             .child(section_header("OUTLINE".to_string()))
             .child(outline_list)
-            .child(div().w_full().h(px(1.0)).my(px(10.0)).bg(theme.line))
+            .child(divider())
+            .child(section_header(format!("OPEN · {}", self.doc_order.len())))
+            .child(self.render_open_docs(theme, cx))
+            .child(divider())
             .child(
                 div()
                     .flex()
@@ -1777,24 +2507,27 @@ impl EditApp {
                     .items_center()
                     .justify_between()
                     .pr(px(8.0))
-                    .child(section_header(files_heading))
+                    .child(section_header(folders_heading.to_string()))
                     .child(
                         fl_icon_button_untipped(
                             "btn-open-folder",
-                            Icon::Folder,
+                            Icon::Plus,
                             ButtonVariant::Ghost,
                             None,
                             theme,
                         )
-                        .tooltip(fl_tooltip(
-                            "Open folder",
-                            Some("Ctrl+Shift+O".into()),
-                            theme,
-                        ))
+                        .tooltip(fl_tooltip("Add folder", Some("Ctrl+Shift+O".into()), theme))
                         .on_click(cx.listener(|this, _, _, cx| this.open_folder_dialog(cx))),
                     ),
             )
-            .child(files_col);
+            .child(self.render_folders(theme, cx));
+
+        if self.roots.is_empty() && !self.config.recent_files.is_empty() {
+            content = content
+                .child(divider())
+                .child(section_header("RECENT FILES".to_string()))
+                .child(self.render_recent_files(theme, cx));
+        }
 
         div()
             .w(theme.sp(244.0))
@@ -1809,6 +2542,400 @@ impl EditApp {
             .flex_col()
             .child(fl_yscroll_overlay(&self.sidebar_scroll, theme, "sidebar-sb", content).flex_1())
             .into_any_element()
+    }
+
+    fn toggle_root_expanded(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if let Some(root) = self.root_mut(dir) {
+            root.expanded = !root.expanded;
+            cx.notify();
+        }
+    }
+
+    fn toggle_dir_expanded(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.expanded_dirs.remove(&dir) {
+            self.expanded_dirs.insert(dir);
+        }
+        cx.notify();
+    }
+
+    /// A muted one-line note inside a sidebar section.
+    fn sidebar_hint(text: impl Into<SharedString>, indent: f32, theme: &FilamentTheme) -> Div {
+        div()
+            .pl(px(indent))
+            .pr(px(10.0))
+            .py(px(5.0))
+            .text_size(theme.sz(12.0))
+            .text_color(theme.mute)
+            .child(text.into())
+    }
+
+    /// A small close (×) control that shows while its row is hovered.
+    fn row_close_button(
+        id: impl Into<gpui::ElementId>,
+        group: SharedString,
+        always_visible: bool,
+        theme: &FilamentTheme,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(!always_visible, |d| d.opacity(0.0))
+            .group_hover(group, |s| s.opacity(1.0))
+            .hover(|s| s.bg(theme.hover))
+            .child(fl_icon(Icon::Close, 10.0, theme.mute))
+    }
+
+    fn render_open_docs(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> Div {
+        let docs = self.ordered_docs();
+        let paths: Vec<Option<&Path>> = docs.iter().map(|d| d.path.as_deref()).collect();
+        let details = disambiguators(&paths);
+        let mut list = div().flex().flex_col().gap(px(1.0));
+        for (idx, (doc, detail)) in docs.iter().zip(details).enumerate() {
+            let id = doc.id;
+            let is_active = id == self.doc.id;
+            let deleted = doc.disk == DiskState::Deleted;
+            let group = SharedString::from(format!("open-doc-{idx}"));
+            let tooltip = doc
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Not saved yet".to_string());
+            list = list.child(
+                div()
+                    .id(("open-doc", idx))
+                    .group(group.clone())
+                    .w_full()
+                    .pl(px(12.0))
+                    .pr(px(6.0))
+                    .py(px(3.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .cursor_pointer()
+                    .when(is_active, |d| {
+                        d.bg(theme.selected).border_l_2().border_color(theme.sig)
+                    })
+                    .hover(|s| {
+                        s.bg(if is_active {
+                            theme.selected
+                        } else {
+                            theme.hover
+                        })
+                    })
+                    .tooltip(fl_tooltip(tooltip, None, theme))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.activate_doc(id, cx);
+                    }))
+                    .child(if doc.needs_save() {
+                        fl_status_square(StatusKind::Warning, theme).flex_shrink_0()
+                    } else {
+                        fl_status_square(StatusKind::Idle, theme)
+                            .flex_shrink_0()
+                            .opacity(0.0)
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w_full()
+                                    .text_size(theme.sz(12.5))
+                                    .text_color(if is_active { theme.ink } else { theme.mute })
+                                    .when(deleted, |d| d.line_through())
+                                    .truncate()
+                                    .child(doc.file_name()),
+                            )
+                            .when_some(detail, |d, detail| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(theme.sz(11.0))
+                                        .text_color(theme.mute)
+                                        .truncate()
+                                        .child(detail),
+                                )
+                            }),
+                    )
+                    .child(
+                        Self::row_close_button(("open-doc-close", idx), group, is_active, theme)
+                            .tooltip(fl_tooltip("Close document", Some("Ctrl+W".into()), theme))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_doc(id, cx);
+                            })),
+                    ),
+            );
+        }
+        list
+    }
+
+    fn render_folders(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> Div {
+        const CHEVRON: f32 = 14.0;
+        const STEP: f32 = 12.0;
+        let open_paths: HashSet<&Path> =
+            self.all_docs().filter_map(|d| d.path.as_deref()).collect();
+        let mut col = div().flex().flex_col().gap(px(1.0));
+
+        if self.roots.is_empty() && self.implicit_root.is_none() {
+            return col.child(Self::sidebar_hint(
+                "Add a folder, or drop one on the window",
+                12.0,
+                theme,
+            ));
+        }
+
+        let chevron = |expanded: bool| {
+            div()
+                .w(px(CHEVRON))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(fl_icon(
+                    if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    10.0,
+                    theme.mute,
+                ))
+        };
+
+        let mut row_id = 0usize;
+        for (root_idx, root) in self.all_roots().enumerate() {
+            let removable = root_idx < self.roots.len();
+            let group = SharedString::from(format!("root-{root_idx}"));
+            let root_path = root.path.clone();
+            let remove_path = root.path.clone();
+            col = col.child(
+                div()
+                    .id(("folder-root", root_idx))
+                    .group(group.clone())
+                    .w_full()
+                    .pl(px(8.0))
+                    .pr(px(6.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(fl_tooltip(root.path.display().to_string(), None, theme))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_root_expanded(&root_path, cx);
+                    }))
+                    .child(chevron(root.expanded))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme.sz(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .truncate()
+                            .child(root.name()),
+                    )
+                    .when(removable, |d| {
+                        d.child(
+                            Self::row_close_button(
+                                ("folder-remove", root_idx),
+                                group,
+                                false,
+                                theme,
+                            )
+                            .tooltip(fl_tooltip("Remove folder from sidebar", None, theme))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_root(&remove_path, cx);
+                                },
+                            )),
+                        )
+                    }),
+            );
+            if !root.expanded {
+                continue;
+            }
+            let base = 8.0 + CHEVRON + 4.0;
+            if !root.scanned {
+                col = col.child(Self::sidebar_hint("Scanning…", base, theme));
+                continue;
+            }
+            if root.scan.missing {
+                col = col.child(Self::sidebar_hint("Folder not found", base, theme));
+                continue;
+            }
+            if root.scan.entries.is_empty() {
+                col = col.child(Self::sidebar_hint("No Markdown files", base, theme));
+            }
+
+            // Skip the contents of collapsed folders.
+            let mut collapsed_at: Option<usize> = None;
+            for entry in &root.scan.entries {
+                if let Some(depth) = collapsed_at {
+                    if entry.depth > depth {
+                        continue;
+                    }
+                    collapsed_at = None;
+                }
+                let indent = base + entry.depth as f32 * STEP;
+                let name = display_name(&entry.path);
+                let path = entry.path.clone();
+                row_id += 1;
+                if entry.is_dir {
+                    let expanded = self.expanded_dirs.contains(&entry.path);
+                    if !expanded {
+                        collapsed_at = Some(entry.depth);
+                    }
+                    col = col.child(
+                        div()
+                            .id(("tree-dir", row_id))
+                            .w_full()
+                            .pl(px(indent - CHEVRON - 2.0))
+                            .pr(px(10.0))
+                            .py(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_dir_expanded(path.clone(), cx);
+                            }))
+                            .child(chevron(expanded))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(theme.sz(12.5))
+                                    .text_color(theme.mute)
+                                    .truncate()
+                                    .child(name),
+                            ),
+                    );
+                } else {
+                    let is_current = self.doc.path.as_deref() == Some(entry.path.as_path());
+                    let is_open = open_paths.contains(entry.path.as_path());
+                    col = col.child(
+                        div()
+                            .id(("tree-file", row_id))
+                            .w_full()
+                            .pl(px(indent))
+                            .pr(px(10.0))
+                            .py(px(4.0))
+                            .cursor_pointer()
+                            .when(is_current, |d| {
+                                d.bg(theme.selected).border_l_2().border_color(theme.sig)
+                            })
+                            .hover(|s| {
+                                s.bg(if is_current {
+                                    theme.selected
+                                } else {
+                                    theme.hover
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                this.open_path(path.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme.sz(12.5))
+                                    .text_color(if is_current || is_open {
+                                        theme.ink
+                                    } else {
+                                        theme.mute
+                                    })
+                                    .truncate()
+                                    .child(name),
+                            ),
+                    );
+                }
+            }
+            if root.scan.truncated {
+                col = col.child(Self::sidebar_hint(
+                    "Some folders not shown: too many files",
+                    base,
+                    theme,
+                ));
+            }
+        }
+        col
+    }
+
+    fn render_recent_files(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().gap(px(1.0));
+        for (idx, path) in self.config.recent_files.iter().enumerate() {
+            let is_current = self.doc.path.as_ref() == Some(path);
+            let path_clone = path.clone();
+            let folder = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            list = list.child(
+                div()
+                    .id(("recent-file", idx))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .when(is_current, |d| {
+                        d.bg(theme.selected).border_l_2().border_color(theme.sig)
+                    })
+                    .hover(|s| {
+                        s.bg(if is_current {
+                            theme.selected
+                        } else {
+                            theme.hover
+                        })
+                    })
+                    .tooltip(fl_tooltip(path.display().to_string(), None, theme))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.open_path(path_clone.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .text_size(theme.sz(12.5))
+                            .text_color(if is_current { theme.ink } else { theme.mute })
+                            .truncate()
+                            .child(display_name(path)),
+                    )
+                    .when_some(folder, |d, folder| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .text_size(theme.sz(11.0))
+                                .text_color(theme.mute)
+                                .truncate()
+                                .child(folder),
+                        )
+                    }),
+            );
+        }
+        list
     }
 
     fn render_find_bar(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -1921,21 +3048,29 @@ impl EditApp {
     }
 
     fn render_status_bar(&self, theme: &FilamentTheme) -> AnyElement {
-        let (ln, col) = line_col_at(self.editor.buffer.as_str(), self.editor.buffer.cursor());
-        let st = self.editor.stats;
+        let (ln, col) = line_col_at(
+            self.doc.editor.buffer.as_str(),
+            self.doc.editor.buffer.cursor(),
+        );
+        let st = self.doc.editor.stats;
         let dirty = self.is_dirty();
 
         let left_text = if let Some(msg) = self.active_notice() {
             msg.to_string()
-        } else if let Some(ref p) = self.current_path {
-            p.display().to_string()
+        } else if let Some(ref p) = self.doc.path {
+            match self.doc.disk {
+                DiskState::Deleted => format!("{} · deleted on disk", p.display()),
+                DiskState::Changed(_) => format!("{} · changed on disk", p.display()),
+                DiskState::NotCreated => format!("{} · new file", p.display()),
+                DiskState::InSync => p.display().to_string(),
+            }
         } else {
             "Scratchpad · unsaved".to_string()
         };
 
         let right_text = format!(
             "{}Ln {ln}, Col {col}   ·   {} words   ·   {} chars   ·   ~{} min   ·   {}%",
-            if let Some(ref site) = self.hugo_site {
+            if let Some(ref site) = self.doc.hugo_site {
                 format!("HUGO: {}   ·   ", site.name)
             } else {
                 String::new()
@@ -2004,11 +3139,11 @@ impl EditApp {
 
         // Header + Hugo badge
         let mut header_badges = div().flex().flex_row().items_center().gap(px(6.0));
-        if let Some(ref site) = self.hugo_site {
+        if let Some(ref site) = self.doc.hugo_site {
             header_badges =
                 header_badges.child(fl_chip(format!("Hugo · {}", site.name), true, theme));
         }
-        if let Some(ref fm) = self.editor.doc.frontmatter {
+        if let Some(ref fm) = self.doc.editor.doc.frontmatter {
             header_badges = header_badges.child(fl_chip(fm.format.label(), false, theme));
         }
 
@@ -2041,7 +3176,7 @@ impl EditApp {
             )
             .child(header_badges);
 
-        if let Some(ref fm) = self.editor.doc.frontmatter {
+        if let Some(ref fm) = self.doc.editor.doc.frontmatter {
             // Inline collapse toggle button
             body = body.child(
                 div()
@@ -2065,7 +3200,7 @@ impl EditApp {
                         div()
                             .text_size(theme.sz(12.0))
                             .text_color(theme.mute)
-                            .child(if self.frontmatter_collapsed {
+                            .child(if self.doc.frontmatter_collapsed {
                                 "Inline block: Collapsed"
                             } else {
                                 "Inline block: Expanded"
@@ -2076,7 +3211,7 @@ impl EditApp {
                             .font_family(FONT_MONO)
                             .text_size(theme.sz(11.0))
                             .text_color(theme.sig)
-                            .child(if self.frontmatter_collapsed {
+                            .child(if self.doc.frontmatter_collapsed {
                                 "Expand"
                             } else {
                                 "Collapse"
@@ -2307,6 +3442,203 @@ impl EditApp {
             .into_any_element()
     }
 
+    /// The strip under the find bar that explains a disk conflict or a
+    /// deleted file, with the ways out of it.
+    fn render_disk_banner(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let message = match self.doc.disk {
+            DiskState::Changed(_) => "This file changed on disk while you were editing it.",
+            DiskState::Deleted => "This file was deleted or moved on disk.",
+            DiskState::InSync | DiskState::NotCreated => return None,
+        };
+        let (primary, secondary) = match self.doc.disk {
+            DiskState::Changed(_) => (
+                fl_button(
+                    "disk-reload",
+                    "Reload from disk",
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.reload_active_from_disk(cx))),
+                fl_button(
+                    "disk-overwrite",
+                    "Overwrite with mine",
+                    None,
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.overwrite_disk_with_active(cx))),
+            ),
+            _ => (
+                fl_button(
+                    "disk-save",
+                    "Save again",
+                    Some("Ctrl+S".into()),
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_current(cx))),
+                fl_button("disk-close", "Close", None, ButtonVariant::Ghost, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_doc(this.doc.id, cx))),
+            ),
+        };
+        Some(
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(8.0))
+                .bg(theme.surf)
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(fl_status_square(StatusKind::Warning, theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .text_size(theme.sz(13.0))
+                        .text_color(theme.ink)
+                        .child(message),
+                )
+                .child(primary)
+                .child(secondary)
+                .into_any_element(),
+        )
+    }
+
+    fn render_confirm(
+        &self,
+        prompt: &ConfirmPrompt,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let unsaved: Vec<String> = match prompt.kind {
+            ConfirmKind::CloseDoc(id) => self
+                .doc_ref(id)
+                .map(Document::short_path)
+                .into_iter()
+                .collect(),
+            ConfirmKind::CloseWindow => self
+                .ordered_docs()
+                .into_iter()
+                .filter(|d| d.needs_save())
+                .map(Document::short_path)
+                .collect(),
+        };
+        let title = match unsaved.as_slice() {
+            [one] => format!("Save changes to {one}?"),
+            many => format!("Save changes to {} documents?", many.len()),
+        };
+        let detail = match prompt.kind {
+            ConfirmKind::CloseDoc(_) => "Your changes are lost if you close it without saving.",
+            ConfirmKind::CloseWindow => {
+                "Your changes are lost if you close the window without saving."
+            }
+        };
+
+        let mut buttons = div().flex().flex_row().justify_end().gap(px(8.0));
+        for (idx, choice) in CONFIRM_CHOICES.iter().copied().enumerate() {
+            let (label, variant) = match choice {
+                ConfirmChoice::Save if unsaved.len() > 1 => ("Save all", ButtonVariant::Signal),
+                ConfirmChoice::Save => ("Save", ButtonVariant::Signal),
+                ConfirmChoice::Discard => ("Don't save", ButtonVariant::Secondary),
+                ConfirmChoice::Cancel => ("Cancel", ButtonVariant::Ghost),
+            };
+            let selected = idx == prompt.selected;
+            buttons = buttons.child(
+                div()
+                    .p(px(2.0))
+                    .border_1()
+                    .border_color(if selected {
+                        theme.sig
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .child(
+                        fl_button(("confirm-choice", idx), label, None, variant, theme).on_click(
+                            cx.listener(move |this, _, _, cx| this.resolve_confirm(choice, cx)),
+                        ),
+                    ),
+            );
+        }
+
+        let mut card = fl_panel(theme, true, true)
+            .w(px(460.0))
+            .max_w_full()
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(theme.sz(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.ink)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(theme.sz(13.0))
+                    .text_color(theme.mute)
+                    .child(detail),
+            );
+        if unsaved.len() > 1 {
+            let mut names = div().flex().flex_col().gap(px(2.0)).py(px(2.0));
+            for name in unsaved {
+                names = names.child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(theme.sz(12.0))
+                        .text_color(theme.ink)
+                        .truncate()
+                        .child(name),
+                );
+            }
+            card = card.child(names);
+        }
+        card = card.child(buttons).child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(6.0))
+                .text_size(theme.sz(11.0))
+                .text_color(theme.mute)
+                .child(fl_kbd("←→", theme))
+                .child("choose")
+                .child(fl_kbd("Enter", theme))
+                .child("confirm")
+                .child(fl_kbd("Esc", theme))
+                .child("cancel"),
+        );
+
+        div()
+            .id("confirm-scrim")
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(120.0))
+            .px(px(16.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.resolve_confirm(ConfirmChoice::Cancel, cx)),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_palette(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
         let entries = self.filtered_palette();
 
@@ -2530,8 +3862,8 @@ impl EntityInputHandler for EditApp {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         if self.active_input == ActiveInput::Editor {
-            let byte = self.editor.byte_index_for_point(point);
-            let utf16 = self.editor.buffer.as_str()[..byte]
+            let byte = self.doc.editor.byte_index_for_point(point);
+            let utf16 = self.doc.editor.buffer.as_str()[..byte]
                 .chars()
                 .map(char::len_utf16)
                 .sum();
@@ -2580,12 +3912,12 @@ impl Render for EditApp {
             px(theme.sf(780.0))
         };
 
-        let editor_lines = self.editor.render_lines(
+        let editor_lines = self.doc.editor.render_lines(
             &theme,
             self.active_input == ActiveInput::Editor && !self.palette_open,
             matches_slice,
             active_match,
-            self.frontmatter_collapsed,
+            self.doc.frontmatter_collapsed,
             on_toggle_task,
             on_toggle_frontmatter,
         );
@@ -2634,9 +3966,17 @@ impl Render for EditApp {
             .when(self.find_open, |d| {
                 d.child(self.render_find_bar(&theme, cx))
             })
+            .when_some(self.render_disk_banner(&theme, cx), |d, banner| {
+                d.child(banner)
+            })
             .child(
-                fl_yscroll_overlay(&self.editor.scroll, &theme, "editor-sb", editor_scroll_body)
-                    .flex_1(),
+                fl_yscroll_overlay(
+                    &self.doc.editor.scroll,
+                    &theme,
+                    "editor-sb",
+                    editor_scroll_body,
+                )
+                .flex_1(),
             );
 
         let mut main_row = div()
@@ -2664,14 +4004,14 @@ impl Render for EditApp {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                if let Some(first) = paths.paths().first() {
-                    if first.is_dir() {
-                        this.open_folder_path(first.clone());
+                for path in paths.paths() {
+                    if path.is_dir() {
+                        this.add_root(path.clone(), cx);
                     } else {
-                        this.load_file_path(first.clone());
+                        this.open_path(path.clone(), cx);
                     }
-                    cx.notify();
                 }
+                cx.notify();
             }))
             .size_full()
             .relative()
@@ -2687,6 +4027,9 @@ impl Render for EditApp {
             .child(self.render_status_bar(&theme))
             .when(self.palette_open, |d| {
                 d.child(self.render_palette(&theme, cx))
+            })
+            .when_some(self.confirm.as_ref(), |d, prompt| {
+                d.child(self.render_confirm(prompt, &theme, cx))
             })
             .child(
                 canvas(
@@ -2832,12 +4175,8 @@ impl Render for EditApp {
     }
 }
 
-fn is_markdown_like(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "md" | "markdown" | "mdown" | "mkd" | "mdx" | "txt"
-    )
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }

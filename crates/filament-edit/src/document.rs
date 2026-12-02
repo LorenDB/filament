@@ -1,0 +1,344 @@
+//! An open document: its text and undo history (in the editor), where it
+//! lives on disk, and how the buffer relates to what is on disk now.
+
+use crate::editor::MarkdownEditor;
+use md_core::HugoSite;
+use std::path::{Path, PathBuf};
+
+pub type DocId = u64;
+
+/// How the file on disk relates to the document's last saved text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskState {
+    /// Disk matches the last loaded/saved text (or the doc is untitled).
+    InSync,
+    /// A path was given for a file that has not been written yet.
+    NotCreated,
+    /// The file was removed or renamed away while open.
+    Deleted,
+    /// The file was changed by something else while the buffer had unsaved
+    /// edits. Holds the new disk text so the person can pick a version.
+    Changed(String),
+}
+
+pub struct Document {
+    pub id: DocId,
+    pub path: Option<PathBuf>,
+    /// 1 for "Untitled.md", 2 for "Untitled-2.md", and so on.
+    pub untitled_index: usize,
+    pub editor: MarkdownEditor,
+    /// The text as last loaded from or written to disk.
+    pub saved: String,
+    pub disk: DiskState,
+    pub frontmatter_collapsed: bool,
+    pub hugo_site: Option<HugoSite>,
+}
+
+impl Document {
+    pub fn untitled(id: DocId, untitled_index: usize, text: &str) -> Self {
+        Self {
+            id,
+            path: None,
+            untitled_index,
+            editor: MarkdownEditor::new(text),
+            saved: text.to_string(),
+            disk: DiskState::InSync,
+            frontmatter_collapsed: false,
+            hugo_site: None,
+        }
+    }
+
+    pub fn from_disk(id: DocId, path: PathBuf, text: String) -> Self {
+        Self {
+            id,
+            path: Some(path),
+            untitled_index: 0,
+            editor: MarkdownEditor::new(text.clone()),
+            saved: text,
+            disk: DiskState::InSync,
+            frontmatter_collapsed: false,
+            hugo_site: None,
+        }
+    }
+
+    /// A document for a path that does not exist yet.
+    pub fn not_created(id: DocId, path: PathBuf) -> Self {
+        Self {
+            disk: DiskState::NotCreated,
+            ..Self::from_disk(id, path, String::new())
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.editor.buffer.as_str() != self.saved
+    }
+
+    /// Closing this document would lose work.
+    pub fn needs_save(&self) -> bool {
+        self.is_dirty() || self.disk == DiskState::Deleted
+    }
+
+    /// An untitled document with nothing typed in it, which opening a file
+    /// may replace instead of keeping alongside.
+    pub fn is_pristine(&self) -> bool {
+        self.path.is_none() && !self.is_dirty()
+    }
+
+    pub fn file_name(&self) -> String {
+        match &self.path {
+            Some(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            None if self.untitled_index <= 1 => "Untitled.md".to_string(),
+            None => format!("Untitled-{}.md", self.untitled_index),
+        }
+    }
+
+    /// The file name with its folder ("hello/index.md"), for messages that
+    /// must say which of several same-named files is meant.
+    pub fn short_path(&self) -> String {
+        let folder = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name());
+        match folder {
+            Some(folder) => format!("{}/{}", folder.to_string_lossy(), self.file_name()),
+            None => self.file_name(),
+        }
+    }
+
+    /// Replaces the buffer with `text` from disk as one undoable edit,
+    /// keeping the caret where it was (as far as the new text allows).
+    pub fn reload_from(&mut self, text: String) {
+        let buffer = &mut self.editor.buffer;
+        let cursor = buffer.cursor().min(text.len());
+        let len = buffer.as_str().len();
+        buffer.replace_range_undoable(0..len, &text, cursor, cursor);
+        buffer.clear_needs_reveal();
+        self.saved = text;
+        self.disk = DiskState::InSync;
+        self.editor.reanalyze();
+    }
+
+    /// Records what was just read from disk, reloading the buffer when that
+    /// cannot lose anything. Returns what happened, for a status message.
+    pub fn apply_disk_read(&mut self, read: DiskRead) -> DiskOutcome {
+        match read {
+            DiskRead::Missing => match self.disk {
+                DiskState::NotCreated | DiskState::Deleted => DiskOutcome::Unchanged,
+                _ => {
+                    self.disk = DiskState::Deleted;
+                    DiskOutcome::Deleted
+                }
+            },
+            DiskRead::Failed => DiskOutcome::Unchanged,
+            DiskRead::Text(text) => {
+                if text == self.editor.buffer.as_str() {
+                    // Disk now holds exactly what is in the editor (our own
+                    // save, or the other program made the same change).
+                    let changed = self.saved != text || self.disk != DiskState::InSync;
+                    self.saved = text;
+                    self.disk = DiskState::InSync;
+                    if changed {
+                        DiskOutcome::Synced
+                    } else {
+                        DiskOutcome::Unchanged
+                    }
+                } else if text == self.saved {
+                    let was = std::mem::replace(&mut self.disk, DiskState::InSync);
+                    if was == DiskState::InSync {
+                        DiskOutcome::Unchanged
+                    } else {
+                        DiskOutcome::Synced
+                    }
+                } else if !self.is_dirty() {
+                    self.reload_from(text);
+                    DiskOutcome::Reloaded
+                } else if self.disk == DiskState::Changed(text.clone()) {
+                    DiskOutcome::Unchanged
+                } else {
+                    self.disk = DiskState::Changed(text);
+                    DiskOutcome::Conflict
+                }
+            }
+        }
+    }
+}
+
+/// The result of reading an open document's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskRead {
+    Text(String),
+    Missing,
+    /// Unreadable for some other reason (permissions, not UTF-8, …); the
+    /// document is left alone.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskOutcome {
+    Unchanged,
+    /// Disk caught up with the buffer, or a stale warning was cleared.
+    Synced,
+    /// The buffer had no unsaved edits and was replaced with the disk text.
+    Reloaded,
+    /// Disk changed under unsaved edits; the person must choose.
+    Conflict,
+    Deleted,
+}
+
+/// Reads a Markdown file the way the editor holds it (LF line endings).
+pub fn read_markdown_file(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path).map(|raw| raw.replace("\r\n", "\n"))
+}
+
+pub fn read_disk(path: &Path) -> DiskRead {
+    match read_markdown_file(path) {
+        Ok(text) => DiskRead::Text(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DiskRead::Missing,
+        Err(_) => DiskRead::Failed,
+    }
+}
+
+/// The document to show after `closing` is closed: the next one in the list,
+/// or the previous one when it was last. `None` when it was the only one.
+pub fn neighbor_after_close(order: &[DocId], closing: DocId) -> Option<DocId> {
+    let pos = order.iter().position(|&id| id == closing)?;
+    order
+        .get(pos + 1)
+        .or_else(|| pos.checked_sub(1).and_then(|p| order.get(p)))
+        .copied()
+}
+
+/// The document `step` places away from `current`, wrapping around.
+pub fn cycle(order: &[DocId], current: DocId, step: isize) -> Option<DocId> {
+    let pos = order.iter().position(|&id| id == current)? as isize;
+    let len = order.len() as isize;
+    let next = (pos + step).rem_euclid(len) as usize;
+    (order[next] != current).then(|| order[next])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(text: &str) -> Document {
+        Document::from_disk(1, PathBuf::from("/notes/a.md"), text.to_string())
+    }
+
+    fn type_text(doc: &mut Document, text: &str) {
+        let end = doc.editor.buffer.as_str().len();
+        doc.editor.buffer.place_cursor(end, false);
+        doc.editor.buffer.insert_str(text);
+        doc.editor.reanalyze();
+    }
+
+    #[test]
+    fn clean_document_reloads_when_disk_changes() {
+        let mut d = doc("one\n");
+        d.editor.buffer.place_cursor(2, false);
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("one\ntwo\n".into())),
+            DiskOutcome::Reloaded
+        );
+        assert_eq!(d.editor.buffer.as_str(), "one\ntwo\n");
+        assert_eq!(d.saved, "one\ntwo\n");
+        assert_eq!(d.editor.buffer.cursor(), 2);
+        assert!(!d.is_dirty());
+        // The reload can be undone, which brings back unsaved state.
+        assert!(d.editor.buffer.undo());
+        assert!(d.is_dirty());
+    }
+
+    #[test]
+    fn dirty_document_reports_conflict_instead_of_reloading() {
+        let mut d = doc("one\n");
+        type_text(&mut d, "mine\n");
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("theirs\n".into())),
+            DiskOutcome::Conflict
+        );
+        assert_eq!(d.editor.buffer.as_str(), "one\nmine\n");
+        assert_eq!(d.disk, DiskState::Changed("theirs\n".into()));
+        // The same disk text again is not a new conflict.
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("theirs\n".into())),
+            DiskOutcome::Unchanged
+        );
+        // Disk going back to what we last saved clears the warning.
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("one\n".into())),
+            DiskOutcome::Synced
+        );
+        assert_eq!(d.disk, DiskState::InSync);
+        assert!(d.is_dirty());
+    }
+
+    #[test]
+    fn own_save_echo_is_ignored() {
+        let mut d = doc("one\n");
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("one\n".into())),
+            DiskOutcome::Unchanged
+        );
+        // Another program writing exactly our unsaved text syncs us up.
+        type_text(&mut d, "two\n");
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("one\ntwo\n".into())),
+            DiskOutcome::Synced
+        );
+        assert!(!d.is_dirty());
+    }
+
+    #[test]
+    fn deletion_marks_document_as_needing_save() {
+        let mut d = doc("one\n");
+        assert!(!d.needs_save());
+        assert_eq!(d.apply_disk_read(DiskRead::Missing), DiskOutcome::Deleted);
+        assert!(d.needs_save());
+        assert_eq!(d.apply_disk_read(DiskRead::Missing), DiskOutcome::Unchanged);
+        // The file coming back with the same text clears it again.
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("one\n".into())),
+            DiskOutcome::Synced
+        );
+        assert!(!d.needs_save());
+    }
+
+    #[test]
+    fn not_yet_created_file_is_not_reported_deleted() {
+        let mut d = Document::not_created(1, PathBuf::from("/notes/new.md"));
+        assert_eq!(d.apply_disk_read(DiskRead::Missing), DiskOutcome::Unchanged);
+        assert!(!d.needs_save());
+    }
+
+    #[test]
+    fn untitled_names_and_pristine_state() {
+        let mut d = Document::untitled(1, 1, "");
+        assert_eq!(d.file_name(), "Untitled.md");
+        assert!(d.is_pristine());
+        type_text(&mut d, "x");
+        assert!(!d.is_pristine());
+        assert_eq!(Document::untitled(2, 3, "").file_name(), "Untitled-3.md");
+        assert_eq!(d.short_path(), "Untitled.md");
+        let bundled = Document::from_disk(3, PathBuf::from("/s/hello/index.md"), String::new());
+        assert_eq!(bundled.short_path(), "hello/index.md");
+    }
+
+    #[test]
+    fn neighbor_and_cycle() {
+        let order = [10, 20, 30];
+        assert_eq!(neighbor_after_close(&order, 10), Some(20));
+        assert_eq!(neighbor_after_close(&order, 20), Some(30));
+        assert_eq!(neighbor_after_close(&order, 30), Some(20));
+        assert_eq!(neighbor_after_close(&[10], 10), None);
+        assert_eq!(neighbor_after_close(&order, 99), None);
+
+        assert_eq!(cycle(&order, 10, 1), Some(20));
+        assert_eq!(cycle(&order, 30, 1), Some(10));
+        assert_eq!(cycle(&order, 10, -1), Some(30));
+        assert_eq!(cycle(&[10], 10, 1), None);
+    }
+}

@@ -7,10 +7,13 @@ A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI
 - **Live Markdown typography without hiding syntax**: every `#`, `**`, `*`, `` ` ``, `~~`, `>`, `- [ ]`, `[label](url)`, and ` ``` ` stays visible and editable 1:1 in place. Syntax punctuation sits subtly muted at rest and brightens on the active line.
 - **Filament Design Language**: Geist & Geist Mono typography, Dark / Light / System themes with WCAG AA contrast, square architectural geometry, 1px hairline borders, 10px crop-mark corner brackets, client-side window decorations, and 80%–150% UI zoom.
 - **Navigation & Editing**:
-  - Collapsible sidebar with a live clickable **Outline** (Table of Contents) and **Folder / Recent Files** list
+  - Collapsible sidebar with a live clickable **Outline** (Table of Contents), the **Open** documents, a **Folders** tree, and **Recent Files**
+  - Several documents open at once, each keeping its own unsaved text, undo history, caret, and scroll position (`Ctrl+Tab` / `Ctrl+Shift+Tab` to switch, `Ctrl+W` to close; closing a document or the window with unsaved changes asks first)
+  - Any number of folders in the sidebar (`Ctrl+Shift+O` adds one), shown as trees of their Markdown files; hidden, `node_modules`, and `target` folders are skipped
+  - Watches folders and open files: new, renamed, and deleted files show up in the tree right away, files changed by another program reload automatically, and if you have unsaved edits you choose whether to reload or overwrite
   - **Command Palette** (`Ctrl+K`) and inline **Find** bar (`Ctrl+F`) with live match highlighting
   - Smart Enter (continues lists, numbered items, task lists, and blockquotes; exits on empty item), `Tab`/`Shift+Tab` indentation, clickable task checkboxes (`Ctrl+Enter` or gutter box), and formatting shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+E`, `Ctrl+Shift+X`, `Ctrl+L`, `Ctrl+1`–`4`)
-  - Drag-and-drop `.md` files or folders onto the window
+  - Drag-and-drop `.md` files or folders onto the window (several at once)
 
 ## Running
 
@@ -18,9 +21,9 @@ A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI
 # Launch with the built-in scratchpad
 cargo run -p filament-edit
 
-# Open a specific file or folder
+# Open specific files and/or folders
 cargo run -p filament-edit -- path/to/notes.md
-cargo run -p filament-edit -- path/to/notes-dir/
+cargo run -p filament-edit -- path/to/notes-dir/ path/to/blog/ path/to/other.md
 ```
 
 ## Workspace

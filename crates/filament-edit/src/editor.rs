@@ -407,14 +407,6 @@ impl MarkdownEditor {
         }
     }
 
-    pub fn set_text(&mut self, text: impl Into<String>) {
-        self.buffer.set_text(text);
-        self.buffer.place_cursor(0, false);
-        self.buffer.clear_needs_reveal();
-        self.reanalyze();
-        self.scroll.set_offset(point(px(0.0), px(0.0)));
-    }
-
     pub fn reanalyze(&mut self) {
         self.doc = analyze_document(self.buffer.as_str());
         self.stats = compute_stats(self.buffer.as_str());
