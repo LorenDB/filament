@@ -44,7 +44,9 @@ pub fn thumb_metrics(
     }
     let content = track_len + max_offset;
     let min_thumb = px(MIN_THUMB).min(track_len);
-    let length = (track_len * (track_len / content)).max(min_thumb).min(track_len);
+    let length = (track_len * (track_len / content))
+        .max(min_thumb)
+        .min(track_len);
     let travel = (track_len - length).max(px(0.0));
     let fraction = ((-offset) / max_offset).clamp(0.0, 1.0);
     Some((length, fraction * travel))
@@ -259,10 +261,10 @@ pub fn fl_scrollbar(
     let handle_for_layout = handle.clone();
     let handle_for_input = handle.clone();
     let id = id.into();
-            let track_color = gpui::transparent_black();
-            let _ = theme.line;
-            let thumb_color = theme.line2.opacity(0.65);
-            let hot_color = theme.ink.opacity(0.85);
+    let track_color = gpui::transparent_black();
+    let _ = theme.line;
+    let thumb_color = theme.line2.opacity(0.65);
+    let hot_color = theme.ink.opacity(0.85);
 
     canvas(
         move |_bounds, window, cx| {
@@ -329,9 +331,7 @@ pub fn fl_scrollbar(
                 // Middle-click warps the thumb under the pointer, which is what GTK
                 // and Qt scrollbars do. Left-click drags the thumb or jumps the track.
                 let warp = ev.button == MouseButton::Middle;
-                if phase != DispatchPhase::Bubble
-                    || (ev.button != MouseButton::Left && !warp)
-                {
+                if phase != DispatchPhase::Bubble || (ev.button != MouseButton::Left && !warp) {
                     return;
                 }
                 let Some(hit) = hits_down.iter().find(|h| h.hitbox.is_hovered(window)) else {
@@ -378,8 +378,11 @@ pub fn fl_scrollbar(
                     return;
                 }
                 if let Some(axis) = drag_move.borrow().axis {
-                    let geoms =
-                        scrollbar_geoms(handle_move.bounds(), handle_move.offset(), handle_move.max_offset());
+                    let geoms = scrollbar_geoms(
+                        handle_move.bounds(),
+                        handle_move.offset(),
+                        handle_move.max_offset(),
+                    );
                     let Some(geom) = geoms.into_iter().find(|g| g.axis == axis) else {
                         return;
                     };
@@ -401,7 +404,9 @@ pub fn fl_scrollbar(
                     cx.notify(view);
                     return;
                 }
-                let hot = hits_move.iter().any(|(thumb, _)| thumb.contains(&ev.position));
+                let hot = hits_move
+                    .iter()
+                    .any(|(thumb, _)| thumb.contains(&ev.position));
                 if drag_move.borrow().painted_hot != hot {
                     cx.notify(view);
                 }
@@ -412,8 +417,8 @@ pub fn fl_scrollbar(
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                let owns_drag = drag_up.borrow().axis.is_some()
-                    && drag_up.borrow().button == Some(ev.button);
+                let owns_drag =
+                    drag_up.borrow().axis.is_some() && drag_up.borrow().button == Some(ev.button);
                 if owns_drag {
                     let mut drag = drag_up.borrow_mut();
                     drag.axis = None;

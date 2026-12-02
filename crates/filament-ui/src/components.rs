@@ -1,7 +1,6 @@
 use crate::icons::{ICON_SIZE, Icon, fl_icon, paint_icon};
 use crate::tokens::{
-    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4,
-    SPACE_8, SPACE_12, SPACE_16,
+    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
 };
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, HitboxBehavior, Hsla, Pixels, Render,
@@ -126,13 +125,7 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
         .whitespace_nowrap();
 
     if live {
-        chip = chip.child(
-            div()
-                .flex_shrink_0()
-                .w(px(6.0))
-                .h(px(6.0))
-                .bg(theme.ink),
-        );
+        chip = chip.child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).bg(theme.ink));
     }
 
     chip.child(label.into())
@@ -308,8 +301,11 @@ pub fn fl_icon_button(
     icon_color: Option<Hsla>,
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
-    fl_icon_button_untipped(id, icon, variant, icon_color, theme)
-        .tooltip(fl_tooltip(tooltip_label, tooltip_kbd, theme))
+    fl_icon_button_untipped(id, icon, variant, icon_color, theme).tooltip(fl_tooltip(
+        tooltip_label,
+        tooltip_kbd,
+        theme,
+    ))
 }
 
 /// `fl_icon_button` without its tooltip, for a caller that attaches one itself (and
@@ -323,8 +319,13 @@ pub fn fl_icon_button_untipped(
 ) -> Stateful<Div> {
     let (_, fg, _, _, _) = button_variant_colors(variant, theme);
     let color = icon_color.unwrap_or(fg);
-    fl_square_button(id, fl_icon(icon, theme.sf(ICON_SIZE), color), variant, theme)
-        .text_color(color)
+    fl_square_button(
+        id,
+        fl_icon(icon, theme.sf(ICON_SIZE), color),
+        variant,
+        theme,
+    )
+    .text_color(color)
 }
 
 /// Square icon-only button whose icon and hover fill change color on pointer hover
@@ -537,13 +538,7 @@ pub fn fl_notice(
                 .gap(px(SPACE_12))
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .w(px(MARK))
-                        .h(px(MARK))
-                        .bg(mark_color)
-                        .flex_shrink_0(),
-                )
+                .child(div().w(px(MARK)).h(px(MARK)).bg(mark_color).flex_shrink_0())
                 .child(
                     div()
                         .flex()
@@ -590,8 +585,14 @@ mod tests {
         let b = Bounds::new(point(px(10.0), px(20.0)), size(px(300.0), px(200.0)));
         let arms = crop_bracket_arms(b);
         for arm in arms {
-            assert!(arm.left() >= b.left() && arm.right() <= b.right(), "{arm:?}");
-            assert!(arm.top() >= b.top() && arm.bottom() <= b.bottom(), "{arm:?}");
+            assert!(
+                arm.left() >= b.left() && arm.right() <= b.right(),
+                "{arm:?}"
+            );
+            assert!(
+                arm.top() >= b.top() && arm.bottom() <= b.bottom(),
+                "{arm:?}"
+            );
         }
         // The bottom horizontal arms sit on the last row of the box, flush with the
         // ends of the vertical arms, not one row lower on the panel border.

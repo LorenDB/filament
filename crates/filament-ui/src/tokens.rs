@@ -329,7 +329,10 @@ mod tests {
 
     #[test]
     fn theme_preference_parses_and_resolves_system() {
-        assert_eq!(ThemePreference::from_config_str(""), ThemePreference::System);
+        assert_eq!(
+            ThemePreference::from_config_str(""),
+            ThemePreference::System
+        );
         assert_eq!(
             ThemePreference::from_config_str("system"),
             ThemePreference::System

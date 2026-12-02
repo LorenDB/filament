@@ -1,8 +1,8 @@
 use crate::tokens::{FONT_MONO, FONT_SANS};
 use gpui::{
-    Bounds, Context, CursorStyle, EventEmitter, Pixels, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    Styled, StyledText, TextLayout, Window, div, px,
+    Bounds, Context, CursorStyle, EventEmitter, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, SharedString, Styled, StyledText, TextLayout, Window, div, px,
 };
 use std::ops::Range;
 
@@ -134,7 +134,13 @@ impl SelectableText {
     }
 
     /// Marks search matches; `current` is the one to emphasize.
-    pub fn set_matches(&mut self, matches: Vec<Range<usize>>, current: Option<usize>, color: Hsla, current_color: Hsla) {
+    pub fn set_matches(
+        &mut self,
+        matches: Vec<Range<usize>>,
+        current: Option<usize>,
+        color: Hsla,
+        current_color: Hsla,
+    ) {
         self.matches = matches;
         self.current_match = current;
         self.match_bg = color;
@@ -156,7 +162,10 @@ impl SelectableText {
         let range = self.matches.get(n)?;
         let b = self.last_layout.bounds();
         let start = self.last_layout.position_for_index(range.start)?;
-        Some(Bounds::new(start, gpui::size(b.size.width, px(self.line_height))))
+        Some(Bounds::new(
+            start,
+            gpui::size(b.size.width, px(self.line_height)),
+        ))
     }
 
     pub fn update_theme(&mut self, text_color: Hsla, selection_bg: Hsla) {
@@ -292,11 +301,7 @@ impl Render for SelectableText {
         if self.bold {
             container = container.font_weight(FontWeight::SEMIBOLD);
         }
-        container = container.font_family(if self.monospace {
-            FONT_MONO
-        } else {
-            FONT_SANS
-        });
+        container = container.font_family(if self.monospace { FONT_MONO } else { FONT_SANS });
 
         container
     }

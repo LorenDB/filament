@@ -8,12 +8,8 @@
 //! feeds keyboard input through [`menu_step`] / [`menu_first_selectable`] /
 //! [`menu_last_selectable`], and reacts to the `on_select` / `on_highlight` callbacks.
 
-use crate::tokens::{
-    CONTROL_MD, FilamentTheme, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
-};
-use gpui::{
-    App, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px,
-};
+use crate::tokens::{CONTROL_MD, FilamentTheme, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
+use gpui::{App, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
 use std::rc::Rc;
 
 /// Minimum menu width, from the Menu spec.

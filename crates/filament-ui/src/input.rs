@@ -1,8 +1,7 @@
 use crate::tokens::FilamentTheme;
 use gpui::{
     App, Bounds, ClipboardItem, Div, FontWeight, HighlightStyle, Keystroke, Pixels, Point,
-    ScrollHandle, Stateful, StyledText, TextLayout, canvas, div, fill, point, prelude::*, px,
-    size,
+    ScrollHandle, Stateful, StyledText, TextLayout, canvas, div, fill, point, prelude::*, px, size,
 };
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -13,6 +12,28 @@ pub enum InputKeyOutcome {
     Consumed,
     Submit,
     Ignored,
+}
+
+/// Bounds for a one-device-pixel bar caret.
+///
+/// The caret is a hard-edged quad. A fractional width drawn at a fractional x
+/// covers one or two physical pixels depending on where its edges fall
+/// relative to pixel centers, so it looks thicker and thinner as it moves.
+/// The origin is snapped to the device-pixel grid and the width is exactly
+/// one device pixel, so the caret stays 1px wide at every position and scale.
+pub fn caret_bounds(origin: Point<Pixels>, height: Pixels, scale_factor: f32) -> Bounds<Pixels> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let snap = |logical: f32| (logical * scale).round() / scale;
+    let width = 1.0 / scale;
+    let height = (f32::from(height) * scale).round().max(1.0) / scale;
+    Bounds {
+        origin: point(px(snap(f32::from(origin.x))), px(snap(f32::from(origin.y)))),
+        size: size(px(width), px(height)),
+    }
 }
 
 /// Normalize a platform key name so `Left`, `arrowleft`, and `left` match.
@@ -50,6 +71,26 @@ struct Snapshot {
     text: String,
     cursor: usize,
     anchor: usize,
+}
+
+/// What a click selects, and what a drag that follows it grows by: a double
+/// click takes words and a triple click lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SelectUnit {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+impl SelectUnit {
+    pub fn for_click_count(count: usize) -> Self {
+        match count {
+            2 => Self::Word,
+            3 => Self::Line,
+            _ => Self::Char,
+        }
+    }
 }
 
 /// Undo history is kept to this many steps and bytes.
@@ -133,6 +174,67 @@ impl TextBuffer {
         self.text.is_empty()
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn anchor(&self) -> usize {
+        self.anchor
+    }
+
+    pub fn marked_range(&self) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+
+    pub fn preferred_x(&self) -> Option<Pixels> {
+        self.preferred_x
+    }
+
+    pub fn set_preferred_x(&mut self, x: Option<Pixels>) {
+        self.preferred_x = x;
+    }
+
+    pub fn needs_reveal(&self) -> bool {
+        self.needs_reveal.get()
+    }
+
+    pub fn clear_needs_reveal(&self) {
+        self.needs_reveal.set(false);
+    }
+
+    pub fn request_reveal(&self) {
+        self.needs_reveal.set(true);
+    }
+
+    /// Applies an arbitrary byte-range replacement as a single undoable edit.
+    pub fn replace_range_undoable(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        new_cursor: usize,
+        new_anchor: usize,
+    ) {
+        let start = self.clamp_boundary(range.start);
+        let end = self.clamp_boundary(range.end);
+        self.begin_edit(EditKind::Other);
+        self.text.replace_range(start..end, replacement);
+        self.cursor = self.clamp_boundary(new_cursor);
+        self.anchor = self.clamp_boundary(new_anchor);
+        self.preferred_x = None;
+        self.mark_dirty();
+        self.end_edit(EditKind::Other);
+    }
+
+    /// Moves cursor (and optionally keeps anchor) and marks that the caret should be revealed.
+    pub fn move_to(&mut self, index: usize, extend: bool) {
+        let index = self.clamp_boundary(index);
+        self.cursor = index;
+        if !extend {
+            self.anchor = index;
+        }
+        self.needs_reveal.set(true);
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
@@ -170,7 +272,11 @@ impl TextBuffer {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { text: self.text.clone(), cursor: self.cursor, anchor: self.anchor }
+        Snapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        }
     }
 
     /// Called before text changes: remembers how things were, unless this continues a
@@ -192,6 +298,14 @@ impl TextBuffer {
 
     fn end_edit(&mut self, kind: EditKind) {
         self.last_edit = Some((kind, self.cursor));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     /// Steps back one edit. Returns whether anything changed.
@@ -448,8 +562,15 @@ impl TextBuffer {
             .position_for_index(self.display_index(bytes.end))
             .unwrap_or(start);
         let h = layout.line_height();
-        let width = if (end.y - start.y).abs() < px(1.0) { (end.x - start.x).max(px(1.0)) } else { px(1.0) };
-        Some(Bounds { origin: start, size: size(width, h) })
+        let width = if (end.y - start.y).abs() < px(1.0) {
+            (end.x - start.x).max(px(1.0))
+        } else {
+            px(1.0)
+        };
+        Some(Bounds {
+            origin: start,
+            size: size(width, h),
+        })
     }
 
     fn mark_dirty(&mut self) {
@@ -521,6 +642,30 @@ impl TextBuffer {
             p = prev_i;
         }
         p
+    }
+
+    /// Where Ctrl+Backspace stops. A single space before the caret goes with
+    /// the word ahead of it, but any wider gap — a run of spaces, a tab,
+    /// indentation, a line break — is deleted on its own, so the text beyond it
+    /// survives the keystroke. A line break takes every blank line behind it
+    /// too, joining the caret's line straight onto the last line with text.
+    fn delete_word_backward_boundary(&self, pos: usize) -> usize {
+        let pos = self.clamp_boundary(pos);
+        let before = &self.text[..pos];
+        if before.ends_with('\n') {
+            return before.trim_end().len();
+        }
+        let trimmed = before.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+        let gap = &before[trimmed.len()..];
+        let word_ahead = trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        if gap.is_empty() || (gap == " " && word_ahead) {
+            self.prev_word_boundary(pos)
+        } else {
+            trimmed.len()
+        }
     }
 
     fn next_word_boundary(&self, pos: usize) -> usize {
@@ -627,14 +772,24 @@ impl TextBuffer {
         true
     }
 
-    /// Selects the word, punctuation run, or whitespace run at `index`.
-    pub fn select_word_at(&mut self, index: usize) {
+    /// The `unit` at `index`: nothing (`index..index`) for `Char`; for `Word`
+    /// the word, punctuation run, or whitespace run there; for `Line` the
+    /// logical line, not including its newline.
+    pub fn unit_range_at(&self, index: usize, unit: SelectUnit) -> Range<usize> {
+        let index = self.clamp_boundary(index);
+        match unit {
+            SelectUnit::Char => index..index,
+            SelectUnit::Word => self.word_range_at(index),
+            SelectUnit::Line => self.line_start(index)..self.line_end(index),
+        }
+    }
+
+    fn word_range_at(&self, index: usize) -> Range<usize> {
         let len = self.text.len();
         if len == 0 {
-            self.place_cursor(0, false);
-            return;
+            return 0..0;
         }
-        let mut ix = self.clamp_boundary(index);
+        let mut ix = index;
         if ix == len {
             ix = self.prev_char_boundary(ix);
         }
@@ -666,17 +821,106 @@ impl TextBuffer {
             }
             end = self.next_char_boundary(end);
         }
+        start..end
+    }
+
+    /// Selects from `anchor` to `cursor` the way a click does, without
+    /// scrolling to the caret. Returns whether the selection changed.
+    pub fn select_range(&mut self, anchor: usize, cursor: usize) -> bool {
+        let anchor = self.clamp_boundary(anchor);
+        let cursor = self.clamp_boundary(cursor);
+        if self.anchor == anchor && self.cursor == cursor {
+            return false;
+        }
         self.preferred_x = None;
-        self.anchor = start;
-        self.cursor = end;
+        self.anchor = anchor;
+        self.cursor = cursor;
+        true
+    }
+
+    /// Selects the word, punctuation run, or whitespace run at `index`.
+    pub fn select_word_at(&mut self, index: usize) {
+        let r = self.unit_range_at(index, SelectUnit::Word);
+        self.select_range(r.start, r.end);
     }
 
     /// Selects the logical line at `index`, not including its newline.
     pub fn select_line_at(&mut self, index: usize) {
-        let index = self.clamp_boundary(index);
-        self.preferred_x = None;
-        self.anchor = self.line_start(index);
-        self.cursor = self.line_end(index);
+        let r = self.unit_range_at(index, SelectUnit::Line);
+        self.select_range(r.start, r.end);
+    }
+
+    /// A click at `index`: places the caret (`Char`, moving only the caret
+    /// with `extend`) or selects the word or line there. Returns what a drag
+    /// from here grows from (see [`Self::drag_select`]).
+    pub fn click_select(&mut self, index: usize, unit: SelectUnit, extend: bool) -> Range<usize> {
+        match unit {
+            SelectUnit::Char => {
+                self.place_cursor(index, extend);
+                self.anchor..self.anchor
+            }
+            _ => {
+                let r = self.unit_range_at(index, unit);
+                self.select_range(r.start, r.end);
+                r
+            }
+        }
+    }
+
+    /// Grows a drag selection that began on `origin` to take in the `unit`
+    /// at `index`, keeping the end of `origin` away from the pointer as the
+    /// anchor. Returns whether the selection changed.
+    pub fn drag_select(&mut self, origin: &Range<usize>, index: usize, unit: SelectUnit) -> bool {
+        let target = self.unit_range_at(index, unit);
+        if target.start < origin.start {
+            self.select_range(origin.end, target.start)
+        } else {
+            self.select_range(origin.start, target.end.max(origin.end))
+        }
+    }
+
+    /// Whether [`Self::move_text`] would change anything: the source holds
+    /// text, and the drop is outside it (a copy may also go right at either
+    /// edge).
+    pub fn can_move_text(&self, source: &Range<usize>, dest: usize, copy: bool) -> bool {
+        let inside = if copy {
+            source.start < dest && dest < source.end
+        } else {
+            source.start <= dest && dest <= source.end
+        };
+        !source.is_empty() && source.end <= self.text.len() && !inside
+    }
+
+    /// Moves the text in `source` to `dest` (both byte offsets in the current
+    /// text), or with `copy` inserts a copy of it there, as one undoable edit,
+    /// and selects it in its new place. Returns false, changing nothing, when
+    /// the drop would not change the text: an empty source, or a move onto
+    /// itself.
+    pub fn move_text(&mut self, source: Range<usize>, dest: usize, copy: bool) -> bool {
+        let source = self.clamp_boundary(source.start)..self.clamp_boundary(source.end);
+        let dest = self.clamp_boundary(dest);
+        if !self.can_move_text(&source, dest, copy) {
+            return false;
+        }
+        let moved = self.text[source.clone()].to_string();
+        self.begin_edit(EditKind::Other);
+        self.marked = None;
+        let start = if copy || dest < source.start {
+            if !copy {
+                self.text.replace_range(source, "");
+            }
+            self.text.insert_str(dest, &moved);
+            dest
+        } else {
+            self.text.insert_str(dest, &moved);
+            self.text.replace_range(source, "");
+            dest - moved.len()
+        };
+        self.anchor = start;
+        self.cursor = start + moved.len();
+        self.mark_dirty();
+        self.end_edit(EditKind::Other);
+        true
     }
 
     pub fn delete_selection(&mut self) -> bool {
@@ -710,7 +954,11 @@ impl TextBuffer {
         let starts_word = typed
             && !s.starts_with(char::is_whitespace)
             && self.text[..self.cursor].ends_with(char::is_whitespace);
-        let kind = if typed && !starts_word { EditKind::Typing } else { EditKind::Other };
+        let kind = if typed && !starts_word {
+            EditKind::Typing
+        } else {
+            EditKind::Other
+        };
         self.begin_edit(kind);
         self.delete_selection_raw();
         if !s.is_empty() {
@@ -719,7 +967,11 @@ impl TextBuffer {
             self.anchor = self.cursor;
         }
         self.mark_dirty();
-        self.end_edit(if typed { EditKind::Typing } else { EditKind::Other });
+        self.end_edit(if typed {
+            EditKind::Typing
+        } else {
+            EditKind::Other
+        });
     }
 
     pub fn wrap_selection(&mut self, prefix: &str, suffix: &str, placeholder: &str) {
@@ -786,7 +1038,7 @@ impl TextBuffer {
             return;
         }
         self.begin_edit(EditKind::Other);
-        let prev = self.prev_word_boundary(self.cursor);
+        let prev = self.delete_word_backward_boundary(self.cursor);
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.anchor = prev;
@@ -1283,49 +1535,44 @@ impl TextBuffer {
                 .track_scroll(&self.h_scroll);
         }
 
-        frame
-            .child(styled)
-            .child(
-                canvas(
-                    move |_bounds, window, _cx| {
-                        ready.set(true);
-                        if focused && needs_reveal.get()
-                            && let Some(scroll) = reveal_scroll.as_ref()
-                        {
-                            match reveal_caret(&layout_for_reveal, disp_cursor, scroll, !multiline)
-                            {
-                                // The parent already positioned this frame with the old
-                                // offset. One more frame paints the correction. Clearing
-                                // the flag first keeps that frame from scrolling again.
-                                Reveal::Scrolled => {
-                                    needs_reveal.set(false);
-                                    window.request_animation_frame();
-                                }
-                                Reveal::Shown => needs_reveal.set(false),
-                                Reveal::Pending => {}
+        frame.child(styled).child(
+            canvas(
+                move |_bounds, window, _cx| {
+                    ready.set(true);
+                    if focused
+                        && needs_reveal.get()
+                        && let Some(scroll) = reveal_scroll.as_ref()
+                    {
+                        match reveal_caret(&layout_for_reveal, disp_cursor, scroll, !multiline) {
+                            // The parent already positioned this frame with the old
+                            // offset. One more frame paints the correction. Clearing
+                            // the flag first keeps that frame from scrolling again.
+                            Reveal::Scrolled => {
+                                needs_reveal.set(false);
+                                window.request_animation_frame();
                             }
+                            Reveal::Shown => needs_reveal.set(false),
+                            Reveal::Pending => {}
                         }
-                    },
-                    move |_bounds, _, window, _cx| {
-                        if !focused {
-                            return;
-                        }
-                        let origin = layout_for_paint
-                            .position_for_index(disp_cursor)
-                            .unwrap_or_else(|| layout_for_paint.bounds().origin);
-                        let h = layout_for_paint.line_height();
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin,
-                                size: size(px(1.5), h),
-                            },
-                            caret_color,
-                        ));
-                    },
-                )
-                .absolute()
-                .inset_0(),
+                    }
+                },
+                move |_bounds, _, window, _cx| {
+                    if !focused {
+                        return;
+                    }
+                    let origin = layout_for_paint
+                        .position_for_index(disp_cursor)
+                        .unwrap_or_else(|| layout_for_paint.bounds().origin);
+                    let h = layout_for_paint.line_height();
+                    window.paint_quad(fill(
+                        caret_bounds(origin, h, window.scale_factor()),
+                        caret_color,
+                    ));
+                },
             )
+            .absolute()
+            .inset_0(),
+        )
     }
 }
 
@@ -1338,7 +1585,12 @@ enum Reveal {
     Pending,
 }
 
-fn reveal_caret(layout: &TextLayout, index: usize, scroll: &ScrollHandle, horizontal: bool) -> Reveal {
+fn reveal_caret(
+    layout: &TextLayout,
+    index: usize,
+    scroll: &ScrollHandle,
+    horizontal: bool,
+) -> Reveal {
     let Some(pos) = layout.position_for_index(index) else {
         return Reveal::Pending;
     };
@@ -1452,6 +1704,49 @@ mod tests {
         assert_eq!(buf.as_str(), "a-b");
     }
 
+    /// Presses Ctrl+Backspace until the buffer is empty, recording each result.
+    fn word_deletes(text: &str) -> Vec<String> {
+        let mut buf = TextBuffer::from_text(text);
+        buf.move_end(false, true);
+        let mut steps = Vec::new();
+        while !buf.is_empty() {
+            buf.delete_word_backward();
+            steps.push(buf.as_str().to_owned());
+        }
+        steps
+    }
+
+    #[test]
+    fn a_word_delete_takes_one_space_with_the_word_but_stops_at_a_wider_gap() {
+        assert_eq!(word_deletes("hello world"), ["hello ", ""]);
+        assert_eq!(
+            word_deletes("hello   world   "),
+            ["hello   world", "hello   ", "hello", ""]
+        );
+        assert_eq!(word_deletes("a\tb"), ["a\t", "a", ""]);
+    }
+
+    #[test]
+    fn a_word_delete_stops_at_indentation_and_line_breaks() {
+        assert_eq!(
+            word_deletes("foo\n    bar"),
+            ["foo\n    ", "foo\n", "foo", ""]
+        );
+        assert_eq!(word_deletes("foo\n "), ["foo\n", "foo", ""]);
+        assert_eq!(word_deletes("foo\r\nbar"), ["foo\r\n", "foo", ""]);
+    }
+
+    #[test]
+    fn a_word_delete_at_a_line_start_takes_the_blank_lines_behind_it() {
+        assert_eq!(word_deletes("foo\n\n\n"), ["foo", ""]);
+        assert_eq!(word_deletes("foo\r\n\r\nbar"), ["foo\r\n\r\n", "foo", ""]);
+        // Lines holding only stray spaces still read as blank.
+        assert_eq!(
+            word_deletes("foo  \n \n\n    bar"),
+            ["foo  \n \n\n    ", "foo  \n \n\n", "foo", ""]
+        );
+    }
+
     #[test]
     fn paste_flattens_newlines_in_single_line_fields() {
         let mut buf = TextBuffer::from_text("to: ");
@@ -1481,7 +1776,10 @@ mod tests {
     #[test]
     fn a_click_does_not_scroll_the_caret_back_into_view() {
         let mut buf = TextBuffer::from_text("hello world");
-        assert!(buf.needs_reveal.get(), "loading text parks the caret at the end");
+        assert!(
+            buf.needs_reveal.get(),
+            "loading text parks the caret at the end"
+        );
         buf.place_cursor(1, false);
         assert!(!buf.needs_reveal.get());
         buf.extend_to(4);
@@ -1494,6 +1792,41 @@ mod tests {
         assert!(!buf.needs_reveal.get());
         buf.insert_str("x");
         assert!(buf.needs_reveal.get());
+    }
+
+    #[test]
+    fn caret_width_does_not_depend_on_subpixel_position() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let expected_width = 1;
+            let expected_height = (22.5_f32 * scale).round().max(1.0) as i32;
+            for step in 0..32 {
+                let x = 3.0 + step as f32 * 0.125;
+                let y = 40.0 + step as f32 * 0.1;
+                let bounds = caret_bounds(point(px(x), px(y)), px(22.5), scale);
+                let left = f32::from(bounds.origin.x) * scale;
+                let right = f32::from(bounds.origin.x + bounds.size.width) * scale;
+                let top = f32::from(bounds.origin.y) * scale;
+                let bottom = f32::from(bounds.origin.y + bounds.size.height) * scale;
+                for edge in [left, right, top, bottom] {
+                    assert!(
+                        (edge - edge.round()).abs() < 1e-3,
+                        "edge {edge} is off the pixel grid at scale {scale}"
+                    );
+                }
+                assert_eq!(
+                    (right - left).round() as i32,
+                    expected_width,
+                    "scale {scale}, x {x}"
+                );
+                assert_eq!(
+                    (bottom - top).round() as i32,
+                    expected_height,
+                    "scale {scale}, y {y}"
+                );
+                // Stays within half a device pixel of the requested position.
+                assert!((left - x * scale).abs() <= 0.5 + 1e-3);
+            }
+        }
     }
 
     #[test]
@@ -1531,6 +1864,91 @@ mod tests {
         assert_eq!(buf.selected_text(), Some("ab"));
         buf.select_line_at(4);
         assert_eq!(buf.selected_text(), Some("cd"));
+    }
+
+    #[test]
+    fn a_drag_after_a_double_click_grows_by_whole_words() {
+        let mut buf = TextBuffer::from_text("one two three four");
+        let origin = buf.click_select(5, SelectUnit::Word, false);
+        assert_eq!(buf.selected_text(), Some("two"));
+        // Forward into "three": the anchor stays at the start of "two".
+        assert!(buf.drag_select(&origin, 10, SelectUnit::Word));
+        assert_eq!(buf.selected_text(), Some("two three"));
+        assert_eq!((buf.anchor(), buf.cursor()), (4, 13));
+        // Back into "one": the anchor flips to the end of "two".
+        assert!(buf.drag_select(&origin, 1, SelectUnit::Word));
+        assert_eq!(buf.selected_text(), Some("one two"));
+        assert_eq!((buf.anchor(), buf.cursor()), (7, 0));
+        // Back inside the first word: just that word again.
+        assert!(buf.drag_select(&origin, 6, SelectUnit::Word));
+        assert_eq!(buf.selected_text(), Some("two"));
+        assert!(!buf.drag_select(&origin, 5, SelectUnit::Word));
+    }
+
+    #[test]
+    fn a_drag_after_a_triple_click_grows_by_whole_lines() {
+        let mut buf = TextBuffer::from_text("ab\ncd\nef");
+        let origin = buf.click_select(4, SelectUnit::Line, false);
+        assert_eq!(buf.selected_text(), Some("cd"));
+        buf.drag_select(&origin, 7, SelectUnit::Line);
+        assert_eq!(buf.selected_text(), Some("cd\nef"));
+        buf.drag_select(&origin, 0, SelectUnit::Line);
+        assert_eq!(buf.selected_text(), Some("ab\ncd"));
+    }
+
+    #[test]
+    fn a_plain_drag_moves_the_caret_end_only() {
+        let mut buf = TextBuffer::from_text("hello world");
+        let origin = buf.click_select(6, SelectUnit::Char, false);
+        assert_eq!(origin, 6..6);
+        buf.drag_select(&origin, 2, SelectUnit::Char);
+        assert_eq!(buf.selected_text(), Some("llo "));
+        assert_eq!((buf.anchor(), buf.cursor()), (6, 2));
+        // Shift+click keeps the anchor and moves only the caret.
+        let origin = buf.click_select(11, SelectUnit::Char, true);
+        assert_eq!(origin, 6..6);
+        assert_eq!(buf.selected_text(), Some("world"));
+    }
+
+    #[test]
+    fn moving_text_forward_and_back_selects_it_and_undoes_in_one_step() {
+        let mut buf = TextBuffer::from_text("alpha beta gamma");
+        // "beta " after "gamma".
+        assert!(buf.move_text(6..11, 16, false));
+        assert_eq!(buf.as_str(), "alpha gammabeta ");
+        assert_eq!(buf.selected_text(), Some("beta "));
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "alpha beta gamma");
+
+        // "gamma" to the front.
+        assert!(buf.move_text(11..16, 0, false));
+        assert_eq!(buf.as_str(), "gammaalpha beta ");
+        assert_eq!(buf.selected_text(), Some("gamma"));
+        assert_eq!((buf.anchor(), buf.cursor()), (0, 5));
+    }
+
+    #[test]
+    fn copying_text_leaves_the_source_in_place() {
+        let mut buf = TextBuffer::from_text("ab cd");
+        assert!(buf.move_text(0..2, 5, true));
+        assert_eq!(buf.as_str(), "ab cdab");
+        assert_eq!(buf.selected_text(), Some("ab"));
+        // A copy dropped right at either edge of its source still duplicates it.
+        assert!(buf.move_text(0..2, 2, true));
+        assert_eq!(buf.as_str(), "abab cdab");
+        assert_eq!((buf.anchor(), buf.cursor()), (2, 4));
+    }
+
+    #[test]
+    fn dropping_text_onto_itself_changes_nothing() {
+        let mut buf = TextBuffer::from_text("one two three");
+        for dest in [4, 5, 7] {
+            assert!(!buf.move_text(4..7, dest, false), "move to {dest}");
+        }
+        assert!(!buf.move_text(4..7, 5, true));
+        assert!(!buf.move_text(3..3, 0, false));
+        assert_eq!(buf.as_str(), "one two three");
+        assert!(!buf.can_undo());
     }
 
     #[test]

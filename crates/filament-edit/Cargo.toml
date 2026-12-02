@@ -1,0 +1,15 @@
+[package]
+name = "filament-edit"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+filament-ui.workspace = true
+md-core.workspace = true
+anyhow.workspace = true
+rfd.workspace = true
+futures = "0.3"
+notify = "8.2"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

@@ -9,7 +9,8 @@ pub const GEIST_BOLD_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/Geist
 
 pub const GEIST_MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Regular.ttf");
 pub const GEIST_MONO_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Medium.ttf");
-pub const GEIST_MONO_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-SemiBold.ttf");
+pub const GEIST_MONO_SEMIBOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/GeistMono-SemiBold.ttf");
 pub const GEIST_MONO_BOLD: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Bold.ttf");
 
 /// All bundled Geist and Geist Mono font faces (SIL Open Font License 1.1).

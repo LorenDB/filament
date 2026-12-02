@@ -1,0 +1,63 @@
+pub mod config;
+pub mod editing;
+pub mod frontmatter;
+pub mod hugo;
+pub mod spell;
+pub mod stats;
+pub mod syntax;
+
+pub use config::EditorConfig;
+pub use editing::{TextEdit, indent_selection, smart_enter, toggle_checkbox, toggle_heading};
+pub use frontmatter::{
+    FrontmatterBlock, FrontmatterField, FrontmatterFormat, FrontmatterValue,
+    default_hugo_frontmatter, parse_frontmatter, serialize_frontmatter,
+};
+pub use hugo::{HugoSite, detect_hugo_site};
+pub use spell::{SpellChecker, prose_words};
+pub use stats::{DocStats, compute_stats, find_matches, line_col_at};
+pub use syntax::{
+    AnalyzedDocument, AnalyzedLine, BlockKind, OutlineItem, SpanStyle, StyledSpan, analyze_document,
+};
+
+pub const WELCOME_MARKDOWN: &str = r#"# Filament Edit
+
+A keyboard-first Markdown editor with **live typography** that never hides your syntax. Every `#`, `**`, `` ` ``, and `>` stays right where you typed it—styled cleanly in place, and accented when your cursor is on the line.
+
+## Typography & Inline Formatting
+
+Write naturally with **bold**, *italic*, ***bold italic***, ~~strikethrough~~, and `inline code` rendered in Geist Mono. Links like [Filament Mail](https://github.com/lorendb/filamentmail) keep their `[label](url)` structure visible and editable at all times.
+
+> Good editors get out of your way: you should see the structure of your document *and* the exact characters on disk, without jarring mode switches.
+
+## Lists & Tasks
+
+- Press **Enter** to continue lists, numbered items, or blockquotes automatically
+- Press **Tab** / **Shift+Tab** to indent or outdent lines
+- Press **Ctrl+Enter** (or click a checkbox) to toggle tasks:
+
+- [x] Share the Filament design language (Geist, square geometry, crop marks, dark & light)
+- [x] Render headings, code blocks, quotes, and inline styles live without hiding syntax
+- [ ] Open a local `.md` file or folder with **Ctrl+O** / **Ctrl+Shift+O**
+
+## Code Blocks
+
+```rust
+fn main() {
+    let message = "Hello from Filament Edit";
+    println!("{message}");
+}
+```
+
+---
+
+### Shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Command Palette | `Ctrl+K` |
+| Find in Document | `Ctrl+F` |
+| Toggle Sidebar | `Ctrl+\\` |
+| Bold / Italic / Code | `Ctrl+B` / `Ctrl+I` / `Ctrl+E` |
+| Heading 1–3 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| Save / Open / New | `Ctrl+S` / `Ctrl+O` / `Ctrl+N` |
+"#;

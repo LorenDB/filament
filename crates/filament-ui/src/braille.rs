@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-
 const BAYER_4X4: [f32; 16] = [
     0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0,
 ];
@@ -79,8 +78,16 @@ pub const SPINNER_FRAME_COUNT: usize = 8;
 /// The cell's dots in the order the spinner visits them, as (column, row): clockwise
 /// from the top left. Every step moves one dot, including the wrap from the last
 /// back to the first, so the loop has no seam.
-const SPINNER_PATH: [(u32, u32); SPINNER_FRAME_COUNT] =
-    [(0, 0), (1, 0), (1, 1), (1, 2), (1, 3), (0, 3), (0, 2), (0, 1)];
+const SPINNER_PATH: [(u32, u32); SPINNER_FRAME_COUNT] = [
+    (0, 0),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (1, 3),
+    (0, 3),
+    (0, 2),
+    (0, 1),
+];
 
 /// Opacity of each dot of `SPINNER_PATH` in `frame`: a head at the field's brightest
 /// lit level trailed by its two dimmer ones, the rest at the unlit level.
@@ -112,7 +119,10 @@ pub fn paint_spinner(bounds: Bounds<Pixels>, frame: usize, color: Hsla, window: 
             px((ox + (col * geom.pitch) as f32) / scale),
             px((oy + (row * geom.pitch) as f32) / scale),
         );
-        window.paint_quad(fill(Bounds::new(origin, size(dot, dot)), color.opacity(alpha)));
+        window.paint_quad(fill(
+            Bounds::new(origin, size(dot, dot)),
+            color.opacity(alpha),
+        ));
     }
 }
 
@@ -1030,7 +1040,13 @@ impl FieldFrame {
             l = l.max(glow_at(x, y, px_t, py_t, strength));
         }
         if self.lens_intensity > 0.01 {
-            l = l.max(glow_at(x, y, self.pointer.0, self.pointer.1, self.lens_intensity));
+            l = l.max(glow_at(
+                x,
+                y,
+                self.pointer.0,
+                self.pointer.1,
+                self.lens_intensity,
+            ));
         }
         l
     }
@@ -1570,7 +1586,8 @@ fn paint_field(
     if cache.grid.as_ref().map(|t| t.key) != Some(grid_key) {
         let (tile_w, tile_h) = geom.tile_size();
         let alpha = (ALPHA_UNLIT * 255.0).round() as u8;
-        let (img_w, img_h, raw) = rasterize_unlit_tile(tile_w, tile_h, geom, rgb8(theme.dot), alpha);
+        let (img_w, img_h, raw) =
+            rasterize_unlit_tile(tile_w, tile_h, geom, rgb8(theme.dot), alpha);
         if let Some(img) = RgbaImage::from_raw(img_w, img_h, raw) {
             let image = Arc::new(RenderImage::new(smallvec![Frame::new(img)]));
             if let Some(old) = cache.grid.replace(CachedTile {
@@ -2226,11 +2243,25 @@ mod tests {
     #[test]
     fn geometry_snaps_to_whole_device_pixels() {
         let g1 = DeviceGeometry::for_scale(1.0);
-        assert_eq!(g1, DeviceGeometry { dot: 2, pitch: 4, gap: 3 });
+        assert_eq!(
+            g1,
+            DeviceGeometry {
+                dot: 2,
+                pitch: 4,
+                gap: 3
+            }
+        );
         assert_eq!((g1.cell_w(), g1.cell_h()), (11, 19));
 
         let g2 = DeviceGeometry::for_scale(2.0);
-        assert_eq!(g2, DeviceGeometry { dot: 4, pitch: 8, gap: 6 });
+        assert_eq!(
+            g2,
+            DeviceGeometry {
+                dot: 4,
+                pitch: 8,
+                gap: 6
+            }
+        );
         assert_eq!((g2.cell_w(), g2.cell_h()), (22, 38));
 
         for scale in [0.5, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
@@ -2270,10 +2301,28 @@ mod tests {
             [raw[i], raw[i + 1], raw[i + 2]]
         };
         // First dot covers (0..2, 0..2), then a 2px gap before the next dot at x = 4.
-        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1), (4, 0), (11, 0), (0, 4), (0, 19)] {
+        for (x, y) in [
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (4, 0),
+            (11, 0),
+            (0, 4),
+            (0, 19),
+        ] {
             assert_eq!(alpha(x, y), 23, "dot pixel at ({x},{y})");
         }
-        for (x, y) in [(2, 0), (3, 0), (6, 0), (8, 0), (10, 0), (0, 2), (0, 15), (0, 17)] {
+        for (x, y) in [
+            (2, 0),
+            (3, 0),
+            (6, 0),
+            (8, 0),
+            (10, 0),
+            (0, 2),
+            (0, 15),
+            (0, 17),
+        ] {
             assert_eq!(alpha(x, y), 0, "gap pixel at ({x},{y})");
         }
         assert_eq!(bgr(0, 0), [0x30, 0x20, 0x10]);
@@ -2301,7 +2350,10 @@ mod tests {
             let grid = rasterize_unlit_grid(bw, bh, g, [255, 255, 255], 23);
             let mut dots = Vec::new();
             frame_with_lens(150.0, 100.0).lit_dots(w, h, scale, g, bw, bh, &mut dots);
-            assert!(dots.iter().any(|d| d.level == 5), "lens core is full sig at {scale}x");
+            assert!(
+                dots.iter().any(|d| d.level == 5),
+                "lens core is full sig at {scale}x"
+            );
             for d in &dots {
                 let idx = ((d.y * bw + d.x) * 4 + 3) as usize;
                 assert_eq!(grid[idx], 23, "lit dot off the grid at {scale}x");
@@ -2590,14 +2642,8 @@ mod tests {
 
             // Trig angle-addition can differ by ~1e-6 on a dot sitting directly on a
             // Bayer threshold; allow at most a tiny handful of boundary flips.
-            let diffs = fast
-                .iter()
-                .filter(|d| !reference.contains(d))
-                .count()
-                + reference
-                    .iter()
-                    .filter(|d| !fast.contains(d))
-                    .count();
+            let diffs = fast.iter().filter(|d| !reference.contains(d)).count()
+                + reference.iter().filter(|d| !fast.contains(d)).count();
             assert!(
                 diffs <= 2,
                 "fast vs reference diverged by {diffs} dots for ({pattern:?}, {mask:?}, lens={lens})"
@@ -2868,11 +2914,15 @@ mod tests {
     fn spinner_moves_one_dot_per_frame_through_the_wrap() {
         let lit = |frame: usize| -> Vec<usize> {
             let a = spinner_alphas(frame);
-            (0..SPINNER_FRAME_COUNT).filter(|&i| a[i] > ALPHA_UNLIT).collect()
+            (0..SPINNER_FRAME_COUNT)
+                .filter(|&i| a[i] > ALPHA_UNLIT)
+                .collect()
         };
         let head = |frame: usize| {
             let a = spinner_alphas(frame);
-            (0..SPINNER_FRAME_COUNT).find(|&i| a[i] == ALPHA_LIT[2]).unwrap()
+            (0..SPINNER_FRAME_COUNT)
+                .find(|&i| a[i] == ALPHA_LIT[2])
+                .unwrap()
         };
         for frame in 0..SPINNER_FRAME_COUNT * 2 {
             assert_eq!(lit(frame).len(), 3, "frame {frame}");

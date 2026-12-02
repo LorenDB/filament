@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Loren Burkholder -->
+<component type="desktop-application">
+  <id>dev.lorendb.FilamentEdit</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Filament Edit</name>
+  <summary>A fast, native Markdown editor for Linux</summary>
+  <developer id="dev.lorendb">
+    <name>Loren Burkholder</name>
+  </developer>
+  <launchable type="desktop-id">dev.lorendb.FilamentEdit.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#c23211</color>
+    <color type="primary" scheme_preference="dark">#ff5b37</color>
+  </branding>
+  <url type="homepage">https://lorendb.dev</url>
+  <url type="vcs-browser">https://github.com/LorenDB/filamentedit</url>
+  <url type="bugtracker">https://github.com/LorenDB/filamentedit/issues</url>
+  <description>
+    <p>Filament Edit is a fast, native, keyboard-first Markdown editor for Linux built with GPUI. It renders headings, emphasis, code blocks, quotes, tables, and task lists live while keeping every Markdown syntax character visible and editable in place.</p>
+    <p>Features:</p>
+    <ul>
+      <li>Syntax-preserving live Markdown rendering with dark and light themes and UI zoom</li>
+      <li>Collapsible sidebar with live heading outline and folder/recent file navigation</li>
+      <li>Hugo site detection with a dedicated frontmatter inspector pane and inline frontmatter folding</li>
+      <li>Command palette, inline find, smart list continuation, and drag-and-drop file opening</li>
+    </ul>
+  </description>
+  <releases>
+    <release version="0.1.0" date="2026-12-01">
+      <description>
+        <p>First release of Filament Edit.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+  <requires>
+    <display_length compare="ge">640</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>

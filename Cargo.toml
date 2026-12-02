@@ -1,10 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mail-core",
     "crates/filament-ui",
+    "crates/mail-core",
+    "crates/md-core",
     "crates/filament-app",
     "crates/filament-mcp",
+    "crates/filament-edit",
 ]
 
 [workspace.package]
@@ -39,8 +41,10 @@ html5ever = "0.40.1"
 fontique = { version = "0.13.0", features = ["fontconfig-dlopen"] }
 keyboard-types = "0.8"
 ureq = "3.5.2"
-mail-core = { path = "crates/mail-core" }
+rfd = "0.17"
 filament-ui = { path = "crates/filament-ui" }
+mail-core = { path = "crates/mail-core" }
+md-core = { path = "crates/md-core" }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
