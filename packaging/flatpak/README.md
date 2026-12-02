@@ -98,4 +98,4 @@ Commit `cargo-sources.json` and `cargo-sources.stamp` with the lockfile. `build.
 
 1. Add a manifest named `<app ID>.yml` here; copy an existing one and change the `id`, `command`, `finish-args`, module name, `CARGO_HOME`, and install commands.
 2. Add its short name to the `case` in `build.sh` and to the `app` matrix in `.github/workflows/flatpak.yml`.
-3. Install `<app ID>.metainfo.xml` and a scalable `<app ID>.svg` icon from the manifest: `make-repo.sh` reads the app's name, summary, and icon from them.
+3. Install `<app ID>.metainfo.xml` and a scalable `<app ID>.svg` icon from the manifest: `make-repo.sh` reads the app's name, summary, and icon from them. Also install 16–48px icons, drawn with `packaging/icons/` (see its README).
