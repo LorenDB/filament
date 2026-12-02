@@ -18,7 +18,7 @@ use md_core::{
     SpellChecker, TextEdit, analyze_document_with, compute_stats, indent_selection, smart_enter,
     spell::line_has_prose, toggle_checkbox, toggle_heading, toggle_line_prefix,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -737,6 +737,8 @@ pub struct MarkdownEditor {
     pub line_layouts: Rc<RefCell<Vec<LineLayoutEntry>>>,
     /// Line index requested for an immediate scroll jump (e.g. from Outline).
     pending_scroll_line: Rc<RefCell<Option<usize>>>,
+    /// Set by [`MarkdownEditor::reveal_cursor`] until the next frame.
+    reveal_requested: Cell<bool>,
     spell_cache: RefCell<SpellCache>,
     /// Caret position right after the last edit. A word ending there is still
     /// being typed, so it is not marked as misspelled yet.
@@ -769,6 +771,7 @@ impl MarkdownEditor {
             scroll: ScrollHandle::new(),
             line_layouts: Rc::new(RefCell::new(Vec::new())),
             pending_scroll_line: Rc::new(RefCell::new(None)),
+            reveal_requested: Cell::new(false),
             spell_cache: RefCell::new(SpellCache::default()),
             typing_at: None,
             analyze,
@@ -1039,6 +1042,15 @@ impl MarkdownEditor {
             self.buffer.move_to(line.byte_range.start, false);
             *self.pending_scroll_line.borrow_mut() = Some(line_index);
         }
+    }
+
+    /// Scrolls the caret into view on the next frame, even while another
+    /// field has keyboard focus, centering it if it is out of view. The
+    /// editor otherwise follows its caret only while focused, and only far
+    /// enough to show it; this is for moves made from outside it, such as a
+    /// find bar selecting the match being typed.
+    pub fn reveal_cursor(&self) {
+        self.reveal_requested.set(true);
     }
 
     /// Maps a window point to a UTF-8 byte offset in `self.buffer`.
@@ -1760,7 +1772,8 @@ impl MarkdownEditor {
         // Invisible post-layout canvas to handle caret scroll reveal & outline jump.
         let layouts_rc = Rc::clone(&self.line_layouts);
         let scroll = self.scroll.clone();
-        let needs_reveal = focused && self.buffer.needs_reveal();
+        let center_if_hidden = self.reveal_requested.take();
+        let needs_reveal = center_if_hidden || (focused && self.buffer.needs_reveal());
         let pending_jump = Rc::clone(&self.pending_scroll_line);
         let active_cursor_line = active_line_idx;
         let active_cursor_byte = cursor;
@@ -1810,7 +1823,11 @@ impl MarkdownEditor {
                                     let mut off = scroll.offset();
                                     let before = off.y;
                                     let pad = px(20.0);
-                                    if pos.y < vp.top() + pad {
+                                    if center_if_hidden
+                                        && (pos.y < vp.top() || pos.y + lh > vp.bottom())
+                                    {
+                                        off.y += vp.center().y - (pos.y + lh / 2.0);
+                                    } else if pos.y < vp.top() + pad {
                                         off.y += (vp.top() + pad) - pos.y;
                                     } else if pos.y + lh > vp.bottom() - pad {
                                         off.y -= (pos.y + lh) - (vp.bottom() - pad);

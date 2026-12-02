@@ -905,23 +905,46 @@ impl EditApp {
         self.set_notice("Added Hugo frontmatter", cx);
     }
 
+    /// Re-runs the search. The current match becomes the first one at or
+    /// after the editor's selection, so it stays where the reader is.
     fn recompute_find_matches(&mut self) {
         self.find_matches = find_matches(
             self.doc.editor.buffer.as_str(),
             self.find_input.as_str(),
             self.find_case_sensitive,
         );
-        if self.find_matches.is_empty() {
-            self.find_index = 0;
-        } else if self.find_index >= self.find_matches.len() {
-            self.find_index = 0;
-        }
+        self.find_index = self.match_from_caret();
+    }
+
+    /// The first match starting at or after the start of the editor's
+    /// selection, wrapping around to the first match. While a match is
+    /// selected, that is the match itself: narrowing or widening the query
+    /// stays on it while it still matches, and otherwise moves on to the
+    /// next one.
+    fn match_from_caret(&self) -> usize {
+        let buffer = &self.doc.editor.buffer;
+        let from = buffer.cursor().min(buffer.anchor());
+        self.find_matches
+            .iter()
+            .position(|m| m.start >= from)
+            .unwrap_or(0)
+    }
+
+    /// Searches for the edited query (or case setting) and selects the
+    /// current match, scrolling the editor to it.
+    fn find_query_changed(&mut self) {
+        self.recompute_find_matches();
+        self.jump_to_current_match();
     }
 
     fn jump_to_current_match(&mut self) {
         if let Some(m) = self.find_matches.get(self.find_index).cloned() {
-            self.doc.editor.buffer.move_to(m.start, false);
-            self.doc.editor.buffer.move_to(m.end, true);
+            let editor = &mut self.doc.editor;
+            editor.buffer.move_to(m.start, false);
+            editor.buffer.move_to(m.end, true);
+            // The find field has focus, so the editor would not follow its
+            // caret on its own.
+            editor.reveal_cursor();
         }
     }
 
@@ -930,7 +953,17 @@ impl EditApp {
             return;
         }
         let len = self.find_matches.len() as isize;
-        self.find_index = ((self.find_index as isize + dir).rem_euclid(len)) as usize;
+        let on_match =
+            self.doc.editor.buffer.selection() == self.find_matches.get(self.find_index).cloned();
+        let index = if on_match {
+            self.find_index as isize + dir
+        } else {
+            // The caret is elsewhere (Find was just opened, or the reader
+            // clicked in the text): step from it, to the first match after
+            // it or the last one before it.
+            self.match_from_caret() as isize + dir.min(0)
+        };
+        self.find_index = index.rem_euclid(len) as usize;
         self.jump_to_current_match();
         cx.notify();
     }
@@ -2373,10 +2406,13 @@ impl EditApp {
                 self.step_find(if shift { -1 } else { 1 }, cx);
                 return;
             }
+            let before = self.find_input.as_str().to_owned();
             if self.find_input.handle_keystroke(ks, false, false, cx) != InputKeyOutcome::Ignored {
                 cx.stop_propagation();
-                self.recompute_find_matches();
-                self.jump_to_current_match();
+                // Moving the caret in the field leaves the selection alone.
+                if self.find_input.as_str() != before {
+                    self.find_query_changed();
+                }
                 cx.notify();
             }
             return;
@@ -2522,10 +2558,7 @@ impl EditApp {
         buf.paste_text(&text, false);
         match input {
             ActiveInput::Editor => self.after_editor_edit(cx),
-            ActiveInput::Find => {
-                self.recompute_find_matches();
-                self.jump_to_current_match();
-            }
+            ActiveInput::Find => self.find_query_changed(),
             ActiveInput::Palette => self.palette_selected = 0,
             ActiveInput::FrontmatterField(idx) => self.commit_fm_field(idx, cx),
         }
@@ -3587,8 +3620,7 @@ impl EditApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.find_case_sensitive = !this.find_case_sensitive;
-                        this.recompute_find_matches();
-                        this.jump_to_current_match();
+                        this.find_query_changed();
                         cx.notify();
                     }))
                     .child("Aa"),
@@ -4390,7 +4422,9 @@ impl EntityInputHandler for EditApp {
         match self.active_input {
             ActiveInput::Editor => self.after_editor_edit(cx),
             ActiveInput::Find => {
-                self.recompute_find_matches();
+                // Text typed through an input method arrives here, not as
+                // keystrokes.
+                self.find_query_changed();
                 cx.notify();
             }
             ActiveInput::Palette => {
@@ -4423,6 +4457,9 @@ impl EntityInputHandler for EditApp {
         match self.active_input {
             ActiveInput::Editor => self.after_editor_edit(cx),
             ActiveInput::Find => {
+                // Text still being composed is highlighted but not jumped to,
+                // so the search for the committed text starts from the same
+                // place.
                 self.recompute_find_matches();
                 cx.notify();
             }
