@@ -2,6 +2,7 @@ pub mod config;
 pub mod editing;
 pub mod frontmatter;
 pub mod hugo;
+pub mod spell;
 pub mod stats;
 pub mod syntax;
 
@@ -12,6 +13,7 @@ pub use frontmatter::{
     default_hugo_frontmatter, parse_frontmatter, serialize_frontmatter,
 };
 pub use hugo::{HugoSite, detect_hugo_site};
+pub use spell::{SpellChecker, prose_words};
 pub use stats::{DocStats, compute_stats, find_matches, line_col_at};
 pub use syntax::{
     AnalyzedDocument, AnalyzedLine, BlockKind, OutlineItem, SpanStyle, StyledSpan, analyze_document,

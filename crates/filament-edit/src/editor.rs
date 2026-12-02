@@ -1,14 +1,16 @@
 use filament_ui::{FONT_MONO, FONT_SANS, FilamentTheme, TextBuffer, caret_bounds};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point, ScrollHandle,
-    ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window,
-    canvas, div, fill, point, prelude::*, px, size,
+    AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, Font, FontStyle,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point,
+    Position, ScrollHandle, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextRun,
+    UnderlineStyle, Window, canvas, deferred, div, fill, point, prelude::*, px, size,
 };
 use md_core::{
-    AnalyzedDocument, AnalyzedLine, BlockKind, DocStats, SpanStyle, analyze_document, compute_stats,
+    AnalyzedDocument, AnalyzedLine, BlockKind, DocStats, SpanStyle, SpellChecker, analyze_document,
+    compute_stats, spell::line_has_prose,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -225,6 +227,125 @@ impl Element for WrappedLineElement {
     }
 }
 
+/// A popup (such as a menu) floated below a position in the document. See
+/// [`MarkdownEditor::popup_at`].
+struct WordPopup {
+    layouts: Rc<RefCell<Vec<LineLayoutEntry>>>,
+    byte: usize,
+    child: AnyElement,
+}
+
+impl WordPopup {
+    /// The top-left of the text at `self.byte` and its line height, from the
+    /// line layouts of the current frame.
+    fn anchor(&self) -> Option<(Point<Pixels>, Pixels)> {
+        let layouts = self.layouts.borrow();
+        let entry = layouts
+            .iter()
+            .find(|e| e.byte_start <= self.byte && self.byte <= e.byte_end)?;
+        let layout = entry.layout.borrow();
+        if layout.bounds().size.height <= px(0.0) {
+            return None;
+        }
+        let local = if entry.is_empty {
+            0
+        } else {
+            self.byte - entry.byte_start
+        };
+        Some((layout.position_for_index(local)?, layout.line_height()))
+    }
+}
+
+impl IntoElement for WordPopup {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for WordPopup {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let child = self.child.request_layout(window, cx);
+        let style = Style {
+            position: Position::Absolute,
+            display: Display::Flex,
+            ..Style::default()
+        };
+        (window.request_layout(style, [child], cx), child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let child_bounds = window.layout_bounds(*child);
+        let popup = child_bounds.size;
+        let viewport = window.viewport_size();
+        let margin = px(8.0);
+        let gap = px(4.0);
+        let mut origin = match self.anchor() {
+            Some((pos, line_height)) => {
+                let below = pos.y + line_height + gap;
+                let above = pos.y - gap - popup.height;
+                let y = if below + popup.height > viewport.height - margin && above >= margin {
+                    above
+                } else {
+                    below
+                };
+                point(pos.x, y)
+            }
+            None => bounds.origin,
+        };
+        origin.x = origin
+            .x
+            .min(viewport.width - margin - popup.width)
+            .max(margin);
+        origin.y = origin
+            .y
+            .min(viewport.height - margin - popup.height)
+            .max(margin);
+        let offset = origin - child_bounds.origin;
+        let offset = point(offset.x.round(), offset.y.round());
+        window.with_element_offset(offset, |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 /// Computes visual line byte ranges for `text` wrapped to `wrap_width` using
 /// prose-friendly break rules:
 /// - Never splits between a word and adjacent quotes, brackets, sentence
@@ -379,6 +500,18 @@ pub struct LineLayoutEntry {
     pub layout: SharedProseLayout,
 }
 
+/// Misspelled word ranges (line-relative) by line text, for the lines of the
+/// last two renders, so unchanged lines are not re-checked on every frame.
+/// Only prose lines are cached, and their kind follows from their text, so
+/// the text alone is a sound key.
+#[derive(Default)]
+struct SpellCache {
+    /// [`SpellChecker::revision`] the entries were computed with.
+    revision: u64,
+    current: HashMap<String, Rc<[Range<usize>]>>,
+    previous: HashMap<String, Rc<[Range<usize>]>>,
+}
+
 /// Core state for the live-rendered Markdown editor.
 pub struct MarkdownEditor {
     pub buffer: TextBuffer,
@@ -388,6 +521,10 @@ pub struct MarkdownEditor {
     pub line_layouts: Rc<RefCell<Vec<LineLayoutEntry>>>,
     /// Line index requested for an immediate scroll jump (e.g. from Outline).
     pending_scroll_line: Rc<RefCell<Option<usize>>>,
+    spell_cache: RefCell<SpellCache>,
+    /// Caret position right after the last edit. A word ending there is still
+    /// being typed, so it is not marked as misspelled yet.
+    typing_at: Option<usize>,
 }
 
 impl MarkdownEditor {
@@ -404,12 +541,108 @@ impl MarkdownEditor {
             scroll: ScrollHandle::new(),
             line_layouts: Rc::new(RefCell::new(Vec::new())),
             pending_scroll_line: Rc::new(RefCell::new(None)),
+            spell_cache: RefCell::new(SpellCache::default()),
+            typing_at: None,
         }
     }
 
     pub fn reanalyze(&mut self) {
         self.doc = analyze_document(self.buffer.as_str());
         self.stats = compute_stats(self.buffer.as_str());
+        self.typing_at = Some(self.buffer.cursor());
+    }
+
+    /// Line-relative ranges of the misspelled words on `line`.
+    fn misspelled_in_line(
+        &self,
+        line: &AnalyzedLine,
+        checker: &SpellChecker,
+    ) -> Rc<[Range<usize>]> {
+        let text = &self.buffer.as_str()[line.byte_range.clone()];
+        if text.is_empty() || !line_has_prose(&line.kind) {
+            return Rc::from([]);
+        }
+        let mut cache = self.spell_cache.borrow_mut();
+        if cache.revision != checker.revision() {
+            cache.current.clear();
+            cache.previous.clear();
+            cache.revision = checker.revision();
+        }
+        if let Some(hit) = cache.current.get(text) {
+            return Rc::clone(hit);
+        }
+        if let Some((key, hit)) = cache.previous.remove_entry(text) {
+            cache.current.insert(key, Rc::clone(&hit));
+            return hit;
+        }
+        let found: Rc<[Range<usize>]> = checker.misspelled_words(line, text).into();
+        cache.current.insert(text.to_string(), Rc::clone(&found));
+        found
+    }
+
+    /// The misspelled word (as a document byte range) that contains or ends
+    /// at `byte`.
+    pub fn misspelling_at(&self, byte: usize, checker: &SpellChecker) -> Option<Range<usize>> {
+        let line = self.doc.lines.get(self.line_index_for_byte(byte))?;
+        let start = line.byte_range.start;
+        self.misspelled_in_line(line, checker)
+            .iter()
+            .map(|r| (start + r.start)..(start + r.end))
+            .find(|r| r.start <= byte && byte <= r.end)
+    }
+
+    /// The first misspelled word starting at or after `from`, or (going
+    /// backward) the last one ending at or before `from`, wrapping around
+    /// the document.
+    pub fn next_misspelling(
+        &self,
+        from: usize,
+        forward: bool,
+        checker: &SpellChecker,
+    ) -> Option<Range<usize>> {
+        let lines = &self.doc.lines;
+        if lines.is_empty() {
+            return None;
+        }
+        let first = self.line_index_for_byte(from);
+        let count = lines.len();
+        // One extra step revisits the starting line for the part before
+        // (or after) `from`.
+        for step in 0..=count {
+            let idx = if forward {
+                (first + step) % count
+            } else {
+                (first + count * 2 - step) % count
+            };
+            let line = &lines[idx];
+            let start = line.byte_range.start;
+            let words = self.misspelled_in_line(line, checker);
+            let mut ranges = words.iter().map(|r| (start + r.start)..(start + r.end));
+            let wrapped = step == count;
+            let found = if forward {
+                ranges.find(|r| wrapped || step > 0 || r.start >= from)
+            } else {
+                ranges.rev().find(|r| wrapped || step > 0 || r.end <= from)
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Floats `popup` just below the text at document offset `byte` (above
+    /// it when there is no room below), clamped to the window. The position
+    /// comes from the current frame's line layout, so it is right even on the
+    /// frame that scrolls the text into view.
+    pub fn popup_at(&self, byte: usize, popup: AnyElement) -> AnyElement {
+        deferred(WordPopup {
+            layouts: Rc::clone(&self.line_layouts),
+            byte,
+            child: popup,
+        })
+        .with_priority(1)
+        .into_any_element()
     }
 
     pub fn jump_to_line(&mut self, line_index: usize) {
@@ -588,7 +821,8 @@ impl MarkdownEditor {
     /// Renders all analyzed lines with live typography while keeping every
     /// Markdown syntax character visible and editable. When `frontmatter_collapsed`
     /// is true and the document has a frontmatter block, the frontmatter lines fold
-    /// into a compact interactive summary bar.
+    /// into a compact interactive summary bar. With a `spell` checker,
+    /// misspelled words get a wavy underline.
     #[allow(clippy::too_many_arguments)]
     pub fn render_lines(
         &self,
@@ -597,6 +831,7 @@ impl MarkdownEditor {
         find_matches: &[Range<usize>],
         active_match: Option<usize>,
         frontmatter_collapsed: bool,
+        spell: Option<&SpellChecker>,
         on_toggle_task: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
         on_toggle_frontmatter: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static + Clone,
     ) -> AnyElement {
@@ -605,6 +840,14 @@ impl MarkdownEditor {
         let active_line_idx = self.line_index_for_byte(cursor);
         let selection = self.buffer.selection();
         let marked = self.buffer.marked_range();
+        if spell.is_some() {
+            // Entries for lines not rendered since the last frame age out.
+            let mut cache = self.spell_cache.borrow_mut();
+            cache.previous = std::mem::take(&mut cache.current);
+        }
+        let typing_at = self
+            .typing_at
+            .filter(|&at| at == cursor && selection.is_none());
 
         let fm_block = self.doc.frontmatter.as_ref();
         let fm_range = fm_block.map(|fm| fm.line_range.clone());
@@ -694,6 +937,23 @@ impl MarkdownEditor {
             let (font_size, line_height, default_font, default_color) =
                 line_typography(&line.kind, theme);
 
+            let misspelled: Vec<Range<usize>> = match spell {
+                Some(checker) if !is_empty => {
+                    let line_start = line.byte_range.start;
+                    self.misspelled_in_line(line, checker)
+                        .iter()
+                        .filter(|r| typing_at != Some(line_start + r.end))
+                        .filter(|r| {
+                            marked.as_ref().is_none_or(|m| {
+                                m.end <= line_start + r.start || line_start + r.end <= m.start
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+
             let runs = if is_empty {
                 vec![TextRun {
                     len: display_str.len(),
@@ -719,6 +979,7 @@ impl MarkdownEditor {
                     marked.as_ref(),
                     find_matches,
                     active_match,
+                    &misspelled,
                 )
             };
 
@@ -914,6 +1175,7 @@ fn build_line_runs(
     marked: Option<&Range<usize>>,
     find_matches: &[Range<usize>],
     active_match: Option<usize>,
+    misspelled: &[Range<usize>],
 ) -> Vec<TextRun> {
     let len = raw.len();
     let line_start = line.byte_range.start;
@@ -954,6 +1216,11 @@ fn build_line_runs(
         }
     }
 
+    for r in misspelled {
+        cuts.push(r.start.min(len));
+        cuts.push(r.end.min(len));
+    }
+
     cuts.sort_unstable();
     cuts.dedup();
 
@@ -989,6 +1256,14 @@ fn build_line_runs(
             &mut underline,
             &mut strikethrough,
         );
+
+        if misspelled.iter().any(|r| r.start <= a && b <= r.end) {
+            underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(theme.danger),
+                wavy: true,
+            });
+        }
 
         for (mr, is_current) in &local_matches {
             if mr.start <= a && b <= mr.end {
@@ -1359,6 +1634,65 @@ mod tests {
         // Bold Markdown delimiter stays glued to the word.
         let lines3 = wrap_monospace("some **bold** text", 12);
         assert_eq!(lines3, vec!["some ", "**bold** ", "text"]);
+    }
+
+    fn checker() -> SpellChecker {
+        SpellChecker::new("test", "SET UTF-8\n", "4\nthe\ncat\nsat\ncode\n").unwrap()
+    }
+
+    #[test]
+    fn finds_misspellings_at_and_after_positions() {
+        let text = "the cta sat\n```\nkode\n```\nsat teh mat";
+        let editor = MarkdownEditor::new(text);
+        let spell = checker();
+        let cta = 4..7;
+        let teh = text.find("teh").unwrap();
+        let teh = teh..teh + 3;
+        let mat = text.find("mat").unwrap();
+        let mat = mat..mat + 3;
+
+        assert_eq!(editor.misspelling_at(5, &spell), Some(cta.clone()));
+        assert_eq!(editor.misspelling_at(7, &spell), Some(cta.clone()));
+        assert_eq!(editor.misspelling_at(1, &spell), None);
+        // Code is never checked.
+        assert_eq!(
+            editor.misspelling_at(text.find("kode").unwrap(), &spell),
+            None
+        );
+
+        assert_eq!(editor.next_misspelling(0, true, &spell), Some(cta.clone()));
+        assert_eq!(
+            editor.next_misspelling(cta.end, true, &spell),
+            Some(teh.clone())
+        );
+        assert_eq!(
+            editor.next_misspelling(teh.end, true, &spell),
+            Some(mat.clone())
+        );
+        assert_eq!(
+            editor.next_misspelling(mat.end, true, &spell),
+            Some(cta.clone())
+        );
+
+        assert_eq!(
+            editor.next_misspelling(mat.start, false, &spell),
+            Some(teh.clone())
+        );
+        assert_eq!(
+            editor.next_misspelling(teh.start, false, &spell),
+            Some(cta.clone())
+        );
+        assert_eq!(editor.next_misspelling(cta.start, false, &spell), Some(mat));
+    }
+
+    #[test]
+    fn accepted_words_are_no_longer_misspelled() {
+        let editor = MarkdownEditor::new("the cta sat");
+        let mut spell = checker();
+        assert_eq!(editor.misspelling_at(5, &spell), Some(4..7));
+        spell.accept("cta");
+        assert_eq!(editor.misspelling_at(5, &spell), None);
+        assert_eq!(editor.next_misspelling(0, true, &spell), None);
     }
 
     #[test]

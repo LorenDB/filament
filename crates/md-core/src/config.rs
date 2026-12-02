@@ -12,6 +12,9 @@ pub struct EditorConfig {
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
     pub window_maximized: bool,
+    pub spell_check: bool,
+    /// Hunspell dictionary name such as `en_GB`. Unset follows the locale.
+    pub spell_language: Option<String>,
 }
 
 impl Default for EditorConfig {
@@ -25,16 +28,22 @@ impl Default for EditorConfig {
             window_width: None,
             window_height: None,
             window_maximized: false,
+            spell_check: true,
+            spell_language: None,
         }
     }
 }
 
 impl EditorConfig {
-    pub fn config_path() -> Option<PathBuf> {
+    pub fn config_dir() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("filamentedit").join("config.toml"))
+        Some(base.join("filamentedit"))
+    }
+
+    pub fn config_path() -> Option<PathBuf> {
+        Some(Self::config_dir()?.join("config.toml"))
     }
 
     pub fn load() -> Self {

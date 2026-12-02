@@ -8,10 +8,11 @@ use crate::workspace::{
 };
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, FONT_MONO,
-    FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
+    FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MenuItem,
     StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key,
     clamp_zoom_percent, fl_button, fl_button_with_icon, fl_chip, fl_icon, fl_icon_button,
-    fl_icon_button_untipped, fl_kbd, fl_panel, fl_status_square, fl_tooltip, fl_yscroll_overlay,
+    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square, fl_tooltip,
+    fl_yscroll_overlay, menu_first_selectable, menu_step,
 };
 use futures::StreamExt;
 use gpui::{
@@ -22,9 +23,9 @@ use gpui::{
     prelude::*, px, size,
 };
 use md_core::{
-    EditorConfig, FrontmatterValue, WELCOME_MARKDOWN, default_hugo_frontmatter, detect_hugo_site,
-    find_matches, indent_selection, line_col_at, serialize_frontmatter, smart_enter,
-    toggle_checkbox, toggle_heading,
+    EditorConfig, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN, default_hugo_frontmatter,
+    detect_hugo_site, find_matches, indent_selection, line_col_at, serialize_frontmatter,
+    smart_enter, spell::save_personal_word, toggle_checkbox, toggle_heading,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -119,6 +120,10 @@ enum PaletteAction {
     Heading2,
     Heading3,
     ToggleTask,
+    ToggleSpellCheck,
+    SpellingSuggestions,
+    NextMisspelling,
+    PreviousMisspelling,
 }
 
 struct PaletteEntry {
@@ -258,7 +263,30 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: "Ctrl+Enter",
         action: PaletteAction::ToggleTask,
     },
+    PaletteEntry {
+        label: "Toggle spell check",
+        shortcut: "",
+        action: PaletteAction::ToggleSpellCheck,
+    },
+    PaletteEntry {
+        label: "Spelling suggestions",
+        shortcut: "Ctrl+.",
+        action: PaletteAction::SpellingSuggestions,
+    },
+    PaletteEntry {
+        label: "Next misspelled word",
+        shortcut: "F7",
+        action: PaletteAction::NextMisspelling,
+    },
+    PaletteEntry {
+        label: "Previous misspelled word",
+        shortcut: "Shift+F7",
+        action: PaletteAction::PreviousMisspelling,
+    },
 ];
+
+/// Most suggestions the spelling menu lists.
+const SPELL_SUGGESTION_LIMIT: usize = 6;
 
 /// What to do once a document has been written (possibly after a Save As
 /// dialog), for saves that are part of closing something.
@@ -292,6 +320,58 @@ const CONFIRM_CHOICES: [ConfirmChoice; 3] = [
 struct ConfirmPrompt {
     kind: ConfirmKind,
     selected: usize,
+}
+
+/// The suggestions menu for one misspelled word.
+struct SpellMenu {
+    doc: DocId,
+    /// The word's byte range in that document.
+    range: Range<usize>,
+    word: String,
+    suggestions: Vec<String>,
+    items: Vec<MenuItem>,
+    highlighted: Option<usize>,
+}
+
+impl SpellMenu {
+    /// Rows: each suggestion (or a disabled "No suggestions"), a separator,
+    /// then "Add to dictionary" and "Ignore".
+    fn new(doc: DocId, range: Range<usize>, word: String, suggestions: Vec<String>) -> Self {
+        let mut items: Vec<MenuItem> = suggestions.iter().map(MenuItem::new).collect();
+        if items.is_empty() {
+            items.push(MenuItem::new("No suggestions").disabled(true));
+        }
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Add to dictionary"));
+        items.push(MenuItem::new("Ignore"));
+        Self {
+            doc,
+            range,
+            word,
+            suggestions,
+            items,
+            highlighted: None,
+        }
+    }
+
+    fn choice(&self, idx: usize) -> Option<SpellChoice> {
+        if let Some(s) = self.suggestions.get(idx) {
+            return Some(SpellChoice::Replace(s.clone()));
+        }
+        match self.items.len().checked_sub(idx)? {
+            2 => Some(SpellChoice::AddToDictionary),
+            1 => Some(SpellChoice::Ignore),
+            _ => None,
+        }
+    }
+}
+
+enum SpellChoice {
+    Replace(String),
+    /// Accept the word from now on, in every session.
+    AddToDictionary,
+    /// Accept the word until the app quits.
+    Ignore,
 }
 
 /// A folder shown in the sidebar tree.
@@ -381,6 +461,12 @@ pub struct EditApp {
     palette_input: TextBuffer,
     palette_selected: usize,
 
+    /// Loaded on first use, in the background. Kept while spell check is
+    /// off, so turning it back on is instant.
+    spell: Option<SpellChecker>,
+    spell_loading: bool,
+    spell_menu: Option<SpellMenu>,
+
     status_notice: Option<(String, Instant)>,
 }
 
@@ -449,8 +535,12 @@ impl EditApp {
             palette_open: false,
             palette_input: TextBuffer::new(),
             palette_selected: 0,
+            spell: None,
+            spell_loading: false,
+            spell_menu: None,
             status_notice: None,
         };
+        app.load_spell_checker(cx);
 
         for path in initial_paths {
             let path = normalize_path(&path);
@@ -568,6 +658,7 @@ impl EditApp {
     }
 
     fn after_editor_edit(&mut self, cx: &mut Context<Self>) {
+        self.spell_menu = None;
         self.doc.editor.reanalyze();
         self.sync_fm_buffers_from_doc(None);
         if self.find_open {
@@ -862,6 +953,7 @@ impl EditApp {
     fn on_active_doc_changed(&mut self, cx: &mut Context<Self>) {
         self.active_input = ActiveInput::Editor;
         self.dragging_editor = false;
+        self.spell_menu = None;
         self.sync_fm_buffers_from_doc(None);
         if self.find_open {
             self.recompute_find_matches();
@@ -1528,6 +1620,250 @@ impl EditApp {
         self.set_notice("Zoom: 100%", cx);
     }
 
+    /// The checker, when spell check is on and its dictionary has loaded.
+    fn active_spell(&self) -> Option<&SpellChecker> {
+        self.spell.as_ref().filter(|_| self.config.spell_check)
+    }
+
+    /// Loads the dictionary in the background if spell check is on and it is
+    /// not loaded yet.
+    fn load_spell_checker(&mut self, cx: &mut Context<Self>) {
+        if !self.config.spell_check || self.spell.is_some() || self.spell_loading {
+            return;
+        }
+        self.spell_loading = true;
+        let language = self.config.spell_language.clone();
+        let task = cx.background_spawn(async move { SpellChecker::load(language.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            this.update(cx, |this, cx| {
+                this.spell_loading = false;
+                match loaded {
+                    Ok(checker) => this.spell = Some(checker),
+                    Err(err) => this.set_notice(format!("Spell check is unavailable: {err}"), cx),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    fn toggle_spell_check(&mut self, cx: &mut Context<Self>) {
+        self.config.spell_check = !self.config.spell_check;
+        self.spell_menu = None;
+        self.persist_config();
+        if !self.config.spell_check {
+            self.set_notice("Spell check off", cx);
+        } else if let Some(checker) = &self.spell {
+            let msg = format!("Spell check on · {}", checker.language());
+            self.set_notice(msg, cx);
+        } else {
+            self.set_notice("Spell check on", cx);
+            self.load_spell_checker(cx);
+        }
+    }
+
+    /// Opens the suggestions menu for the misspelled word at `byte`. Returns
+    /// false when there is none there.
+    fn open_spell_menu(
+        &mut self,
+        byte: usize,
+        highlight_first: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(checker) = self.active_spell() else {
+            return false;
+        };
+        let Some(range) = self.doc.editor.misspelling_at(byte, checker) else {
+            return false;
+        };
+        let word = self.doc.editor.buffer.as_str()[range.clone()].to_string();
+        let suggestions = checker.suggest(&word, SPELL_SUGGESTION_LIMIT);
+        let mut menu = SpellMenu::new(self.doc.id, range, word, suggestions);
+        if highlight_first {
+            menu.highlighted = menu_first_selectable(&menu.items);
+        }
+        self.spell_menu = Some(menu);
+        cx.notify();
+        true
+    }
+
+    /// Opens suggestions for the misspelled word at the caret (Ctrl+.).
+    fn spelling_suggestions_at_caret(&mut self, cx: &mut Context<Self>) {
+        if self.active_spell().is_none() {
+            self.spell_unavailable_notice(cx);
+            return;
+        }
+        let cursor = self.doc.editor.buffer.cursor();
+        if !self.open_spell_menu(cursor, true, cx) {
+            self.set_notice("No misspelled word at the caret", cx);
+        }
+    }
+
+    /// Selects the next (or previous) misspelled word and opens its
+    /// suggestions (F7 / Shift+F7).
+    fn jump_to_misspelling(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(checker) = self.active_spell() else {
+            self.spell_unavailable_notice(cx);
+            return;
+        };
+        let buffer = &self.doc.editor.buffer;
+        let from = if forward {
+            buffer.cursor().max(buffer.anchor())
+        } else {
+            buffer.cursor().min(buffer.anchor())
+        };
+        let Some(range) = self.doc.editor.next_misspelling(from, forward, checker) else {
+            self.spell_menu = None;
+            self.set_notice("No misspelled words", cx);
+            return;
+        };
+        let buffer = &mut self.doc.editor.buffer;
+        buffer.move_to(range.start, false);
+        buffer.move_to(range.end, true);
+        self.open_spell_menu(range.start, true, cx);
+    }
+
+    fn spell_unavailable_notice(&mut self, cx: &mut Context<Self>) {
+        let msg = if !self.config.spell_check {
+            "Spell check is off"
+        } else if self.spell_loading {
+            "Spell check is still loading"
+        } else {
+            "Spell check is unavailable: no dictionary is loaded"
+        };
+        self.set_notice(msg, cx);
+    }
+
+    fn choose_spell_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.spell_menu.take() else {
+            return;
+        };
+        cx.notify();
+        let Some(choice) = menu.choice(idx) else {
+            return;
+        };
+        match choice {
+            SpellChoice::Replace(replacement) => {
+                // The menu closes on every edit, but disk reloads and the
+                // like bypass that; never replace text that has changed.
+                let buffer = &self.doc.editor.buffer;
+                if self.doc.id != menu.doc
+                    || buffer.as_str().get(menu.range.clone()) != Some(menu.word.as_str())
+                {
+                    return;
+                }
+                // Keep the caret where it was, shifted past the new word.
+                let range = menu.range;
+                let new_end = range.start + replacement.len();
+                let shift = |ix: usize| {
+                    if ix >= range.end {
+                        ix - range.end + new_end
+                    } else if ix > range.start {
+                        new_end
+                    } else {
+                        ix
+                    }
+                };
+                let cursor = shift(buffer.cursor());
+                let anchor = shift(buffer.anchor());
+                self.doc
+                    .editor
+                    .buffer
+                    .replace_range_undoable(range, &replacement, cursor, anchor);
+                self.after_editor_edit(cx);
+            }
+            SpellChoice::AddToDictionary => {
+                if let Some(checker) = self.spell.as_mut() {
+                    checker.accept(&menu.word);
+                }
+                match save_personal_word(&menu.word) {
+                    Ok(()) => {
+                        self.set_notice(format!("Added “{}” to the dictionary", menu.word), cx)
+                    }
+                    Err(err) => self.set_notice(
+                        format!(
+                            "“{}” is accepted until you quit, but could not be saved: {err}",
+                            menu.word
+                        ),
+                        cx,
+                    ),
+                }
+            }
+            SpellChoice::Ignore => {
+                if let Some(checker) = self.spell.as_mut() {
+                    checker.accept(&menu.word);
+                }
+                self.set_notice(format!("Ignoring “{}” until you quit", menu.word), cx);
+            }
+        }
+    }
+
+    fn on_editor_right_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.active_input = ActiveInput::Editor;
+        let idx = self.doc.editor.byte_index_for_point(event.position);
+        if !self.open_spell_menu(idx, false, cx) && self.spell_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_spell_menu(
+        &self,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.spell_menu.as_ref().filter(|m| m.doc == self.doc.id)?;
+        let weak_select = cx.entity().downgrade();
+        let weak_highlight = cx.entity().downgrade();
+        let panel = fl_menu(
+            "spell-menu",
+            &menu.items,
+            menu.highlighted,
+            theme,
+            move |idx, _window, cx| {
+                let _ = weak_select.update(cx, |this, cx| this.choose_spell_item(*idx, cx));
+            },
+            move |idx, _window, cx| {
+                let _ = weak_highlight.update(cx, |this, cx| {
+                    if let Some(menu) = this.spell_menu.as_mut() {
+                        menu.highlighted = *idx;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .into_any_element();
+
+        // An invisible layer that closes the menu on any click or scroll
+        // outside it. Right-clicks pass through, so right-clicking another
+        // misspelled word opens its menu straight away.
+        Some(
+            div()
+                .id("spell-menu-layer")
+                .absolute()
+                .inset_0()
+                .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.spell_menu = None;
+                    if event.button != MouseButton::Right {
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                }))
+                .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                    this.spell_menu = None;
+                    cx.notify();
+                }))
+                .child(self.doc.editor.popup_at(menu.range.start, panel))
+                .into_any_element(),
+        )
+    }
+
     fn toggle_task_at_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
         if let Some(line) = self.doc.editor.doc.lines.get(line_idx)
             && let Some(edit) =
@@ -1657,6 +1993,10 @@ impl EditApp {
             PaletteAction::Heading1 => self.apply_heading(1, cx),
             PaletteAction::Heading2 => self.apply_heading(2, cx),
             PaletteAction::Heading3 => self.apply_heading(3, cx),
+            PaletteAction::ToggleSpellCheck => self.toggle_spell_check(cx),
+            PaletteAction::SpellingSuggestions => self.spelling_suggestions_at_caret(cx),
+            PaletteAction::NextMisspelling => self.jump_to_misspelling(true, cx),
+            PaletteAction::PreviousMisspelling => self.jump_to_misspelling(false, cx),
             PaletteAction::ToggleTask => {
                 let cursor = self.doc.editor.buffer.cursor();
                 if let Some(edit) = toggle_checkbox(self.doc.editor.buffer.as_str(), cursor) {
@@ -1723,6 +2063,46 @@ impl EditApp {
                 _ => {}
             }
             return;
+        }
+
+        // The spelling menu takes navigation keys; any other key closes it and
+        // then does what it normally does.
+        if let Some(menu) = self.spell_menu.as_mut() {
+            let step = match key {
+                "up" => Some(-1),
+                "down" => Some(1),
+                "tab" => Some(if shift { -1 } else { 1 }),
+                _ => None,
+            };
+            if let Some(delta) = step {
+                cx.stop_propagation();
+                menu.highlighted = menu_step(&menu.items, menu.highlighted, delta);
+                cx.notify();
+                return;
+            }
+            match key {
+                "enter" => {
+                    cx.stop_propagation();
+                    match menu.highlighted {
+                        Some(idx) => self.choose_spell_item(idx, cx),
+                        None => {
+                            self.spell_menu = None;
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    self.spell_menu = None;
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    self.spell_menu = None;
+                    cx.notify();
+                }
+            }
         }
 
         // Global shortcuts
@@ -1910,8 +2290,18 @@ impl EditApp {
                     self.run_palette_action(PaletteAction::ToggleTask, cx);
                     return;
                 }
+                "." if self.active_input == ActiveInput::Editor => {
+                    self.spelling_suggestions_at_caret(cx);
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        if key == "f7" && !ctrl && self.active_input == ActiveInput::Editor {
+            cx.stop_propagation();
+            self.jump_to_misspelling(!shift, cx);
+            return;
         }
 
         // Find input
@@ -3069,11 +3459,15 @@ impl EditApp {
         };
 
         let right_text = format!(
-            "{}Ln {ln}, Col {col}   ·   {} words   ·   {} chars   ·   ~{} min   ·   {}%",
+            "{}{}Ln {ln}, Col {col}   ·   {} words   ·   {} chars   ·   ~{} min   ·   {}%",
             if let Some(ref site) = self.doc.hugo_site {
                 format!("HUGO: {}   ·   ", site.name)
             } else {
                 String::new()
+            },
+            match self.active_spell() {
+                Some(checker) => format!("{}   ·   ", checker.language()),
+                None => String::new(),
             },
             st.words,
             st.chars,
@@ -3683,7 +4077,9 @@ impl EditApp {
                             .text_color(if selected { theme.ink } else { theme.mute })
                             .child(entry.label),
                     )
-                    .child(fl_kbd(entry.shortcut, theme)),
+                    .when(!entry.shortcut.is_empty(), |d| {
+                        d.child(fl_kbd(entry.shortcut, theme))
+                    }),
             );
         }
 
@@ -3918,6 +4314,7 @@ impl Render for EditApp {
             matches_slice,
             active_match,
             self.doc.frontmatter_collapsed,
+            self.active_spell(),
             on_toggle_task,
             on_toggle_frontmatter,
         );
@@ -3930,6 +4327,7 @@ impl Render for EditApp {
                 MouseButton::Middle,
                 cx.listener(Self::on_editor_middle_down),
             )
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_editor_right_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             // Row, not column: the prose width is then the main axis, so Taffy
             // clamps it to `max_w` *before* measuring the height. In a column,
@@ -4025,6 +4423,7 @@ impl Render for EditApp {
             .child(self.render_top_bar(&theme, window, cx))
             .child(main_row)
             .child(self.render_status_bar(&theme))
+            .when_some(self.render_spell_menu(&theme, cx), |d, menu| d.child(menu))
             .when(self.palette_open, |d| {
                 d.child(self.render_palette(&theme, cx))
             })

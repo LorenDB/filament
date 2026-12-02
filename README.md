@@ -14,6 +14,7 @@ A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI
   - **Command Palette** (`Ctrl+K`) and inline **Find** bar (`Ctrl+F`) with live match highlighting
   - Smart Enter (continues lists, numbered items, task lists, and blockquotes; exits on empty item), `Tab`/`Shift+Tab` indentation, clickable task checkboxes (`Ctrl+Enter` or gutter box), and formatting shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+E`, `Ctrl+Shift+X`, `Ctrl+L`, `Ctrl+1`–`4`)
   - Drag-and-drop `.md` files or folders onto the window (several at once)
+- **Spell checking**: misspelled prose gets a wavy underline; code, link targets, URLs, HTML, shortcodes, frontmatter, acronyms, and identifiers are left alone. Right-click a word (or press `Ctrl+.` at the caret) for suggestions, **Add to dictionary**, or **Ignore**; `F7` / `Shift+F7` jump to the next / previous misspelling. Uses the system's Hunspell dictionaries (`/usr/share/hunspell`, `DICPATH`, or the Flatpak runtime's) for your locale; set `spell_language = "en_GB"` in `~/.config/filamentedit/config.toml` to choose another, or toggle it off from the Command Palette. Added words are kept in `~/.config/filamentedit/dictionary.txt`.
 
 ## Running
 
@@ -28,7 +29,7 @@ cargo run -p filament-edit -- path/to/notes-dir/ path/to/blog/ path/to/other.md
 
 ## Workspace
 
-- `crates/md-core` — UI-free Markdown syntax analyzer, outline extractor, statistics, search, smart editing transforms, and config persistence.
+- `crates/md-core` — UI-free Markdown syntax analyzer, outline extractor, statistics, search, smart editing transforms, spell checking, and config persistence.
 - `crates/filament-ui` — Filament GPUI design system (`FilamentTheme`, `fl_*` widgets, `TextBuffer`, `BrailleField`, bundled Geist fonts).
 - `crates/filament-edit` — Desktop GPUI application and per-line live-rendered Markdown editor.
 

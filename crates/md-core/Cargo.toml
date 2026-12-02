@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+spellbook = "0.4.2"
 toml.workspace = true
