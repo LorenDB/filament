@@ -14,6 +14,7 @@ A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI
   - **Command Palette** (`Ctrl+K`) and inline **Find** bar (`Ctrl+F`) with live match highlighting
   - Smart Enter (continues lists, numbered items, task lists, and blockquotes; exits on empty item), `Tab`/`Shift+Tab` indentation, clickable task checkboxes (`Ctrl+Enter` or gutter box), and formatting shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+E`, `Ctrl+Shift+X`, `Ctrl+L`, `Ctrl+1`–`4`)
   - Mouse editing that works like other editors: drag selected text to move it (hold `Ctrl` to copy, `Esc` to cancel), double- or triple-click and drag to select by words or lines, and drag past the top or bottom to scroll. Right-click for Undo, Redo, Cut, Copy, Paste, Delete, and Select All
+  - Touchscreens: tap to place the caret (double- or triple-tap selects a word or line), drag or flick to scroll, long-press for the editing menu, and (on Wayland) drag the title bar to move the window
   - Middle-click paste: anything you select, with the mouse or the keyboard, becomes the primary selection, and a middle click pastes it in the editor, Find, the Command Palette, or a frontmatter field
   - `Page Up`/`Page Down` move by a screenful; `Home`/`End` stop at the edge of a wrapped row first, then at the edge of the whole line
   - Drag-and-drop `.md` files or folders onto the window (several at once)

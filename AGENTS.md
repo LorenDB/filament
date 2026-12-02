@@ -42,6 +42,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 - Prefer `FilamentTheme` tokens and `fl_*` helpers over hardcoded styling; both light and dark themes must work. When two apps need the same widget, move it into `filament-ui` rather than copying it (the title bar's `fl_window_maximize_glyph` is an example).
 - Each app's `AppShell` paints `BrailleField` as a sibling of the app view. Nesting it inside would re-render the whole app on every animation tick — preserve this split.
 - Text editing lives in `filament-ui`'s `TextBuffer`, so improvements made for Edit's editor reach Mail's text fields and composer too.
+- Touchscreens are handled in `patches/gpui` (`platform/linux/touch.rs`; Android has its own): apps see a tap as a left click, a drag as pixel `ScrollWheelEvent`s with momentum, and a long press as a right click. Mark client-drawn title bars with `.window_control_area(WindowControlArea::Drag)` so a touch drag there moves the window on Wayland.
 
 ### Filament Mail
 

@@ -4,6 +4,8 @@ mod keyboard;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod touch;
 #[cfg(feature = "wayland")]
 mod wayland;
 #[cfg(feature = "x11")]

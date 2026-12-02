@@ -27,8 +27,8 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, Output, Pixels,
-    PlatformDisplay, PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, MouseMoveEvent, Output,
+    Pixels, PlatformDisplay, PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions,
     ResizeEdge, Size, Tiling, WaylandClientStatePtr, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowParams, px, size,
 };
@@ -73,6 +73,7 @@ pub(crate) struct Callbacks {
     should_close: Option<Box<dyn FnMut() -> bool>>,
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
+    hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
 }
 
 struct RawWindow {
@@ -419,7 +420,12 @@ impl WaylandWindowStatePtr {
             state.last_hidden_draw = Some(now);
         }
         state.surface.frame(&state.globals.qh, state.surface.id());
+        let client = state.client.clone();
         drop(state);
+
+        // Filament patch: a touch fling scrolls a step each frame, just before
+        // the frame is drawn.
+        client.touch_frame(self);
 
         let mut cb = self.callbacks.borrow_mut();
         if let Some(fun) = cb.request_frame.as_mut() {
@@ -862,6 +868,27 @@ impl WaylandWindowStatePtr {
     pub fn primary_output_scale(&self) -> i32 {
         self.state.borrow_mut().primary_output_scale()
     }
+
+    /// Filament patch: whether a touch at `position` is on a window-drag area
+    /// (`WindowControlArea::Drag`, such as a client-drawn title bar), so that
+    /// dragging it should move the window. GPUI hit-tests where the pointer
+    /// is, so this moves the pointer there first.
+    pub fn is_window_drag_area(&self, position: Point<Pixels>, modifiers: Modifiers) -> bool {
+        if self.state.borrow().decorations != WindowDecorations::Client {
+            return false;
+        }
+        self.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }));
+        let Some(mut hit_test) = self.callbacks.borrow_mut().hit_test_window_control.take() else {
+            return false;
+        };
+        let area = hit_test();
+        self.callbacks.borrow_mut().hit_test_window_control = Some(hit_test);
+        area == Some(WindowControlArea::Drag)
+    }
 }
 
 fn extract_states<'a, S: TryFrom<u32> + 'a>(states: &'a [u8]) -> impl Iterator<Item = S> + 'a
@@ -1112,7 +1139,8 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+        self.0.callbacks.borrow_mut().hit_test_window_control = Some(callback);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
@@ -1161,12 +1189,20 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
+        // Filament patch: a tap is a click, not the start of a drag; touch
+        // drags hand themselves to the compositor (`is_window_drag_area`).
+        if state.client.dispatching_touch() {
+            return;
+        }
         let serial = state.client.get_serial(SerialKind::MousePress);
         state.toplevel._move(&state.globals.seat, serial);
     }
 
     fn start_window_resize(&self, edge: crate::ResizeEdge) {
         let state = self.borrow();
+        if state.client.dispatching_touch() {
+            return;
+        }
         state.toplevel.resize(
             &state.globals.seat,
             state.client.get_serial(SerialKind::MousePress),

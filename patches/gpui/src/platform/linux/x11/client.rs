@@ -4,6 +4,7 @@ use ashpd::WindowIdentifier;
 use calloop::{
     EventLoop, LoopHandle, RegistrationToken,
     generic::{FdWrapper, Generic},
+    timer::{TimeoutAction, Timer},
 };
 use collections::HashMap;
 use core::str;
@@ -56,6 +57,7 @@ use crate::platform::{
         log_cursor_icon_warning, open_uri_internal,
         platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
         reveal_path_internal,
+        touch::{TouchGestures, TouchMotion},
         xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
     },
 };
@@ -211,11 +213,26 @@ pub struct X11ClientState {
     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    /// Filament patch: whether the server has XInput 2.2 touch events.
+    touch_supported: bool,
+    touch: TouchState,
 
     pub(crate) common: LinuxCommon,
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
     pub(crate) xdnd_state: Xdnd,
+}
+
+/// Filament patch: touchscreen input, recognized as gestures (`linux/touch.rs`).
+struct TouchState {
+    gestures: TouchGestures,
+    /// The window the current or last touch went down on; a fling scrolls it.
+    window: Option<xproto::Window>,
+    /// Counts touches, so a long-press timer can tell it is still current.
+    generation: u64,
+    /// Set while dispatching a gesture's mouse events, so a synthesized click
+    /// can't start a window move or resize (see `X11Window::start_window_move`).
+    dispatching: bool,
 }
 
 #[derive(Clone)]
@@ -224,6 +241,16 @@ pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
 impl X11ClientStatePtr {
     fn get_client(&self) -> Option<X11Client> {
         self.0.upgrade().map(X11Client)
+    }
+
+    /// Filament patch: whether the events being dispatched came from a touch
+    /// gesture rather than a pointer.
+    pub fn dispatching_touch(&self) -> bool {
+        self.0.upgrade().is_some_and(|state| {
+            state
+                .try_borrow()
+                .is_ok_and(|state| state.touch.dispatching)
+        })
     }
 
     pub fn drop_window(&self, x_window: u32) {
@@ -244,6 +271,10 @@ impl X11ClientStatePtr {
         }
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
+        }
+        if state.touch.window == Some(x_window) {
+            state.touch.window = None;
+            state.touch.gestures.cancel();
         }
         state.cursor_styles.remove(&x_window);
 
@@ -332,16 +363,17 @@ impl X11Client {
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
 
-        // Announce to X server that XInput up to 2.1 is supported. To increase this to 2.2 and
-        // beyond, support for touch events would need to be added.
+        // Announce to X server that XInput up to 2.2 is supported. Filament patch:
+        // 2.2 adds touch events, which become gestures (`linux/touch.rs`).
         let xinput_version = get_reply(
             || "XInput XiQueryVersion failed",
-            xcb_connection.xinput_xi_query_version(2, 1),
+            xcb_connection.xinput_xi_query_version(2, 2),
         )?;
         assert!(
             xinput_version.major_version >= 2,
             "XInput version >= 2 required."
         );
+        let touch_supported = xinput_version.major_version > 2 || xinput_version.minor_version >= 2;
 
         let pointer_device_states =
             current_pointer_device_states(&xcb_connection, &BTreeMap::new()).unwrap_or_default();
@@ -491,6 +523,13 @@ impl X11Client {
             client_side_decorations_supported,
             x_root_index,
             _resource_database: resource_database,
+            touch_supported,
+            touch: TouchState {
+                gestures: TouchGestures::new(),
+                window: None,
+                generation: 0,
+                dispatching: false,
+            },
             atoms,
             windows: HashMap::default(),
             mouse_focused_window: None,
@@ -724,6 +763,83 @@ impl X11Client {
             }
             state.ximc = Some(ximc);
         }
+    }
+
+    /// Commits or cancels IME composition before a click, as a click moves the
+    /// caret out from under it.
+    fn end_composition(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        if state.composing && state.ximc.is_some() {
+            drop(state);
+            self.reset_ime();
+            window.handle_ime_unmark();
+        } else if let Some(text) = state.pre_edit_text.take() {
+            if let Some(compose_state) = state.compose_state.as_mut() {
+                compose_state.reset();
+            }
+            drop(state);
+            window.handle_ime_commit(text);
+        }
+    }
+
+    /// Filament patch: dispatches the mouse and scroll events a touch gesture
+    /// turned into.
+    fn dispatch_touch(&self, window: &X11WindowStatePtr, inputs: Vec<PlatformInput>) {
+        if inputs.is_empty() {
+            return;
+        }
+        if inputs
+            .iter()
+            .any(|input| matches!(input, PlatformInput::MouseDown(_)))
+        {
+            self.end_composition(window);
+        }
+        self.0.borrow_mut().touch.dispatching = true;
+        for input in inputs {
+            window.handle_input(input);
+        }
+        self.0.borrow_mut().touch.dispatching = false;
+    }
+
+    /// Filament patch: wakes up when the current touch would become a long press.
+    fn schedule_long_press(&self) {
+        let state = self.0.borrow();
+        let Some(deadline) = state.touch.gestures.long_press_deadline() else {
+            return;
+        };
+        let generation = state.touch.generation;
+        state
+            .loop_handle
+            .insert_source(Timer::from_deadline(deadline), move |_, _, client| {
+                let mut state = client.0.borrow_mut();
+                if state.touch.generation != generation {
+                    return TimeoutAction::Drop;
+                }
+                let now = Instant::now();
+                match state.touch.gestures.long_press_deadline() {
+                    None => return TimeoutAction::Drop,
+                    Some(deadline) if now < deadline => {
+                        return TimeoutAction::ToInstant(deadline);
+                    }
+                    Some(_) => {}
+                }
+                let inputs = state.touch.gestures.long_press(now);
+                let window = state.touch.window;
+                drop(state);
+                if let Some(window) = window.and_then(|window| client.get_window(window)) {
+                    client.dispatch_touch(&window, inputs);
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    fn touch_position(&self, event_x: xinput::Fp1616, event_y: xinput::Fp1616) -> Point<Pixels> {
+        let scale_factor = self.0.borrow().scale_factor;
+        point(
+            px(event_x as f32 / u16::MAX as f32 / scale_factor),
+            px(event_y as f32 / u16::MAX as f32 / scale_factor),
+        )
     }
 
     fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
@@ -1085,19 +1201,9 @@ impl X11Client {
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
 
-                if state.composing && state.ximc.is_some() {
-                    drop(state);
-                    self.reset_ime();
-                    window.handle_ime_unmark();
-                    state = self.0.borrow_mut();
-                } else if let Some(text) = state.pre_edit_text.take() {
-                    if let Some(compose_state) = state.compose_state.as_mut() {
-                        compose_state.reset();
-                    }
-                    drop(state);
-                    window.handle_ime_commit(text);
-                    state = self.0.borrow_mut();
-                }
+                drop(state);
+                self.end_composition(&window);
+                state = self.0.borrow_mut();
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_elapsed = state.last_click.elapsed();
@@ -1258,6 +1364,59 @@ impl X11Client {
                 if let Some(mut pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     reset_pointer_device_scroll_positions(pointer);
                 }
+            }
+            // Filament patch: touchscreens. Touches become gestures
+            // (`linux/touch.rs`), which become mouse and scroll events.
+            Event::XinputTouchBegin(event) => {
+                self.get_window(event.event)?;
+                let position = self.touch_position(event.event_x, event.event_y);
+                let mut state = self.0.borrow_mut();
+                let modifiers = modifiers_from_xinput_info(event.mods);
+                if state.touch.gestures.down(
+                    event.detail,
+                    position,
+                    event.time,
+                    modifiers,
+                    Instant::now(),
+                ) {
+                    state.touch.window = Some(event.event);
+                    state.touch.generation += 1;
+                    drop(state);
+                    self.schedule_long_press();
+                }
+            }
+            Event::XinputTouchUpdate(event) => {
+                let window = self.get_window(event.event)?;
+                let position = self.touch_position(event.event_x, event.event_y);
+                let mut state = self.0.borrow_mut();
+                if state.touch.window != Some(event.event) {
+                    return Some(());
+                }
+                let inputs = match state
+                    .touch
+                    .gestures
+                    .motion(event.detail, position, event.time)
+                {
+                    TouchMotion::Inputs(inputs) => inputs,
+                    // X11 can't hand a touch to the window manager to move the
+                    // window, so a drag scrolls even on a title bar.
+                    TouchMotion::DragStarted { .. } => state.touch.gestures.begin_pan(),
+                };
+                drop(state);
+                self.dispatch_touch(&window, inputs);
+            }
+            Event::XinputTouchEnd(event) => {
+                let window = self.get_window(event.event)?;
+                let mut state = self.0.borrow_mut();
+                if state.touch.window != Some(event.event) {
+                    return Some(());
+                }
+                let inputs = state
+                    .touch
+                    .gestures
+                    .up(event.detail, event.time, Instant::now());
+                drop(state);
+                self.dispatch_touch(&window, inputs);
             }
             _ => {}
         };
@@ -1465,6 +1624,7 @@ impl LinuxClient for X11Client {
             params,
             &state.xcb_connection,
             state.client_side_decorations_supported,
+            state.touch_supported,
             state.x_root_index,
             x_window,
             &state.atoms,
@@ -1788,11 +1948,21 @@ impl X11ClientState {
                     let xcb_connection = {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
+                        // Filament patch: a touch fling scrolls a step each
+                        // frame, just before the frame is drawn.
+                        let fling = if state.touch.window == Some(x_window)
+                            && state.touch.gestures.is_flinging()
+                        {
+                            state.touch.gestures.fling_frame(Instant::now())
+                        } else {
+                            Vec::new()
+                        };
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let expose_event_received = window.expose_event_received;
                             window.expose_event_received = false;
                             let window = window.window.clone();
                             drop(state);
+                            client.dispatch_touch(&window, fling);
                             window.refresh(RequestFrameOptions {
                                 require_presentation: expose_event_received,
                                 force_render: false,

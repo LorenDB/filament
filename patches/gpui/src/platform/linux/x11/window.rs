@@ -389,6 +389,7 @@ impl X11WindowState {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
+        touch_supported: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -610,22 +611,36 @@ impl X11WindowState {
                 ),
             )?;
 
-            check_reply(
-                || "X11 XiSelectEvents failed.",
-                xcb.xinput_xi_select_events(
-                    x_window,
-                    &[xinput::EventMask {
-                        deviceid: XINPUT_ALL_DEVICE_GROUPS,
-                        mask: vec![
-                            xinput::XIEventMask::MOTION
-                                | xinput::XIEventMask::BUTTON_PRESS
-                                | xinput::XIEventMask::BUTTON_RELEASE
-                                | xinput::XIEventMask::ENTER
-                                | xinput::XIEventMask::LEAVE,
-                        ],
-                    }],
-                ),
-            )?;
+            let pointer_events = xinput::XIEventMask::MOTION
+                | xinput::XIEventMask::BUTTON_PRESS
+                | xinput::XIEventMask::BUTTON_RELEASE
+                | xinput::XIEventMask::ENTER
+                | xinput::XIEventMask::LEAVE;
+            let select_pointer_events = |mask| {
+                check_reply(
+                    || "X11 XiSelectEvents failed.",
+                    xcb.xinput_xi_select_events(
+                        x_window,
+                        &[xinput::EventMask {
+                            deviceid: XINPUT_ALL_DEVICE_GROUPS,
+                            mask: vec![mask],
+                        }],
+                    ),
+                )
+            };
+            // Filament patch: touchscreens (`linux/touch.rs`). Selecting touch
+            // events also stops the server from emulating a mouse for touches,
+            // so if the server refuses them, the mouse emulation is kept.
+            let touch_events = xinput::XIEventMask::TOUCH_BEGIN
+                | xinput::XIEventMask::TOUCH_UPDATE
+                | xinput::XIEventMask::TOUCH_END;
+            if !touch_supported
+                || select_pointer_events(pointer_events | touch_events)
+                    .log_err()
+                    .is_none()
+            {
+                select_pointer_events(pointer_events)?;
+            }
 
             check_reply(
                 || "X11 XiSelectEvents for device changes failed.",
@@ -768,6 +783,7 @@ impl X11Window {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
+        touch_supported: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -784,6 +800,7 @@ impl X11Window {
                 params,
                 xcb,
                 client_side_decorations_supported,
+                touch_supported,
                 x_main_screen_index,
                 x_window,
                 atoms,
@@ -1518,10 +1535,19 @@ impl PlatformWindow for X11Window {
 
     fn start_window_move(&self) {
         const MOVERESIZE_MOVE: u32 = 8;
+        // Filament patch: a tap is a click, not the start of a drag. Moving
+        // here would leave the window manager moving the window with the
+        // mouse until the next click.
+        if self.0.state.borrow().client.dispatching_touch() {
+            return;
+        }
         self.send_moveresize(MOVERESIZE_MOVE).log_err();
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {
+        if self.0.state.borrow().client.dispatching_touch() {
+            return;
+        }
         self.send_moveresize(edge.to_moveresize()).log_err();
     }
 

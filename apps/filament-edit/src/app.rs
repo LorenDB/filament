@@ -19,8 +19,8 @@ use gpui::{
     AnyElement, AnyWindowHandle, Bounds, Context, CursorStyle, Decorations, DispatchPhase, Div,
     Entity, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ResizeEdge, ScrollHandle,
-    SharedString, Size, Task, UTF16Selection, Window, WindowAppearance, WindowBounds, canvas, div,
-    point, prelude::*, px, size,
+    SharedString, Size, Task, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowControlArea, canvas, div, point, prelude::*, px, size,
 };
 use md_core::{
     EditorConfig, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
@@ -3277,13 +3277,15 @@ impl EditApp {
             .flex_row()
             .items_center()
             .when(is_csd, |d| {
-                d.on_mouse_down(MouseButton::Left, |event, window, _| {
-                    if event.click_count == 2 {
-                        window.zoom_window();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
+                // Touch drags on a window-drag area move the window.
+                d.window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
             })
             .child(left_cluster)
             .child(center_title)

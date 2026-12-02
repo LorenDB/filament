@@ -44,8 +44,8 @@ use gpui::{
     DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
     Pixels, Point, Render, ResizeEdge, ScrollHandle, ScrollStrategy, SharedString, Size,
-    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowBounds, canvas, div,
-    point, prelude::*, px, rgb, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowBounds,
+    WindowControlArea, canvas, div, point, prelude::*, px, rgb, uniform_list,
 };
 use futures::StreamExt;
 use mail_core::autoconfig;
@@ -6908,18 +6908,20 @@ impl MailApp {
             .items_center()
             .justify_between()
             .when(is_csd, |bar| {
-                bar.on_mouse_down(MouseButton::Left, |e, window, cx| {
-                    cx.stop_propagation();
-                    if e.click_count >= 2 {
-                        window.zoom_window();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-                .on_mouse_down(MouseButton::Right, |e, window, cx| {
-                    cx.stop_propagation();
-                    window.show_window_menu(e.position);
-                })
+                // Touch drags on a window-drag area move the window.
+                bar.window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |e, window, cx| {
+                        cx.stop_propagation();
+                        if e.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                        cx.stop_propagation();
+                        window.show_window_menu(e.position);
+                    })
             })
             .child(left_cluster)
             .child(right_cluster)
@@ -7228,6 +7230,7 @@ impl MailApp {
                     .flex()
                     .flex_row()
                     .justify_end()
+                    .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, |e, window, cx| {
                         cx.stop_propagation();
                         if e.click_count >= 2 {

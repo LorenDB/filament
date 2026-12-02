@@ -48,6 +48,29 @@ Changes from upstream:
   safe-area/IME inset reporting, and a host callback bridge (`gpui::android_bridge`).
 - `src/window.rs`: skip the 1-second post-input re-present loop on Android as
   well as Linux.
+- `src/platform/linux/touch.rs` (new), `src/platform/linux/{wayland,x11}/{client,window}.rs`:
+  touchscreens. Upstream Wayland never binds `wl_touch`, so touch did nothing,
+  and X11 only got the server's mouse emulation, so a drag selected text. Both
+  backends now feed touches to a gesture recognizer, modeled on the Android one,
+  that emits the mouse and scroll events elements already handle: a tap is a left
+  click where the finger went down (quick taps count as double and triple
+  clicks); a drag is pixel scrolling (`TouchPhase::Started`, `Moved`, then
+  `Ended` on lift) with a fling that is advanced once per frame, before drawing
+  (Wayland frame callback, X11 refresh timer); a 450 ms press is a right click.
+  After every gesture the pointer moves offscreen so no hover sticks. Only the
+  first finger is followed. On Wayland a drag that starts on a
+  `WindowControlArea::Drag` area is handed to the compositor (`xdg_toplevel.move`
+  with the touch-down serial) to move the window; `on_hit_test_window_control`
+  is now stored on Wayland for that. X11 has no way to hand a touch to the
+  window manager, so there it scrolls. Clicks synthesized from touch never start
+  a window move or resize (`dispatching_touch`). X11 now announces XInput 2.2
+  and selects touch events, keeping the mouse emulation if the server refuses.
+  The touch-down serial also counts as `MousePress` (window menu on long press,
+  activation tokens), and `open_uri`/`reveal_path` fall back to the touched
+  window for activation. The IME commit before a click is shared with taps
+  (`end_composition`). The recognizer's unit tests don't run from the workspace;
+  run them by compiling `touch.rs` (via `#[path]`) into a scratch crate that
+  depends on `gpui` and re-exports the types it imports.
 - `src/app.rs`, `src/platform.rs`, `src/platform/linux/{platform,wayland/client,x11/client}.rs`:
   `App::set_quit_when_last_window_closes(false)` keeps the Linux run loop going
   after the last window closes (upstream always stops it), so the app can stay

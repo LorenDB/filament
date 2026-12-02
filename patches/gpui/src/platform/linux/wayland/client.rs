@@ -33,7 +33,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -85,6 +85,7 @@ use crate::{
     platform::linux::{
         LinuxClient, get_xkb_compose_state, is_within_click_distance, open_uri_internal, read_fd,
         reveal_path_internal,
+        touch::{TouchGestures, TouchMotion},
         wayland::{
             clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
             cursor::Cursor,
@@ -200,6 +201,8 @@ pub(crate) struct WaylandClientState {
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    touch: TouchState,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
@@ -240,6 +243,21 @@ pub(crate) struct WaylandClientState {
     pending_activation: Option<PendingActivation>,
     event_loop: Option<EventLoop<'static, WaylandClientStatePtr>>,
     common: LinuxCommon,
+}
+
+/// Filament patch: touchscreen input, recognized as gestures (`linux/touch.rs`).
+struct TouchState {
+    gestures: TouchGestures,
+    /// The window the current or last touch went down on; a fling scrolls it.
+    window: Option<WaylandWindowStatePtr>,
+    /// The serial of the current touch's `down`, for handing it to the
+    /// compositor to move the window.
+    down_serial: u32,
+    /// Counts touches, so a long-press timer can tell it is still current.
+    generation: u64,
+    /// Set while dispatching a gesture's mouse events, so a synthesized click
+    /// can't start a window move or resize (see `WaylandWindow::start_window_move`).
+    dispatching: bool,
 }
 
 pub struct DragState {
@@ -373,6 +391,118 @@ impl WaylandClientStatePtr {
         }
     }
 
+    /// Commits or cancels IME composition before a click, as a click moves the
+    /// caret out from under it.
+    fn end_composition(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = state.keyboard_focused_window.clone() else {
+            return;
+        };
+        if state.composing && state.text_input.is_some() {
+            drop(state);
+            // text_input_v3 don't have something like a reset function
+            self.disable_ime();
+            self.enable_ime();
+            window.handle_ime(ImeInput::UnmarkText);
+        } else if let (Some(text), Some(compose)) =
+            (state.pre_edit_text.take(), state.compose_state.as_mut())
+        {
+            compose.reset();
+            drop(state);
+            window.handle_ime(ImeInput::InsertText(text));
+        }
+    }
+
+    /// Filament patch: dispatches the mouse and scroll events a touch gesture
+    /// turned into.
+    fn dispatch_touch(&self, window: &WaylandWindowStatePtr, inputs: Vec<PlatformInput>) {
+        if inputs.is_empty() {
+            return;
+        }
+        if inputs
+            .iter()
+            .any(|input| matches!(input, PlatformInput::MouseDown(_)))
+        {
+            self.end_composition();
+        }
+        let client = self.get_client();
+        client.borrow_mut().touch.dispatching = true;
+        for input in inputs {
+            window.handle_input(input);
+        }
+        client.borrow_mut().touch.dispatching = false;
+    }
+
+    /// Filament patch: wakes up when the current touch would become a long press.
+    fn schedule_long_press(&self) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let Some(deadline) = state.touch.gestures.long_press_deadline() else {
+            return;
+        };
+        let generation = state.touch.generation;
+        state
+            .loop_handle
+            .insert_source(Timer::from_deadline(deadline), move |_, _, this| {
+                let client = this.get_client();
+                let mut state = client.borrow_mut();
+                if state.touch.generation != generation {
+                    return TimeoutAction::Drop;
+                }
+                let now = Instant::now();
+                match state.touch.gestures.long_press_deadline() {
+                    None => return TimeoutAction::Drop,
+                    Some(deadline) if now < deadline => {
+                        return TimeoutAction::ToInstant(deadline);
+                    }
+                    Some(_) => {}
+                }
+                let inputs = state.touch.gestures.long_press(now);
+                let window = state.touch.window.clone();
+                drop(state);
+                if let Some(window) = window {
+                    this.dispatch_touch(&window, inputs);
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// Filament patch: advances a touch fling on `window`; called once per
+    /// frame, before the frame is drawn, so the fling moves in step with the
+    /// display.
+    pub fn touch_frame(&self, window: &WaylandWindowStatePtr) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let Ok(mut state) = client.try_borrow_mut() else {
+            return;
+        };
+        if !state.touch.gestures.is_flinging()
+            || !state
+                .touch
+                .window
+                .as_ref()
+                .is_some_and(|touched| touched.ptr_eq(window))
+        {
+            return;
+        }
+        let inputs = state.touch.gestures.fling_frame(Instant::now());
+        drop(state);
+        self.dispatch_touch(window, inputs);
+    }
+
+    /// Filament patch: whether the events being dispatched came from a touch
+    /// gesture rather than a pointer.
+    pub fn dispatching_touch(&self) -> bool {
+        self.0.upgrade().is_some_and(|client| {
+            client
+                .try_borrow()
+                .is_ok_and(|state| state.touch.dispatching)
+        })
+    }
+
     pub fn drop_window(&self, surface_id: &ObjectId) {
         let mut client = self.get_client();
         let mut state = client.borrow_mut();
@@ -386,6 +516,15 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.keyboard_focused_window = Some(window);
+        }
+        if state
+            .touch
+            .window
+            .as_ref()
+            .is_some_and(|window| window.ptr_eq(&closed_window))
+        {
+            state.touch.window = None;
+            state.touch.gestures.cancel();
         }
         if state.windows.is_empty() && state.common.quit_when_last_window_closes {
             state.common.signal.stop();
@@ -403,6 +542,9 @@ impl Drop for WaylandClient {
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
+        }
+        if let Some(wl_touch) = &state.wl_touch {
+            wl_touch.release();
         }
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
@@ -560,6 +702,14 @@ impl WaylandClient {
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
+            wl_touch: None,
+            touch: TouchState {
+                gestures: TouchGestures::new(),
+                window: None,
+                down_serial: 0,
+                generation: 0,
+                dispatching: false,
+            },
             cursor_shape_device: None,
             data_device,
             primary_selection,
@@ -747,9 +897,13 @@ impl LinuxClient for WaylandClient {
 
     fn open_uri(&self, uri: &str) {
         let mut state = self.0.borrow_mut();
+        // Filament patch: or the window just tapped, which the pointer may not be over.
         if let (Some(activation), Some(window)) = (
             state.globals.activation.clone(),
-            state.mouse_focused_window.clone(),
+            state
+                .mouse_focused_window
+                .clone()
+                .or_else(|| state.touch.window.clone()),
         ) {
             state.pending_activation = Some(PendingActivation::Uri(uri.to_string()));
             let token = activation.get_activation_token(&state.globals.qh, ());
@@ -765,9 +919,13 @@ impl LinuxClient for WaylandClient {
 
     fn reveal_path(&self, path: PathBuf) {
         let mut state = self.0.borrow_mut();
+        // Filament patch: or the window just tapped, which the pointer may not be over.
         if let (Some(activation), Some(window)) = (
             state.globals.activation.clone(),
-            state.mouse_focused_window.clone(),
+            state
+                .mouse_focused_window
+                .clone()
+                .or_else(|| state.touch.window.clone()),
         ) {
             state.pending_activation = Some(PendingActivation::Path(path));
             let token = activation.get_activation_token(&state.globals.qh, ());
@@ -905,6 +1063,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     }
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
+                    }
+                    if let Some(wl_touch) = state.wl_touch.take() {
+                        wl_touch.release();
                     }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(
@@ -1183,6 +1344,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 }
 
                 state.wl_pointer = Some(pointer);
+            }
+            // Filament patch: touchscreens. Capabilities are re-sent whenever
+            // a device comes or goes, so keep a touch object that still works.
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                if state.wl_touch.is_none() {
+                    state.wl_touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(wl_touch) = state.wl_touch.take() {
+                wl_touch.release();
+                state.touch.gestures.cancel();
             }
         }
     }
@@ -1620,23 +1791,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
-                        if let Some(window) = state.keyboard_focused_window.clone() {
-                            if state.composing && state.text_input.is_some() {
-                                drop(state);
-                                // text_input_v3 don't have something like a reset function
-                                this.disable_ime();
-                                this.enable_ime();
-                                window.handle_ime(ImeInput::UnmarkText);
-                                state = client.borrow_mut();
-                            } else if let (Some(text), Some(compose)) =
-                                (state.pre_edit_text.take(), state.compose_state.as_mut())
-                            {
-                                compose.reset();
-                                drop(state);
-                                window.handle_ime(ImeInput::InsertText(text));
-                                state = client.borrow_mut();
-                            }
-                        }
+                        drop(state);
+                        this.end_composition();
+                        state = client.borrow_mut();
                         let click_elapsed = state.click.last_click.elapsed();
 
                         if click_elapsed < DOUBLE_CLICK_INTERVAL
@@ -1812,6 +1969,96 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         drop(state);
                         window.handle_input(input);
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Filament patch: touchscreens. Touches become gestures (`linux/touch.rs`),
+/// which become the mouse and scroll events GPUI understands.
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => {
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                let position = point(px(x as f32), px(y as f32));
+                let modifiers = state.modifiers;
+                if !state
+                    .touch
+                    .gestures
+                    .down(id as u32, position, time, modifiers, Instant::now())
+                {
+                    return;
+                }
+                // A long press can open the window menu, which needs the
+                // serial of an input that is still held.
+                state.serial_tracker.update(SerialKind::MousePress, serial);
+                state.touch.down_serial = serial;
+                state.touch.window = Some(window);
+                state.touch.generation += 1;
+                drop(state);
+                this.schedule_long_press();
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                let Some(window) = state.touch.window.clone() else {
+                    return;
+                };
+                let position = point(px(x as f32), px(y as f32));
+                let inputs = match state.touch.gestures.motion(id as u32, position, time) {
+                    TouchMotion::Inputs(inputs) => inputs,
+                    TouchMotion::DragStarted { position } => {
+                        let modifiers = state.modifiers;
+                        drop(state);
+                        let moves_window = window.is_window_drag_area(position, modifiers);
+                        state = client.borrow_mut();
+                        if moves_window {
+                            let inputs = state.touch.gestures.hand_off();
+                            window
+                                .toplevel()
+                                ._move(&state.wl_seat, state.touch.down_serial);
+                            inputs
+                        } else {
+                            state.touch.gestures.begin_pan()
+                        }
+                    }
+                };
+                drop(state);
+                this.dispatch_touch(&window, inputs);
+            }
+            wl_touch::Event::Up { time, id, .. } => {
+                let inputs = state.touch.gestures.up(id as u32, time, Instant::now());
+                let window = state.touch.window.clone();
+                drop(state);
+                if let Some(window) = window {
+                    this.dispatch_touch(&window, inputs);
+                }
+            }
+            wl_touch::Event::Cancel => {
+                let inputs = state.touch.gestures.cancel();
+                let window = state.touch.window.clone();
+                drop(state);
+                if let Some(window) = window {
+                    this.dispatch_touch(&window, inputs);
                 }
             }
             _ => {}
