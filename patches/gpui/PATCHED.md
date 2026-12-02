@@ -86,5 +86,15 @@ Changes from upstream:
   the app can open. Both pipes are read to the end before the portal call; if
   the portal fails or returns nothing, the URI list is used as before. Outside a
   sandbox nothing changes. X11 drops still read only `text/uri-list`.
+- `src/platform/linux/wayland/{client,clipboard,serial}.rs`: copying from a
+  click. `write_to_clipboard` and `write_to_primary` passed the serial of the
+  last key press, so a copy made with the mouse or a tap sent a stale serial
+  (0 if no key had been pressed), and KWin cancelled the selection at once
+  once its serial counter had moved far past it. They now pass the serial of
+  the latest key press, click or touch-down (`SerialTracker::latest`, ordered
+  by arrival so a wrapped counter still works). The clipboard's own-selection
+  MIME type (`pid/<pid>`) now adds a random suffix: inside a Flatpak every app
+  has the same small PID, so one sandboxed GPUI app read another's clipboard
+  as its own and pasted its own stale contents instead.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

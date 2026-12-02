@@ -153,7 +153,18 @@ impl Clipboard {
         Self {
             connection,
             loop_handle,
-            self_mime: format!("pid/{}", std::process::id()),
+            // Marks our own selection so a paste reads it without a pipe
+            // round trip. The process ID alone is not unique: every Flatpak
+            // app runs as the same small PID in its own namespace, so two
+            // sandboxed apps took each other's clipboard for their own.
+            self_mime: format!(
+                "pid/{}-{:016x}",
+                std::process::id(),
+                std::hash::BuildHasher::hash_one(
+                    &std::collections::hash_map::RandomState::new(),
+                    std::time::SystemTime::now(),
+                ),
+            ),
 
             contents: None,
             primary_contents: None,
