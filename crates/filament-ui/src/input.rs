@@ -644,6 +644,30 @@ impl TextBuffer {
         p
     }
 
+    /// Where Ctrl+Backspace stops. A single space before the caret goes with
+    /// the word ahead of it, but any wider gap — a run of spaces, a tab,
+    /// indentation, a line break — is deleted on its own, so the text beyond it
+    /// survives the keystroke. A line break takes every blank line behind it
+    /// too, joining the caret's line straight onto the last line with text.
+    fn delete_word_backward_boundary(&self, pos: usize) -> usize {
+        let pos = self.clamp_boundary(pos);
+        let before = &self.text[..pos];
+        if before.ends_with('\n') {
+            return before.trim_end().len();
+        }
+        let trimmed = before.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+        let gap = &before[trimmed.len()..];
+        let word_ahead = trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        if gap.is_empty() || (gap == " " && word_ahead) {
+            self.prev_word_boundary(pos)
+        } else {
+            trimmed.len()
+        }
+    }
+
     fn next_word_boundary(&self, pos: usize) -> usize {
         let len = self.text.len();
         let mut p = pos.min(len);
@@ -1014,7 +1038,7 @@ impl TextBuffer {
             return;
         }
         self.begin_edit(EditKind::Other);
-        let prev = self.prev_word_boundary(self.cursor);
+        let prev = self.delete_word_backward_boundary(self.cursor);
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.anchor = prev;
@@ -1678,6 +1702,49 @@ mod tests {
         assert_eq!(adjusted, 1..3);
         buf.replace_utf16(Some(1..3), "-", false, None);
         assert_eq!(buf.as_str(), "a-b");
+    }
+
+    /// Presses Ctrl+Backspace until the buffer is empty, recording each result.
+    fn word_deletes(text: &str) -> Vec<String> {
+        let mut buf = TextBuffer::from_text(text);
+        buf.move_end(false, true);
+        let mut steps = Vec::new();
+        while !buf.is_empty() {
+            buf.delete_word_backward();
+            steps.push(buf.as_str().to_owned());
+        }
+        steps
+    }
+
+    #[test]
+    fn a_word_delete_takes_one_space_with_the_word_but_stops_at_a_wider_gap() {
+        assert_eq!(word_deletes("hello world"), ["hello ", ""]);
+        assert_eq!(
+            word_deletes("hello   world   "),
+            ["hello   world", "hello   ", "hello", ""]
+        );
+        assert_eq!(word_deletes("a\tb"), ["a\t", "a", ""]);
+    }
+
+    #[test]
+    fn a_word_delete_stops_at_indentation_and_line_breaks() {
+        assert_eq!(
+            word_deletes("foo\n    bar"),
+            ["foo\n    ", "foo\n", "foo", ""]
+        );
+        assert_eq!(word_deletes("foo\n "), ["foo\n", "foo", ""]);
+        assert_eq!(word_deletes("foo\r\nbar"), ["foo\r\n", "foo", ""]);
+    }
+
+    #[test]
+    fn a_word_delete_at_a_line_start_takes_the_blank_lines_behind_it() {
+        assert_eq!(word_deletes("foo\n\n\n"), ["foo", ""]);
+        assert_eq!(word_deletes("foo\r\n\r\nbar"), ["foo\r\n\r\n", "foo", ""]);
+        // Lines holding only stray spaces still read as blank.
+        assert_eq!(
+            word_deletes("foo  \n \n\n    bar"),
+            ["foo  \n \n\n    ", "foo  \n \n\n", "foo", ""]
+        );
     }
 
     #[test]
