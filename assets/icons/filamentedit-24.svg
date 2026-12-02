@@ -1,14 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" version="1.2" baseProfile="tiny">
   <title>Filament Edit</title>
-  <rect x="1" y="1" width="22" height="22" rx="4.5" ry="4.5" fill="#111214" stroke="#2a2c32" stroke-width="1"/>
-  <rect x="5.5" y="4.5" width="13" height="15" fill="#0a0a0b" stroke="#ecebe7" stroke-width="1.25"/>
-  <g stroke="#ff5b37" stroke-width="1.25">
-    <line x1="9" y1="7" x2="8.5" y2="12"/>
-    <line x1="11.5" y1="7" x2="11" y2="12"/>
-    <line x1="7.5" y1="8.7" x2="12.5" y2="8.7"/>
-    <line x1="7.2" y1="10.5" x2="12.2" y2="10.5"/>
-  </g>
-  <line x1="13.5" y1="9.5" x2="16.5" y2="9.5" stroke="#ecebe7" stroke-width="1.5"/>
-  <line x1="7.5" y1="14.5" x2="16.5" y2="14.5" stroke="#ecebe7" stroke-width="1.1"/>
-  <rect x="14.5" y="16" width="1.5" height="2" fill="#ff5b37"/>
+  <!-- 24px drawing on the pixel grid. The full design is filamentedit.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="1" x2="0" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="1" x2="0" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="22" height="22" rx="5" ry="5" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="21" height="21" rx="4.5" ry="4.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Document sheet -->
+  <rect x="6" y="5" width="12" height="14" fill="#0a0a0b"/>
+  <!-- Braille dots, lit near the caret -->
+  <path d="M16 17h1v1h-1z" fill="#ff5b37" fill-opacity="0.5"/>
+  <path d="M14 17h1v1h-1z" fill="#ff5b37" fill-opacity="0.75"/>
+  <!-- Prose lines -->
+  <path d="M7 12h10v1h-10z" fill="#ecebe7" fill-opacity="0.88"/>
+  <path d="M7 14h8v1h-8z" fill="#ecebe7" fill-opacity="0.65"/>
+  <path d="M7 16h4v1h-4z" fill="#ecebe7" fill-opacity="0.45"/>
+  <!-- Heading bar -->
+  <path d="M13 8h4v1h-4z" fill="#ecebe7"/>
+  <!-- Markdown '#' filament, slanted like the full design -->
+  <path d="M8.3 6L9.3 6L8.648 11L7.648 11z M10.3 6L11.3 6L10.648 11L9.648 11z M7.104 7h5v1h-5z M6.843 9h5v1h-5z" fill="#ff5b37"/>
+  <!-- Attention square and caret -->
+  <path d="M16 6h1v1h-1z M12 15h1v3h-1z" fill="#ff5b37"/>
+  <!-- Sheet frame -->
+  <path d="M5 4h14v1h-14z M5 5h1v14h-1z M18 5h1v14h-1z M5 19h14v1h-14z" fill="#ecebe7"/>
 </svg>

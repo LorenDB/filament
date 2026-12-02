@@ -1,12 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" version="1.2" baseProfile="tiny">
   <title>Filament Edit</title>
-  <rect x="0.5" y="0.5" width="15" height="15" rx="3" ry="3" fill="#111214" stroke="#2a2c32" stroke-width="1"/>
-  <rect x="3.5" y="3" width="9" height="10" fill="#0a0a0b" stroke="#ecebe7" stroke-width="1"/>
-  <g stroke="#ff5b37" stroke-width="1.1">
-    <line x1="6" y1="5" x2="5.7" y2="8.8"/>
-    <line x1="8" y1="5" x2="7.7" y2="8.8"/>
-    <line x1="5" y1="6.3" x2="8.8" y2="6.3"/>
-    <line x1="4.8" y1="7.7" x2="8.6" y2="7.7"/>
-  </g>
-  <line x1="5" y1="10.5" x2="11" y2="10.5" stroke="#ecebe7" stroke-width="1"/>
+  <!-- 16px drawing on the pixel grid. The full design is filamentedit.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="1" x2="0" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="1" x2="0" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="14" height="14" rx="3" ry="3" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" ry="2.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Document sheet -->
+  <rect x="4" y="4" width="8" height="8" fill="#0a0a0b"/>
+  <!-- Markdown '#' filament, slanted like the full design -->
+  <path d="M6.3 5L7.3 5L6.648 10L5.648 10z M8.3 5L9.3 5L8.648 10L7.648 10z M5.104 6h5v1h-5z M4.843 8h5v1h-5z" fill="#ff5b37"/>
+  <!-- Sheet frame -->
+  <path d="M3 3h10v1h-10z M3 4h1v8h-1z M12 4h1v8h-1z M3 12h10v1h-10z" fill="#ecebe7"/>
 </svg>
