@@ -1,6 +1,6 @@
 # Filament Edit
 
-A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI, sharing the design language and UX conventions of Filament Mail.
+A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI. It is part of the [Filament](../../README.md) suite and shares its design language and UX conventions with Filament Mail.
 
 ## Highlights
 
@@ -21,6 +21,8 @@ A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI
 
 ## Running
 
+Install the Flatpak, or build from source, as described in the [top-level README](../../README.md#installing). From a checkout:
+
 ```bash
 # Launch with the built-in scratchpad
 cargo run -p filament-edit
@@ -28,16 +30,17 @@ cargo run -p filament-edit
 # Open specific files and/or folders
 cargo run -p filament-edit -- path/to/notes.md
 cargo run -p filament-edit -- path/to/notes-dir/ path/to/blog/ path/to/other.md
+
+# Build and install the Flatpak (see packaging/flatpak/README.md)
+packaging/flatpak/build.sh edit --install
 ```
 
-## Workspace
+## Code
 
 - `crates/md-core` — UI-free Markdown syntax analyzer, outline extractor, statistics, search, smart editing transforms, spell checking, and config persistence.
-- `crates/filament-ui` — Filament GPUI design system (`FilamentTheme`, `fl_*` widgets, `TextBuffer`, `BrailleField`, bundled Geist fonts).
-- `crates/filament-edit` — Desktop GPUI application and per-line live-rendered Markdown editor.
-
-## Tests
+- `apps/filament-edit` — the desktop GPUI application and the per-line, live-rendered Markdown editor.
+- It is built on the shared `crates/filament-ui` design system (`FilamentTheme`, `fl_*` widgets, `TextBuffer`, `BrailleField`, bundled Geist fonts).
 
 ```bash
-cargo test --workspace
+cargo test -p md-core -p filament-edit
 ```
