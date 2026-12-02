@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
-# Compile Filament Mail with the Freedesktop 26.08 SDK and, with --install,
+# Compile one Filament app with the Freedesktop 26.08 SDK and, with --install,
 # install the result for the current user.
+#
+#   packaging/flatpak/build.sh <app> [--install]
+#
+# <app> is mail or edit. The build lands in packaging/flatpak/_build/<app>,
+# where make-repo.sh picks it up.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-install_app=0
-if [[ ${1:-} == --install ]]; then
-  install_app=1
-elif [[ -n ${1:-} ]]; then
-  echo "usage: $0 [--install]" >&2
+
+usage() {
+  echo "usage: $0 mail|edit [--install]" >&2
   exit 2
+}
+
+app=${1:-}
+case $app in
+  mail) app_id=dev.lorendb.FilamentMail ;;
+  edit) app_id=dev.lorendb.FilamentEdit ;;
+  *) usage ;;
+esac
+install_app=0
+if [[ ${2:-} == --install ]]; then
+  install_app=1
+elif [[ -n ${2:-} ]]; then
+  usage
 fi
 
 stamp=$(sha256sum "$root/Cargo.lock" | awk '{print $1}')
@@ -28,6 +44,7 @@ tar -C "$root" \
   --exclude ./target \
   --exclude ./.git \
   --exclude ./.flatpak-builder \
+  --exclude ./android \
   --exclude ./packaging/flatpak/stage \
   --exclude ./packaging/flatpak/_build \
   --exclude ./packaging/flatpak/_site \
@@ -55,7 +72,7 @@ fi
 if [[ $install_app -eq 1 ]]; then
   args+=(--install)
 fi
-args+=("$here/_build" "$here/dev.lorendb.FilamentMail.yml")
+args+=("$here/_build/$app" "$here/$app_id.yml")
 
 if command -v flatpak-builder >/dev/null 2>&1; then
   flatpak-builder "${args[@]}"

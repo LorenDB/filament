@@ -15,8 +15,8 @@
     <color type="primary" scheme_preference="dark">#ff5b37</color>
   </branding>
   <url type="homepage">https://lorendb.dev</url>
-  <url type="vcs-browser">https://github.com/LorenDB/filamentedit</url>
-  <url type="bugtracker">https://github.com/LorenDB/filamentedit/issues</url>
+  <url type="vcs-browser">https://github.com/LorenDB/filament</url>
+  <url type="bugtracker">https://github.com/LorenDB/filament/issues</url>
   <description>
     <p>Filament Edit is a fast, native, keyboard-first Markdown editor for Linux built with GPUI. It renders headings, emphasis, code blocks, quotes, tables, and task lists live while keeping every Markdown syntax character visible and editable in place.</p>
     <p>Features:</p>

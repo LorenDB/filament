@@ -15,8 +15,8 @@
     <color type="primary" scheme_preference="dark">#ff5b37</color>
   </branding>
   <url type="homepage">https://lorendb.dev</url>
-  <url type="vcs-browser">https://github.com/LorenDB/filamentmail</url>
-  <url type="bugtracker">https://github.com/LorenDB/filamentmail/issues</url>
+  <url type="vcs-browser">https://github.com/LorenDB/filament</url>
+  <url type="bugtracker">https://github.com/LorenDB/filament/issues</url>
   <description>
     <p>Filament Mail is a fast, native email client for Linux. It syncs mail over IMAP, sends with SMTP, keeps a local SQLite copy for search, and stores account passwords in the system keyring.</p>
     <p>Features:</p>

@@ -1,14 +1,20 @@
-# Official Flatpak release, compiled inside the Freedesktop 26.08 SDK.
+# Rolling Flatpak builds, compiled inside the Freedesktop 26.08 SDK.
 #
-# Push a tag vX.Y.Z that matches Cargo.toml, or run this workflow by hand.
-# A tag push exports and GPG-signs the OSTree repository, publishes it to
-# GitHub Pages, and attaches dev.lorendb.FilamentMail.flatpakref to the
-# GitHub release. A manual run builds and uploads the .flatpakref as a
-# workflow artifact without publishing.
-name: Release Flatpak
+# Every push to master builds each app, exports the builds into one
+# GPG-signed OSTree repository, and publishes it to GitHub Pages, so
+# `flatpak update` always installs the latest master. If one app fails to
+# build, the others are still published and the failed one keeps its last
+# published build.
+#
+# A tag vX.Y.Z (matching Cargo.toml) does the same and also creates a GitHub
+# release with the .flatpakref files attached. A manual run builds the site
+# and uploads it as a workflow artifact without publishing.
+name: Flatpak
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
   workflow_dispatch:
@@ -18,18 +24,25 @@ permissions:
   pages: write
   id-token: write
 
+# A newer push to the same branch or tag supersedes a run still in progress.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: flatpak-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
-  APP_ID: dev.lorendb.FilamentMail
-  PAGES_URL: https://lorendb.github.io/filamentmail
+  PAGES_URL: https://lorendb.github.io/filament
+  PUBLISH: ${{ github.event_name == 'push' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - mail
+          - edit
     steps:
       - uses: actions/checkout@v4
 
@@ -41,18 +54,6 @@ jobs:
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           if [[ "$tag_version" != "$cargo_version" ]]; then
             echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}" >&2
-            exit 1
-          fi
-
-      - name: Check GPG signing secret is configured
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$FLATPAK_GPG_PRIVATE_KEY" ]]; then
-            echo "FLATPAK_GPG_PRIVATE_KEY repository secret is not set." >&2
-            echo "See packaging/flatpak/README.md for one-time GitHub setup." >&2
             exit 1
           fi
 
@@ -83,12 +84,13 @@ jobs:
             org.freedesktop.Sdk.Extension.llvm23//26.08
 
       - name: Build inside the SDK
-        run: FLATPAK_SYSTEM=1 packaging/flatpak/build.sh
+        run: FLATPAK_SYSTEM=1 packaging/flatpak/build.sh ${{ matrix.app }}
 
       - name: Check the binary links the runtime OpenSSL
+        if: matrix.app == 'mail'
         run: |
           set -euo pipefail
-          needed=$(objdump -p packaging/flatpak/_build/files/bin/filament-mail)
+          needed=$(objdump -p packaging/flatpak/_build/mail/files/bin/filament-mail)
           echo "$needed" | grep -q 'NEEDED.*libssl.so.3'
           echo "$needed" | grep -q 'NEEDED.*libcrypto.so.3'
           if echo "$needed" | grep -q 'libssl.so.60'; then
@@ -96,7 +98,65 @@ jobs:
             exit 1
           fi
 
-      - name: Export OSTree repository and .flatpakref
+      # upload-artifact drops symlinks and file modes, so the build goes up as a tarball.
+      - name: Pack the build
+        run: tar -C packaging/flatpak/_build -cf flatpak-build-${{ matrix.app }}.tar ${{ matrix.app }}
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-build-${{ matrix.app }}
+          path: flatpak-build-${{ matrix.app }}.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  repo:
+    needs: build
+    # Publish whatever built: an app whose build failed keeps its previous build.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check GPG signing secret is configured
+        if: env.PUBLISH == 'true'
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FLATPAK_GPG_PRIVATE_KEY" ]]; then
+            echo "FLATPAK_GPG_PRIVATE_KEY repository secret is not set." >&2
+            echo "See packaging/flatpak/README.md for one-time GitHub setup." >&2
+            exit 1
+          fi
+
+      - name: Install Flatpak and OSTree
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: flatpak-build-*
+          merge-multiple: true
+
+      - name: Unpack the builds
+        run: |
+          set -euo pipefail
+          mkdir -p packaging/flatpak/_build
+          shopt -s nullglob
+          tarballs=(flatpak-build-*.tar)
+          if [[ ${#tarballs[@]} -eq 0 ]]; then
+            echo "no app built successfully" >&2
+            exit 1
+          fi
+          for tarball in "${tarballs[@]}"; do
+            tar -C packaging/flatpak/_build -xf "$tarball"
+          done
+
+      - name: Export OSTree repository and .flatpakref files
         env:
           FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
           FLATPAK_GPG_PASSPHRASE: ${{ secrets.FLATPAK_GPG_PASSPHRASE }}
@@ -135,15 +195,11 @@ jobs:
             fi
           fi
 
-          sync_previous=0
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            sync_previous=1
-          fi
-
           PAGES_URL="$PAGES_URL" \
           GPG_SIGN="$gpg_sign" \
           GPG_HOMEDIR="$gpg_homedir" \
-          SYNC_PREVIOUS="$sync_previous" \
+          SYNC_PREVIOUS=1 \
+          SOURCE_REV="$GITHUB_SHA" \
             packaging/flatpak/make-repo.sh
 
       - name: Upload .flatpakref artifact
@@ -151,20 +207,25 @@ jobs:
         with:
           name: flatpakref
           path: |
-            packaging/flatpak/_site/${{ env.APP_ID }}.flatpakref
-            packaging/flatpak/_site/filamentmail.flatpakrepo
+            packaging/flatpak/_site/*.flatpakref
+            packaging/flatpak/_site/filament.flatpakrepo
           if-no-files-found: error
 
       - name: Upload GitHub Pages artifact
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.PUBLISH == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: packaging/flatpak/_site
 
   deploy-pages:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: repo
+    if: ${{ !cancelled() && needs.repo.result == 'success' && github.event_name == 'push' }}
     runs-on: ubuntu-latest
+    # A master push and a tag push of the same commit run side by side; this
+    # keeps their deployments from overlapping.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -174,8 +235,8 @@ jobs:
         uses: actions/deploy-pages@v4
 
   release:
-    needs: [build, deploy-pages]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: deploy-pages
+    if: ${{ !cancelled() && needs.deploy-pages.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -192,25 +253,28 @@ jobs:
         run: |
           set -euo pipefail
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          asset="release-assets/${APP_ID}.flatpakref"
-          test -f "$asset"
+          shopt -s nullglob
+          assets=(release-assets/*.flatpakref)
+          test ${#assets[@]} -gt 0
           {
-            echo "Official Flatpak release of Filament Mail ${cargo_version}, compiled inside \`org.freedesktop.Sdk//26.08\`."
+            echo "Filament ${cargo_version}, compiled inside \`org.freedesktop.Sdk//26.08\`."
             echo
             echo "### Install"
             echo
-            echo "Download \`${APP_ID}.flatpakref\` below and open it in Software / Discover, or install from the terminal:"
+            echo "Download an app's \`.flatpakref\` below and open it in Software / Discover, or install from the terminal:"
             echo
             echo '```bash'
-            echo "flatpak install --user https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${APP_ID}.flatpakref"
+            for asset in "${assets[@]}"; do
+              echo "flatpak install --user https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/$(basename "$asset")"
+            done
             echo '```'
             echo
-            echo "Once installed, \`flatpak update\` will pull future releases automatically from \`${PAGES_URL}/repo/\`."
-          } > /tmp/filament-release-notes.md
+            echo "Installed apps follow the rolling builds from \`${PAGES_URL}/repo/\`: \`flatpak update\` pulls the latest master, not only tagged releases."
+          } > "$RUNNER_TEMP/release-notes.md"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$asset" \
-              --title "Filament Mail ${cargo_version}" \
-              --notes-file /tmp/filament-release-notes.md
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "Filament ${cargo_version}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
