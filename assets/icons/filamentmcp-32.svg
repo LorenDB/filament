@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" version="1.2" baseProfile="tiny">
+  <title>Filament MCP</title>
+  <!-- 32px drawing on the pixel grid. The full design is filamentmcp.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="1" x2="0" y2="31" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="1" x2="0" y2="31" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="30" height="30" rx="6" ry="6" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="29" height="29" rx="5.5" ry="5.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Crop-mark corner brackets -->
+  <path d="M4 5h3v1h-3z M25 5h3v1h-3z M4 6h1v2h-1z M27 6h1v2h-1z M4 24h1v2h-1z M27 24h1v2h-1z M4 26h3v1h-3z M25 26h3v1h-3z" fill="#62666e"/>
+  <!-- Cable -->
+  <path d="M15 24h2v4h-2z" fill="#ecebe7"/>
+  <!-- Plug body -->
+  <rect x="10" y="14" width="12" height="9" fill="#0a0a0b"/>
+  <!-- Braille dots, lit under the attention square -->
+  <path d="M12 19h1v1h-1z M19 19h1v1h-1z M12 21h1v1h-1z M19 21h1v1h-1z" fill="#ecebe7" fill-opacity="0.2"/>
+  <path d="M14 21h1v1h-1z M17 21h1v1h-1z" fill="#ff5b37" fill-opacity="0.45"/>
+  <path d="M14 19h1v1h-1z M17 19h1v1h-1z" fill="#ff5b37" fill-opacity="0.7"/>
+  <!-- Filament glow -->
+  <path d="M12.5 5V13 M19.5 5V13" fill="none" stroke="#ff5b37" stroke-opacity="0.16" stroke-width="3" stroke-linecap="butt"/>
+  <!-- Filament prongs -->
+  <path d="M12 5h1v8h-1z M19 5h1v8h-1z" fill="#ff5b37"/>
+  <!-- Attention square -->
+  <path d="M15 16h2v2h-2z" fill="#ff5b37"/>
+  <!-- Plug frame -->
+  <path d="M9 13h14v1h-14z M9 14h1v9h-1z M22 14h1v9h-1z M9 23h14v1h-14z" fill="#ecebe7"/>
+</svg>

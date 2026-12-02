@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" version="1.2" baseProfile="tiny">
+  <title>Filament MCP</title>
+  <!-- 24px drawing on the pixel grid. The full design is filamentmcp.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="1" x2="0" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="1" x2="0" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="22" height="22" rx="5" ry="5" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="21" height="21" rx="4.5" ry="4.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Cable -->
+  <path d="M11 18h2v3h-2z" fill="#ecebe7"/>
+  <!-- Plug body -->
+  <rect x="7" y="11" width="10" height="6" fill="#0a0a0b"/>
+  <!-- Braille dots, lit under the attention square -->
+  <path d="M8 15h1v1h-1z M15 15h1v1h-1z" fill="#ecebe7" fill-opacity="0.2"/>
+  <path d="M10 15h1v1h-1z M13 15h1v1h-1z" fill="#ff5b37" fill-opacity="0.7"/>
+  <!-- Filament prongs -->
+  <path d="M9 4h1v6h-1z M14 4h1v6h-1z" fill="#ff5b37"/>
+  <!-- Attention square -->
+  <path d="M11 12h2v2h-2z" fill="#ff5b37"/>
+  <!-- Plug frame -->
+  <path d="M6 10h12v1h-12z M6 11h1v6h-1z M17 11h1v6h-1z M6 17h12v1h-12z" fill="#ecebe7"/>
+</svg>

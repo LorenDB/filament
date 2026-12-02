@@ -4,17 +4,18 @@ Filament is a suite of keyboard-first Linux apps (Rust 1.98+, edition 2024) buil
 
 - **Filament Mail** — an email client. It speaks IMAP/SMTP, caches mail in SQLite, and renders HTML natively with Blitz — there is no WebKit/Chromium. It also builds for Android.
 - **Filament Edit** — a Markdown editor that styles Markdown live while keeping every syntax character visible and editable.
+- **Filament MCP** — a settings window plus read-only MCP servers that let AI agents use Mail's cache and the Markdown documents shared from Edit, with a switch per app.
 
 The shipped target is Linux (Wayland/X11, Vulkan). The apps share one `Cargo.lock`, the `filament-ui` design system, the patched crates in `patches/`, and one Flatpak repository.
 
 ## Workspace
 
-- `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` (undo, IME marked text, word/line selection, text moves), `MarkdownEditor` (the live Markdown editor in `markdown_editor.rs`, used by Edit and Mail's composer), menus, scrollbars, the Braille field, bundled fonts. No app logic.
+- `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` (undo, IME marked text, word/line selection, text moves), `MarkdownEditor` (the live Markdown editor in `markdown_editor.rs`, used by Edit and Mail's composer), menus, scrollbars, the Braille field, the client-side window chrome (`window.rs`: title-bar buttons, resize handles), bundled fonts. No app logic.
 - `crates/mail-core` — Mail's UI-free protocol and storage layer: IMAP/SMTP, OAuth, MIME parsing, SQLite cache, sync state, bug-report bundles. Most of Mail's tests live here.
-- `crates/md-core` — the UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, Edit's config, and `email_html` (the HTML Mail sends for a Markdown message).
+- `crates/md-core` — the UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, folder scanning (`files.rs`, shared by Edit's sidebar and Filament MCP), Edit's config, and `email_html` (the HTML Mail sends for a Markdown message).
 - `apps/filament-mail` — Mail's desktop binary and Android library. `app.rs` holds most app state and rendering; `app/{composer,shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
 - `apps/filament-edit` — Edit's binary. `app.rs` holds app state and rendering; `document.rs` tracks each open document against the file on disk; `workspace.rs` scans folders; `watcher.rs` reports file changes.
-- `apps/filament-mcp` — read-only MCP server over Mail's cache. It never migrates or writes.
+- `apps/filament-mcp` — Filament MCP's binary: with no arguments the settings window (`ui.rs`), with `serve <app>` that app's stdio MCP server (`server.rs`). `apps.rs` lists the apps; `mail.rs` and `edit.rs` are their tools; `locate.rs` finds each app's data on the host or in its Flatpak; `config.rs` is the settings file.
 
 Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic. `filament-ui` changes reach every app: build the whole workspace (`cargo build --workspace`), not just the app you are working on.
 
@@ -22,7 +23,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 
 - `cargo run --release -p filament-mail -- --demo` — sample inbox; no account or network needed. Use this for Mail UI work.
 - `cargo run -p filament-edit -- [files or folders]` — `--demo` opens a sample document instead.
-- `cargo build --release -p filament-mcp` — then run `target/release/filament-mcp --offline ...` (flags in `apps/filament-mail/README.md`).
+- `cargo run -p filament-mcp` — the settings window; `-- serve mail|edit` runs a server on stdio (`--help` lists `serve mail`'s `--db`, `--config`, `--reports-dir`, `--offline`).
 - Native build dependencies and distro package lists are in `README.md`.
 - Dev builds intentionally optimize all dependencies (and `filament-ui`) at `opt-level = 3`; keep those profile overrides. First/clean builds are slow, so avoid `cargo clean`.
 
@@ -33,7 +34,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 - `cargo test -p filament-mail html_view::bench -- --ignored --nocapture` — HTML renderer benchmark.
 - `cargo clippy --workspace --all-targets` passes with pre-existing warnings; don't chase unrelated ones.
 - There is no test/lint CI, only the Flatpak workflow.
-- Formatting: `filament-ui`, `md-core`, and `filament-edit` are rustfmt-clean; keep them that way (`cargo fmt -p filament-ui -p md-core -p filament-edit`). `mail-core`, `filament-mail`, and `filament-mcp` are not, and `cargo fmt` would reformat much of them; there, format only code you touch.
+- Formatting: `filament-ui`, `md-core`, `filament-edit`, and `filament-mcp` are rustfmt-clean; keep them that way (`cargo fmt -p filament-ui -p md-core -p filament-edit -p filament-mcp`). `mail-core` and `filament-mail` are not, and `cargo fmt` would reformat much of them; there, format only code you touch.
 
 ## Architecture notes
 
@@ -57,12 +58,20 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 - Edit's config and personal dictionary live in `~/.config/filamentedit/` (`md-core/src/config.rs`). Spell checking uses the system's Hunspell dictionaries.
 - `watcher.rs` watches folders non-recursively, including each open file's parent folder, so saves that write a temporary file and rename it over the original are still seen.
 
+### Filament MCP
+
+- Each app is its own MCP server (`filament-mcp serve <app>`, named `filament-<app>`) implementing `server::Provider`. Every tool is read-only; Mail's tools carry the privacy rule in their descriptions and the server instructions, which are sent at `initialize` even while the app is off.
+- The settings window writes `$XDG_CONFIG_HOME/filamentmcp/config.toml` atomically. Running servers re-read it (by mtime, size, and inode) before every request and once a second, and send `notifications/tools/list_changed` when an app's tools change, so a switch takes effect without restarting the client. Unparsable settings turn every app off.
+- Other apps' data may come from a host install or a Flatpak (`~/.var/app/<id>`); `locate.rs` picks the one used last, and inside the Flatpak reads the host's folders through `HOST_XDG_*`. A Flatpak sees Mail's data folder read-only, so `MailDb::open_read_only` falls back to SQLite's `immutable=1` when there is no `-wal` file to read.
+- Edit's tools only reach documents in the shared folders (scanned like Edit's sidebar, with `md_core::files`) and Edit's recent files.
+- Adding an app: follow the checklist at the top of `apps.rs`, then give the Flatpak read access to its data in `dev.lorendb.FilamentMCP.yml`.
+
 ## Data and storage (Filament Mail)
 
 - SQLite schema is versioned with `PRAGMA user_version` and `MIGRATIONS` in `mail-core/src/storage.rs`. Append a new migration; never edit an applied one. Add a migration test when changing the schema.
-- `MailDb::open_read_only` (used by `filament-mcp` and bug reports) refuses a cache whose schema is not exactly this build's version. After a schema bump, open the app once to migrate before using the MCP server.
+- `MailDb::open_read_only` (used by `filament-mcp` and bug reports) refuses a cache whose schema is not exactly this build's version. After a schema bump, open the app once to migrate before using the MCP server. It never writes, so it also opens a cache in a read-only folder.
 - Passwords and OAuth tokens live in the OS keyring (`mail-core/src/secrets.rs`); never write them to config or SQLite.
-- App IDs (`dev.lorendb.FilamentMail`, `dev.lorendb.FilamentEdit`) and config/data directory names (`filamentmail`, `filamentedit`) are what existing installs use; don't rename them.
+- App IDs (`dev.lorendb.FilamentMail`, `dev.lorendb.FilamentEdit`, `dev.lorendb.FilamentMCP`) and config/data directory names (`filamentmail`, `filamentedit`, `filamentmcp`) are what existing installs use; don't rename them.
 
 ## Patched dependencies
 
@@ -72,7 +81,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 ## Packaging and release
 
 - Releases are rolling: every push to `master` builds every app's Flatpak and publishes them to the repository on GitHub Pages, which installed apps update from. Don't push work that isn't ready to ship.
-- Flatpak builds run inside the Freedesktop 26.08 SDK (`packaging/flatpak/build.sh mail|edit`); a host `cargo` binary will not run in the sandbox. The SDK ships Rust 1.98, so don't require newer compiler features for shipped builds.
+- Flatpak builds run inside the Freedesktop 26.08 SDK (`packaging/flatpak/build.sh mail|edit|mcp`); a host `cargo` binary will not run in the sandbox. The SDK ships Rust 1.98, so don't require newer compiler features for shipped builds.
 - After changing `Cargo.lock`, run `packaging/flatpak/update-cargo-sources.sh` and commit `cargo-sources.json` and `cargo-sources.stamp`.
 - App icons: `assets/icons/<app>.svg` is the hand-drawn full design. The 16–48px drawings beside it are generated by `packaging/icons/generate.py` (`--check` verifies them, `--preview FILE` writes a zoomed HTML preview); change the designs there, not the SVGs. See `packaging/icons/README.md`.
 - An occasional release tag `vX.Y.Z` must match the root `Cargo.toml` version; `.github/workflows/flatpak.yml` then also attaches each app's `.flatpakref` to a GitHub release. Adding an app to the Flatpak repository is described in `packaging/flatpak/README.md`.

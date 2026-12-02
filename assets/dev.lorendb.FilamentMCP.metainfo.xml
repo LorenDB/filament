@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Loren Burkholder -->
+<component type="desktop-application">
+  <id>dev.lorendb.FilamentMCP</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Filament MCP</name>
+  <summary>Choose what AI agents can use in your Filament apps</summary>
+  <developer id="dev.lorendb">
+    <name>Loren Burkholder</name>
+  </developer>
+  <launchable type="desktop-id">dev.lorendb.FilamentMCP.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#c23211</color>
+    <color type="primary" scheme_preference="dark">#ff5b37</color>
+  </branding>
+  <url type="homepage">https://lorendb.dev</url>
+  <url type="vcs-browser">https://github.com/LorenDB/filament</url>
+  <url type="bugtracker">https://github.com/LorenDB/filament/issues</url>
+  <description>
+    <p>Filament MCP lets AI agents such as Claude Code use the Filament apps through the Model Context Protocol. Each app is its own MCP server, with its own switch and settings. Every tool only reads: an agent cannot change your mail or your documents.</p>
+    <ul>
+      <li>Filament Mail: search the cached mail, read messages and conversations, and export a message's files for a bug report, with an option to fetch the original source from the mail server</li>
+      <li>Filament Edit: list, read, and search the Markdown documents in the folders you share and Edit's recent files, outline them, and check their spelling</li>
+      <li>Turning an app off takes effect at once, even for agents that are already connected</li>
+      <li>The settings window shows each app's status and the exact command or JSON to register its server with a client</li>
+    </ul>
+  </description>
+  <releases>
+    <release version="0.2.0" date="2026-12-02">
+      <description>
+        <p>First release of Filament MCP.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+  <requires>
+    <display_length compare="ge">640</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>

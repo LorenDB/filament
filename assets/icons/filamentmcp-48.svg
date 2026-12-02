@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" version="1.2" baseProfile="tiny">
+  <title>Filament MCP</title>
+  <!-- 48px drawing on the pixel grid. The full design is filamentmcp.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="2" x2="0" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="2" x2="0" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="44" height="44" rx="9" ry="9" fill="url(#tile)"/>
+  <rect x="2.5" y="2.5" width="43" height="43" rx="8.5" ry="8.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Crop-mark corner brackets -->
+  <path d="M6 8h4v1h-4z M38 8h4v1h-4z M6 9h1v3h-1z M41 9h1v3h-1z M6 36h1v3h-1z M41 36h1v3h-1z M6 39h4v1h-4z M38 39h4v1h-4z" fill="#62666e"/>
+  <!-- Cable -->
+  <path d="M23 35h2v6h-2z" fill="#ecebe7"/>
+  <!-- Plug body -->
+  <rect x="15" y="21" width="18" height="13" fill="#0a0a0b"/>
+  <!-- Braille dots, lit under the attention square -->
+  <path d="M17 30h1v1h-1z M30 30h1v1h-1z M17 32h1v1h-1z M19 32h1v1h-1z M28 32h1v1h-1z M30 32h1v1h-1z" fill="#ecebe7" fill-opacity="0.2"/>
+  <path d="M19 30h1v1h-1z M28 30h1v1h-1z M21 32h1v1h-1z M26 32h1v1h-1z" fill="#ff5b37" fill-opacity="0.45"/>
+  <path d="M21 30h1v1h-1z M26 30h1v1h-1z" fill="#ff5b37" fill-opacity="0.7"/>
+  <!-- Filament glow -->
+  <path d="M18.5 8V20 M29.5 8V20" fill="none" stroke="#ff5b37" stroke-opacity="0.22" stroke-width="3" stroke-linecap="butt"/>
+  <!-- Filament prongs -->
+  <path d="M18 8h1v12h-1z M29 8h1v12h-1z" fill="#ff5b37"/>
+  <!-- Attention square -->
+  <path d="M22 23h4v4h-4z" fill="#ff5b37"/>
+  <!-- Plug frame -->
+  <path d="M14 20h20v1h-20z M14 21h1v13h-1z M33 21h1v13h-1z M14 34h20v1h-20z" fill="#ecebe7"/>
+</svg>

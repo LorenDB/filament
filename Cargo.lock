@@ -2198,8 +2198,15 @@ name = "filament-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "filament-ui",
+ "gpui",
  "mail-core",
+ "md-core",
+ "rfd",
+ "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

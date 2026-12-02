@@ -1,0 +1,70 @@
+# Builds Filament MCP inside org.freedesktop.Sdk//26.08 so the binary links
+# the runtime's libraries (libssl.so.3, libxcb, libxkbcommon), not the host's.
+#
+# MCP clients start the servers with `flatpak run dev.lorendb.FilamentMCP
+# serve <app>`; the settings window shows that command.
+id: dev.lorendb.FilamentMCP
+default-branch: stable
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+command: filament-mcp
+separate-locales: false
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm23
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # GPUI draws with Vulkan.
+  - --device=dri
+  # Filament Mail's cache and settings, read-only, from a host install or
+  # the Mail Flatpak. Flatpak hides other apps' ~/.var/app folders unless
+  # they are named.
+  - --filesystem=xdg-data/filamentmail:ro
+  - --filesystem=xdg-config/filamentmail:ro
+  - --filesystem=~/.var/app/dev.lorendb.FilamentMail:ro
+  # Fetching a message's original source from the mail server: IMAP, and the
+  # account's password or OAuth token from Secret Service.
+  - --share=network
+  - --talk-name=org.freedesktop.secrets
+  # Filament Edit's settings and recent files, and the folders shared with
+  # agents, read-only. Filament MCP never writes documents.
+  - --filesystem=xdg-config/filamentedit:ro
+  - --filesystem=~/.var/app/dev.lorendb.FilamentEdit:ro
+  - --filesystem=home:ro
+build-options:
+  no-debuginfo: true
+  strip: true
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm23/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm23/lib
+  env:
+    CARGO_HOME: /run/build/filamentmcp/cargo
+    CARGO_NET_OFFLINE: "true"
+    LIBCLANG_PATH: /usr/lib/sdk/llvm23/lib
+    OPENSSL_NO_VENDOR: "1"
+modules:
+  - name: filamentmcp
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
+      - cargo --offline build --release --locked -p filament-mcp
+      - strip --strip-unneeded target/release/filament-mcp
+      - install -Dm755 target/release/filament-mcp ${FLATPAK_DEST}/bin/filament-mcp
+      - install -Dm644 assets/dev.lorendb.FilamentMCP.desktop ${FLATPAK_DEST}/share/applications/dev.lorendb.FilamentMCP.desktop
+      - install -Dm644 assets/dev.lorendb.FilamentMCP.metainfo.xml ${FLATPAK_DEST}/share/metainfo/dev.lorendb.FilamentMCP.metainfo.xml
+      - install -Dm644 assets/icons/filamentmcp.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/dev.lorendb.FilamentMCP.svg
+      - install -Dm644 assets/icons/filamentmcp-16.svg ${FLATPAK_DEST}/share/icons/hicolor/16x16/apps/dev.lorendb.FilamentMCP.svg
+      - install -Dm644 assets/icons/filamentmcp-22.svg ${FLATPAK_DEST}/share/icons/hicolor/22x22/apps/dev.lorendb.FilamentMCP.svg
+      - install -Dm644 assets/icons/filamentmcp-24.svg ${FLATPAK_DEST}/share/icons/hicolor/24x24/apps/dev.lorendb.FilamentMCP.svg
+      - install -Dm644 assets/icons/filamentmcp-32.svg ${FLATPAK_DEST}/share/icons/hicolor/32x32/apps/dev.lorendb.FilamentMCP.svg
+      - install -Dm644 assets/icons/filamentmcp-48.svg ${FLATPAK_DEST}/share/icons/hicolor/48x48/apps/dev.lorendb.FilamentMCP.svg
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/LICENSE
+      - install -Dm644 patches/xattr/LICENSE-MIT ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-MIT
+      - install -Dm644 patches/xattr/LICENSE-APACHE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-APACHE
+      - install -Dm644 assets/fonts/OFL.txt ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/geist-font/OFL.txt
+    sources:
+      - type: dir
+        path: stage
+      - cargo-sources.json

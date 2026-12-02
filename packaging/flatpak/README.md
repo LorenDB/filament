@@ -6,6 +6,7 @@ Each Filament app is built inside the Freedesktop 26.08 SDK so its binary links 
 |---|---|---|
 | Filament Mail | `mail` | `dev.lorendb.FilamentMail.yml` |
 | Filament Edit | `edit` | `dev.lorendb.FilamentEdit.yml` |
+| Filament MCP | `mcp` | `dev.lorendb.FilamentMCP.yml` |
 
 ## One-time local build setup
 
@@ -31,6 +32,9 @@ flatpak run dev.lorendb.FilamentMail
 
 packaging/flatpak/build.sh edit --install
 flatpak run dev.lorendb.FilamentEdit
+
+packaging/flatpak/build.sh mcp --install
+flatpak run dev.lorendb.FilamentMCP
 ```
 
 `build.sh` copies the source into `packaging/flatpak/stage` (gitignored) without `target/`, `.git`, or `android/`, then runs `flatpak-builder` into `packaging/flatpak/_build/<app>`. There is no network during the build. Dependencies come from `cargo-sources.json`, which covers the whole workspace's `Cargo.lock`, so every app shares it.

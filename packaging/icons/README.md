@@ -13,7 +13,7 @@ The preview page shows every drawing zoomed with nearest-neighbour scaling, then
 ## Files
 
 - `pixelgrid.py`: the shared tile and rim, colours, pixel shapes (`hline`, `box`, `staircase`, `crops`, …), the `Canvas` that turns pixel sets into SVG, and the preview page.
-- `mail.py`, `edit.py`: one module per app, each with `NAME`, `TITLE`, a `DESIGNS` table keyed by size, and `draw(size, design)`.
+- `mail.py`, `edit.py`, `mcp.py`: one module per app, each with `NAME`, `TITLE`, a `DESIGNS` table keyed by size, and `draw(size, design)`.
 - `generate.py`: lists the apps in `APPS` and writes the files.
 
 To add an app, write a module like `edit.py`, add it to `APPS`, and install its SVGs into `share/icons/hicolor/<size>x<size>/apps/` from its Flatpak manifest, as the existing manifests do.

@@ -43,6 +43,7 @@ jobs:
         app:
           - mail
           - edit
+          - mcp
     steps:
       - uses: actions/checkout@v4
 
@@ -87,10 +88,10 @@ jobs:
         run: FLATPAK_SYSTEM=1 packaging/flatpak/build.sh ${{ matrix.app }}
 
       - name: Check the binary links the runtime OpenSSL
-        if: matrix.app == 'mail'
+        if: matrix.app == 'mail' || matrix.app == 'mcp'
         run: |
           set -euo pipefail
-          needed=$(objdump -p packaging/flatpak/_build/mail/files/bin/filament-mail)
+          needed=$(objdump -p packaging/flatpak/_build/${{ matrix.app }}/files/bin/filament-${{ matrix.app }})
           echo "$needed" | grep -q 'NEEDED.*libssl.so.3'
           echo "$needed" | grep -q 'NEEDED.*libcrypto.so.3'
           if echo "$needed" | grep -q 'libssl.so.60'; then

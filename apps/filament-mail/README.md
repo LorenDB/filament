@@ -145,13 +145,13 @@ If a message renders poorly or threads incorrectly, right-click it in the readin
 
 Exports contain the email itself, never passwords or tokens. If the server is unreachable, the cached data is still exported.
 
-### Read-Only MCP Server (`filament-mcp`)
+### Read-Only MCP Server
 
-The workspace also includes `filament-mcp`, a read-only [Model Context Protocol](https://modelcontextprotocol.io) server (stdio) over the local SQLite cache for debugging message parsing and rendering issues with an agent:
+[Filament MCP](../filament-mcp/README.md) gives agents read-only [Model Context Protocol](https://modelcontextprotocol.io) access to the local cache, for debugging message parsing and rendering issues with an agent. Turn Mail on in its settings window and register the server it shows, for example:
 
 ```bash
 cargo build --release -p filament-mcp
-claude mcp add filament-mail -- "$PWD/target/release/filament-mcp"
+claude mcp add --scope user filament-mail -- "$PWD/target/release/filament-mcp" serve mail
 ```
 
-It opens the database read-only, never runs migrations, and exposes no write actions (no sending, moving, deleting, or flagging). Pass `--offline` to prevent IMAP source fetches (`EXAMINE` + `BODY.PEEK[]`), or `--db`, `--config`, and `--reports-dir` to override paths.
+It opens the database read-only, never runs migrations, and exposes no write actions (no sending, moving, deleting, or flagging). Turn off *Fetch from the mail server* in the settings window, or pass `--offline`, to prevent IMAP source fetches (`EXAMINE` + `BODY.PEEK[]`); `--db`, `--config`, and `--reports-dir` override paths. A server registered before Filament MCP existed ran `filament-mcp` with no arguments; register it again with `serve mail`.

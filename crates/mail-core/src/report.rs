@@ -985,6 +985,31 @@ mod tests {
         assert!(!t.dir.join("missing.db").exists());
     }
 
+    /// Filament Mail's Flatpak data is mounted read-only into Filament MCP's
+    /// sandbox. Once the app has closed the cache, SQLite cannot create the
+    /// `-shm` file there, so the read-only open falls back to immutable.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_open_reads_a_closed_cache_in_a_read_only_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("ro dir #1?");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mail.db");
+        {
+            let mut db = MailDb::open(&path).unwrap();
+            insert_msg(&mut db, "acc", "INBOX", 1, false, false);
+        }
+        assert!(!dir.join("mail.db-wal").exists(), "closing the cache removes its WAL");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let opened = MailDb::open_read_only(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ro = opened.unwrap();
+        assert_eq!(ro.find_messages(&MessageQuery::default()).unwrap().len(), 1);
+        assert!(ro.conn.execute("DELETE FROM messages", []).is_err());
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn read_only_open_rejects_other_schema_versions() {
         let t = temp_db();

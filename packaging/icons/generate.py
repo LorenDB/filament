@@ -17,9 +17,10 @@ sys.dont_write_bytecode = True  # keep __pycache__ out of the source tree
 
 import edit
 import mail
+import mcp
 from pixelgrid import preview_html
 
-APPS = [mail, edit]
+APPS = [mail, edit, mcp]
 ICONS = pathlib.Path(__file__).resolve().parents[2] / "assets" / "icons"
 
 

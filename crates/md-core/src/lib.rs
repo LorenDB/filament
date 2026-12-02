@@ -1,5 +1,6 @@
 pub mod config;
 pub mod editing;
+pub mod files;
 pub mod frontmatter;
 pub mod html;
 pub mod hugo;

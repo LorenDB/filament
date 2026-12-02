@@ -1,78 +1,139 @@
-//! `filament-mcp`: a read-only Model Context Protocol server over Filament
-//! Mail's local cache, so an agent can look at the messages a bug report is
-//! about.
+//! Filament MCP: lets AI agents use the Filament apps through the Model
+//! Context Protocol, one switch per app.
 //!
-//! It speaks MCP over stdio (one JSON-RPC 2.0 message per line) and offers
-//! tools only. It opens the database read-only for each call: it never runs
-//! migrations, and SQLite refuses every write. Nothing here sends, moves,
-//! deletes or flags mail. `get_message_source` and `export_message` log in
-//! to IMAP with the account's keyring secret, open the mailbox with EXAMINE
-//! and fetch with `BODY.PEEK[]`, so the message stays unread. `--offline`
-//! turns that off.
+//! Started without arguments it opens the settings window. `serve <app>`
+//! runs that app's MCP server on stdio, for an MCP client to start. The
+//! servers honor the window's settings while they run.
 
+mod apps;
+mod config;
+mod edit;
+mod locate;
+mod mail;
 mod server;
+mod shell;
+mod tools;
+mod ui;
 
-use server::Server;
-use std::io::{BufRead, Write};
+use apps::{AppKind, Options};
+use config::McpConfig;
+use gpui::{
+    App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions, prelude::*, px, size,
+};
+use shell::AppShell;
 use std::path::PathBuf;
+use ui::{DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, McpApp};
+
+const APP_ID: &str = "dev.lorendb.FilamentMCP";
 
 const HELP: &str = "\
-filament-mcp: read-only MCP server (stdio) over Filament Mail's local cache
+filament-mcp: lets AI agents use the Filament apps over MCP
 
-Usage: filament-mcp [options]
+Usage:
+  filament-mcp                       Open the settings window
+  filament-mcp serve <app> [options] Run <app>'s MCP server on stdin and stdout
+                                     (apps: mail, edit)
+  filament-mcp -h | --help
+  filament-mcp -V | --version
 
-Options:
-  --db PATH           Mail cache to read (default: $XDG_DATA_HOME/filamentmail/mail.db)
-  --config PATH       Account config (default: $XDG_CONFIG_HOME/filamentmail/config.toml)
+Each app is a separate server. It offers its tools while the app is turned
+on in the settings window, and picks up changes there as it runs.
+
+Options for `serve mail` (all read-only):
+  --db PATH           Mail cache to read (default: the cache of the Filament
+                      Mail install used last, on the host or as a Flatpak)
+  --config PATH       Account config (default: that install's config.toml)
   --reports-dir PATH  Where export_message writes bundles
                       (default: $XDG_STATE_HOME/filamentmail/reports)
-  --offline           Never contact a mail server: no get_message_source, and
-                      export_message writes the cached data only
-  -h, --help          Show this help
-  -V, --version       Show the version
+  --offline           Never contact a mail server, whatever the settings say
 
-Register it with Claude Code:
-  claude mcp add filament-mail -- /path/to/filament-mcp
+Settings: $XDG_CONFIG_HOME/filamentmcp/config.toml
+
+Register a server with Claude Code:
+  claude mcp add --scope user filament-mail -- /path/to/filament-mcp serve mail
 ";
 
-fn main() -> anyhow::Result<()> {
-    let mut server = Server::from_env();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        let mut path = |name: &str| -> anyhow::Result<PathBuf> {
-            args.next()
-                .map(PathBuf::from)
-                .ok_or_else(|| anyhow::anyhow!("{name} needs a path"))
-        };
-        match arg.as_str() {
-            "--db" => server.db_path = path("--db")?,
-            "--config" => server.config_path = path("--config")?,
-            "--reports-dir" => server.reports_dir = path("--reports-dir")?,
-            "--offline" => server.network = false,
-            "-h" | "--help" => {
-                print!("{HELP}");
-                return Ok(());
-            }
-            "-V" | "--version" => {
-                println!("filament-mcp {}", mail_core::report::APP_VERSION);
-                return Ok(());
-            }
-            other => anyhow::bail!("unknown option {other:?}; see --help"),
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        None => {
+            open_window();
+            Ok(())
         }
+        Some("serve") => serve(&args[1..]),
+        Some("-h" | "--help") => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Some("-V" | "--version") => {
+            println!("filament-mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(other) => Err(anyhow::anyhow!("unknown argument {other:?}; see --help")),
+    };
+    if let Err(err) = result {
+        eprintln!("filament-mcp: {err:#}");
+        std::process::exit(2);
     }
+}
 
-    let stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(reply) = server.handle_line(&line) {
-            serde_json::to_writer(&mut stdout, &reply)?;
-            stdout.write_all(b"\n")?;
-            stdout.flush()?;
+fn serve(args: &[String]) -> anyhow::Result<()> {
+    let names = AppKind::ALL.map(AppKind::id).join(", ");
+    let (name, rest) = args
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("serve needs an app: {names}"))?;
+    let app = AppKind::from_id(name)
+        .ok_or_else(|| anyhow::anyhow!("unknown app {name:?}; Filament MCP serves {names}"))?;
+    let mut options = Options::default();
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        let mut path = |flag: &str| -> anyhow::Result<PathBuf> {
+            rest.next()
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("{flag} needs a path"))
+        };
+        match (app, arg.as_str()) {
+            (AppKind::Mail, "--db") => options.mail.db = Some(path("--db")?),
+            (AppKind::Mail, "--config") => options.mail.config = Some(path("--config")?),
+            (AppKind::Mail, "--reports-dir") => {
+                options.mail.reports_dir = Some(path("--reports-dir")?)
+            }
+            (AppKind::Mail, "--offline") => options.mail.offline = true,
+            (_, other) => anyhow::bail!("`serve {name}` has no option {other:?}; see --help"),
         }
     }
-    Ok(())
+    server::run_stdio(server::Server::new(app, options, McpConfig::path()))
+}
+
+fn open_window() {
+    Application::new().run(|cx: &mut App| {
+        let _ = filament_ui::register_bundled_fonts(cx);
+        let app = cx.new(McpApp::new);
+        let bounds = Bounds::centered(
+            None,
+            size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1)),
+            cx,
+        );
+        let _ = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Filament MCP".into()),
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                focus: true,
+                app_id: Some(APP_ID.into()),
+                ..Default::default()
+            },
+            |window, cx| {
+                app.update(cx, |app, cx| app.attach_window(window, cx));
+                cx.new(|cx| AppShell::new(app, cx))
+            },
+        );
+        cx.activate(true);
+    });
 }

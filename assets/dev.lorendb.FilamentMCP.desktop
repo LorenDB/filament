@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Filament MCP
+GenericName=AI Agent Access
+Comment=Choose what AI agents can use in your Filament apps
+Exec=filament-mcp
+Icon=dev.lorendb.FilamentMCP
+Terminal=false
+Categories=Utility;
+Keywords=mcp;model context protocol;ai;agent;assistant;claude;mail;markdown;
+StartupNotify=true
+StartupWMClass=dev.lorendb.FilamentMCP

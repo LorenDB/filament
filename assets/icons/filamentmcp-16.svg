@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" version="1.2" baseProfile="tiny">
+  <title>Filament MCP</title>
+  <!-- 16px drawing on the pixel grid. The full design is filamentmcp.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="1" x2="0" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="1" x2="0" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="14" height="14" rx="3" ry="3" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" ry="2.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Cable -->
+  <path d="M7 12h2v2h-2z" fill="#ecebe7"/>
+  <!-- Plug body -->
+  <rect x="5" y="7" width="6" height="4" fill="#0a0a0b"/>
+  <!-- Filament prongs -->
+  <path d="M6 3h1v3h-1z M9 3h1v3h-1z" fill="#ff5b37"/>
+  <!-- Attention square -->
+  <path d="M7 8h2v2h-2z" fill="#ff5b37"/>
+  <!-- Plug frame -->
+  <path d="M4 6h8v1h-8z M4 7h1v4h-1z M11 7h1v4h-1z M4 11h8v1h-8z" fill="#ecebe7"/>
+</svg>

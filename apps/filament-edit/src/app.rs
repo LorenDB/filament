@@ -10,18 +10,19 @@ use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, DRAG_TICK,
     DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT,
     MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit, StatusKind, TextBuffer,
-    ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent, fl_button,
-    fl_button_with_icon, fl_chip, fl_icon, fl_icon_button, fl_icon_button_untipped, fl_kbd,
-    fl_menu, fl_panel, fl_status_square, fl_tooltip, fl_window_maximize_glyph, fl_yscroll_overlay,
-    menu_first_selectable, menu_step,
+    ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent,
+    csd_edge_insets, fl_button, fl_button_with_icon, fl_chip, fl_icon, fl_icon_button,
+    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square, fl_tooltip,
+    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay, menu_first_selectable,
+    menu_step,
 };
 use futures::StreamExt;
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, Context, CursorStyle, Decorations, DispatchPhase, Div,
     Entity, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ResizeEdge, ScrollHandle,
-    SharedString, Size, Task, UTF16Selection, Window, WindowAppearance, WindowBounds,
-    WindowControlArea, canvas, div, point, prelude::*, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Task, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowControlArea,
+    canvas, div, prelude::*, px, size,
 };
 use md_core::{
     EditorConfig, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
@@ -34,50 +35,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 440.0);
-const RESIZE_INSET: f32 = 8.0;
-
 /// The current local time as Hugo writes it: RFC 3339 to the second with the
 /// UTC offset, e.g. `2026-12-02T09:30:00-05:00`.
 fn hugo_now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
-pub fn csd_edge_insets(
-    decorations: Decorations,
-    maximized: bool,
-) -> (Pixels, Pixels, Pixels, Pixels) {
-    let zero = px(0.0);
-    if maximized {
-        return (zero, zero, zero, zero);
-    }
-    match decorations {
-        Decorations::Server => (zero, zero, zero, zero),
-        Decorations::Client { tiling } => {
-            let inset = px(RESIZE_INSET);
-            let edge = |tiled: bool| if tiled { zero } else { inset };
-            (
-                edge(tiling.left),
-                edge(tiling.top),
-                edge(tiling.right),
-                edge(tiling.bottom),
-            )
-        }
-    }
-}
-
-pub fn app_frame_bounds(
-    viewport: Size<Pixels>,
-    decorations: Decorations,
-    maximized: bool,
-) -> Bounds<Pixels> {
-    let (left, top, right, bottom) = csd_edge_insets(decorations, maximized);
-    Bounds::from_corners(
-        point(left, top),
-        point(
-            (viewport.width - right).max(left),
-            (viewport.height - bottom).max(top),
-        ),
-    )
 }
 
 pub fn initial_window_bounds(config: &EditorConfig, cx: &gpui::App) -> WindowBounds {
@@ -2955,52 +2916,15 @@ impl EditApp {
             );
 
         if is_csd {
-            right_cluster = right_cluster
-                .child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(theme.line))
-                .child(
-                    div()
-                        .id("win-min")
-                        .w(px(36.0))
-                        .h(theme.sp(44.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme.mute)
-                        .hover(|s| s.bg(theme.hover).text_color(theme.ink))
-                        .cursor_pointer()
-                        .on_click(|_, window, _| window.minimize_window())
-                        .child(div().w(px(10.0)).h(px(1.5)).bg(theme.mute)),
-                )
-                .child(
-                    div()
-                        .id("win-max")
-                        .w(px(36.0))
-                        .h(theme.sp(44.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme.hover))
-                        .cursor_pointer()
-                        .on_click(|_, window, _| window.zoom_window())
-                        .child(fl_window_maximize_glyph(is_maximized, theme.mute)),
-                )
-                .child(
-                    div()
-                        .id("win-close")
-                        .w(px(40.0))
-                        .h(theme.sp(44.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme.danger_fill))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.window_close_allowed(cx) {
-                                window.remove_window();
-                            }
-                        }))
-                        .child(fl_icon(Icon::Close, 13.0, theme.mute)),
-                );
+            right_cluster = right_cluster.child(fl_window_controls(
+                theme,
+                is_maximized,
+                cx.listener(|this, _, window, cx| {
+                    if this.window_close_allowed(cx) {
+                        window.remove_window();
+                    }
+                }),
+            ));
         }
 
         div()
@@ -4722,129 +4646,8 @@ impl Render for EditApp {
             )
             .child(self.render_drag_tracker(cx));
 
-        // Client-side window resize border inset (0 on maximized/tiled edges)
-        if is_csd && has_any_inset {
-            let resize_handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
-                div().id(id).cursor(cursor).on_mouse_down(
-                    MouseButton::Left,
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        window.start_window_resize(edge);
-                    },
-                )
-            };
-
-            let mut wrapper = div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .pl(inset_l)
-                .pt(inset_t)
-                .pr(inset_r)
-                .pb(inset_b)
-                .relative()
-                .child(app_frame);
-
-            if inset_t > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle("rz-n", ResizeEdge::Top, CursorStyle::ResizeUpDown)
-                        .absolute()
-                        .top_0()
-                        .left(inset_l)
-                        .right(inset_r)
-                        .h(inset_t),
-                );
-            }
-            if inset_b > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle("rz-s", ResizeEdge::Bottom, CursorStyle::ResizeUpDown)
-                        .absolute()
-                        .bottom_0()
-                        .left(inset_l)
-                        .right(inset_r)
-                        .h(inset_b),
-                );
-            }
-            if inset_l > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle("rz-w", ResizeEdge::Left, CursorStyle::ResizeLeftRight)
-                        .absolute()
-                        .left_0()
-                        .top(inset_t)
-                        .bottom(inset_b)
-                        .w(inset_l),
-                );
-            }
-            if inset_r > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle("rz-e", ResizeEdge::Right, CursorStyle::ResizeLeftRight)
-                        .absolute()
-                        .right_0()
-                        .top(inset_t)
-                        .bottom(inset_b)
-                        .w(inset_r),
-                );
-            }
-            if inset_t > px(0.0) && inset_l > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle(
-                        "rz-nw",
-                        ResizeEdge::TopLeft,
-                        CursorStyle::ResizeUpLeftDownRight,
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(inset_l)
-                    .h(inset_t),
-                );
-            }
-            if inset_t > px(0.0) && inset_r > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle(
-                        "rz-ne",
-                        ResizeEdge::TopRight,
-                        CursorStyle::ResizeUpRightDownLeft,
-                    )
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .w(inset_r)
-                    .h(inset_t),
-                );
-            }
-            if inset_b > px(0.0) && inset_l > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle(
-                        "rz-sw",
-                        ResizeEdge::BottomLeft,
-                        CursorStyle::ResizeUpRightDownLeft,
-                    )
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .w(inset_l)
-                    .h(inset_b),
-                );
-            }
-            if inset_b > px(0.0) && inset_r > px(0.0) {
-                wrapper = wrapper.child(
-                    resize_handle(
-                        "rz-se",
-                        ResizeEdge::BottomRight,
-                        CursorStyle::ResizeUpLeftDownRight,
-                    )
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .w(inset_r)
-                    .h(inset_b),
-                );
-            }
-            wrapper.into_any_element()
-        } else {
-            app_frame.into_any_element()
-        }
+        // Client-side window resize border (none on maximized or tiled edges).
+        fl_window_resize_frame(app_frame, window)
     }
 }
 

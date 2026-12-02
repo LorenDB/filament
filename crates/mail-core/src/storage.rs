@@ -38,19 +38,28 @@ impl MailDb {
     /// setup, and SQLite refuses every write. For tools that inspect the
     /// cache while the app may be running (`filament-mcp`, bug reports).
     /// Fails unless the cache is at exactly this build's schema version.
+    ///
+    /// The cache may sit in a folder this process can only read, such as
+    /// Filament Mail's Flatpak data mounted read-only into Filament MCP's
+    /// sandbox. While the app runs, SQLite reads it through the app's `-wal`
+    /// and `-shm` files. Once the app has closed it and removed them, SQLite
+    /// would have to create `-shm` and cannot, so the cache is read as
+    /// immutable instead: with no `-wal` file, every change is in the main file.
     pub fn open_read_only(path: &Path) -> anyhow::Result<Self> {
         if !path.is_file() {
             anyhow::bail!("no mail cache at {}", path.display());
         }
-        let conn = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("opening {} read-only", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "query_only", true)?;
-        let db = Self { conn };
-        let found = db.schema_version()?;
+        let (db, found) = match Self::connect_read_only(path, false) {
+            Ok(opened) => opened,
+            Err(err) => {
+                let mut wal = path.as_os_str().to_owned();
+                wal.push("-wal");
+                if Path::new(&wal).exists() {
+                    return Err(err);
+                }
+                Self::connect_read_only(path, true).map_err(|_| err)?
+            }
+        };
         let expected = latest_schema_version();
         if found < expected {
             anyhow::bail!(
@@ -65,6 +74,34 @@ impl MailDb {
             );
         }
         Ok(db)
+    }
+
+    /// A read-only connection to `path` and the cache's schema version, read
+    /// to prove the connection works. `immutable` skips locking and the WAL.
+    fn connect_read_only(path: &Path, immutable: bool) -> anyhow::Result<(Self, i32)> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = if immutable {
+            let path = path
+                .to_str()
+                .context("the mail cache's path is not valid UTF-8")?;
+            // SQLite URIs decode %HH and stop the path at `?` or `#`.
+            let path = path.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+            Connection::open_with_flags(
+                format!("file:{path}?immutable=1"),
+                flags | OpenFlags::SQLITE_OPEN_URI,
+            )
+        } else {
+            Connection::open_with_flags(path, flags)
+        }
+        .with_context(|| format!("opening {} read-only", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "query_only", true)?;
+        let db = Self { conn };
+        let version = db
+            .schema_version()
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok((db, version))
     }
 
     pub fn open(path: &Path) -> anyhow::Result<Self> {

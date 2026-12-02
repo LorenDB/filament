@@ -1,5 +1,5 @@
-use crate::app::{EditApp, app_frame_bounds};
-use filament_ui::{BrailleField, FilamentTheme};
+use crate::app::EditApp;
+use filament_ui::{BrailleField, FilamentTheme, app_frame_bounds};
 use gpui::{
     AnyView, Context, Entity, Render, StyleRefinement, Window, canvas, div, fill, prelude::*,
 };

@@ -47,9 +47,14 @@ impl EditorConfig {
     }
 
     pub fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
+        match Self::config_path() {
+            Some(path) => Self::load_from(&path),
+            None => Self::default(),
+        }
+    }
+
+    /// The config at `path`, or the defaults when it is missing or unreadable.
+    pub fn load_from(path: &std::path::Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };

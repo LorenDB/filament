@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" version="1.2" baseProfile="tiny">
+  <title>Filament MCP</title>
+  <!-- SVG Tiny 1.2 compatible (no clipPath, mask, pattern, or filter) so QtSvg,
+       librsvg, and resvg render identically. Small sizes have their own
+       pixel-grid drawings (filamentmcp-16/22/24/32/48.svg). -->
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="20" x2="0" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="20" x2="0" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#62666e" stop-opacity="0.65"/>
+      <stop offset="0.35" stop-color="#24262a" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#24262a"/>
+    </linearGradient>
+    <linearGradient id="filamentStroke" x1="0" y1="96" x2="0" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff5b37" stop-opacity="0.9"/>
+      <stop offset="0.5" stop-color="#ff8566"/>
+      <stop offset="1" stop-color="#ff5b37" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="20" y="20" width="472" height="472" rx="96" ry="96" fill="url(#bgGrad)"/>
+
+  <!-- Hairline grid, on the plug's lines -->
+  <g stroke="#24262a" stroke-width="1.25" fill="none">
+    <line x1="256" y1="23" x2="256" y2="489" stroke-opacity="0.80"/>
+    <line x1="131" y1="24" x2="131" y2="488" stroke-opacity="0.44"/>
+    <line x1="381" y1="24" x2="381" y2="488" stroke-opacity="0.44"/>
+    <line x1="201" y1="23" x2="201" y2="489" stroke-opacity="0.28"/>
+    <line x1="311" y1="23" x2="311" y2="489" stroke-opacity="0.28"/>
+    <line x1="23" y1="256" x2="489" y2="256" stroke-opacity="0.80"/>
+    <line x1="24" y1="196" x2="488" y2="196" stroke-opacity="0.44"/>
+    <line x1="24" y1="366" x2="488" y2="366" stroke-opacity="0.44"/>
+  </g>
+
+  <!-- Crop-mark corner brackets -->
+  <g fill="none" stroke="#62666e" stroke-width="5" stroke-linecap="square">
+    <path d="M 70 124 L 70 88 L 106 88"/>
+    <path d="M 406 88 L 442 88 L 442 124"/>
+    <path d="M 70 388 L 70 424 L 106 424"/>
+    <path d="M 406 424 L 442 424 L 442 388"/>
+  </g>
+
+  <!-- Cable, leaving the plug for the app it belongs to -->
+  <line x1="256" y1="366" x2="256" y2="432" stroke="#ecebe7" stroke-width="16" stroke-linecap="butt"/>
+
+  <!-- Plug body interior, with a Braille field lit under the attention square -->
+  <rect x="131" y="196" width="250" height="170" fill="#0a0a0b" fill-opacity="0.88"/>
+  <g fill="#ecebe7" fill-opacity="0.15">
+    <circle cx="162" cy="322" r="3"/>
+    <circle cx="174" cy="322" r="3"/>
+    <circle cx="338" cy="322" r="3"/>
+    <circle cx="350" cy="322" r="3"/>
+    <circle cx="162" cy="334" r="3"/>
+    <circle cx="174" cy="334" r="3"/>
+    <circle cx="338" cy="334" r="3"/>
+    <circle cx="350" cy="334" r="3"/>
+    <circle cx="162" cy="346" r="3"/>
+    <circle cx="174" cy="346" r="3"/>
+    <circle cx="195" cy="346" r="3"/>
+    <circle cx="317" cy="346" r="3"/>
+    <circle cx="338" cy="346" r="3"/>
+    <circle cx="350" cy="346" r="3"/>
+  </g>
+  <g fill="#ff5b37">
+    <circle cx="195" cy="322" r="3" fill-opacity="0.50"/>
+    <circle cx="207" cy="322" r="3" fill-opacity="0.66"/>
+    <circle cx="228" cy="322" r="3" fill-opacity="0.82"/>
+    <circle cx="240" cy="322" r="3" fill-opacity="0.92"/>
+    <circle cx="272" cy="322" r="3" fill-opacity="0.92"/>
+    <circle cx="284" cy="322" r="3" fill-opacity="0.82"/>
+    <circle cx="305" cy="322" r="3" fill-opacity="0.66"/>
+    <circle cx="317" cy="322" r="3" fill-opacity="0.50"/>
+    <circle cx="195" cy="334" r="3" fill-opacity="0.38"/>
+    <circle cx="207" cy="334" r="3" fill-opacity="0.54"/>
+    <circle cx="228" cy="334" r="3" fill-opacity="0.70"/>
+    <circle cx="240" cy="334" r="3" fill-opacity="0.80"/>
+    <circle cx="272" cy="334" r="3" fill-opacity="0.80"/>
+    <circle cx="284" cy="334" r="3" fill-opacity="0.70"/>
+    <circle cx="305" cy="334" r="3" fill-opacity="0.54"/>
+    <circle cx="317" cy="334" r="3" fill-opacity="0.38"/>
+    <circle cx="207" cy="346" r="3" fill-opacity="0.42"/>
+    <circle cx="228" cy="346" r="3" fill-opacity="0.58"/>
+    <circle cx="240" cy="346" r="3" fill-opacity="0.68"/>
+    <circle cx="272" cy="346" r="3" fill-opacity="0.68"/>
+    <circle cx="284" cy="346" r="3" fill-opacity="0.58"/>
+    <circle cx="305" cy="346" r="3" fill-opacity="0.42"/>
+  </g>
+
+  <!-- Filament prongs: one soft glow pass, the gradient filament, the hot core -->
+  <g fill="none" stroke-linecap="butt">
+    <line x1="201" y1="96" x2="201" y2="196" stroke="#ff5b37" stroke-opacity="0.22" stroke-width="22"/>
+    <line x1="311" y1="96" x2="311" y2="196" stroke="#ff5b37" stroke-opacity="0.22" stroke-width="22"/>
+    <line x1="201" y1="96" x2="201" y2="196" stroke="url(#filamentStroke)" stroke-width="11"/>
+    <line x1="311" y1="96" x2="311" y2="196" stroke="url(#filamentStroke)" stroke-width="11"/>
+    <line x1="201" y1="96" x2="201" y2="196" stroke="#ff5b37" stroke-width="6"/>
+    <line x1="311" y1="96" x2="311" y2="196" stroke="#ff5b37" stroke-width="6"/>
+  </g>
+
+  <!-- Attention square at the heart of the plug -->
+  <rect x="242" y="256" width="28" height="28" fill="#ff5b37"/>
+
+  <!-- Plug frame, drawn last so it trims the prongs and the cable -->
+  <rect x="131" y="196" width="250" height="170" fill="none" stroke="#ecebe7" stroke-width="10" stroke-linejoin="miter"/>
+
+  <!-- Rim -->
+  <rect x="21.5" y="21.5" width="469" height="469" rx="94.5" ry="94.5" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
+</svg>
