@@ -14,17 +14,13 @@ pub enum InputKeyOutcome {
     Ignored,
 }
 
-/// Logical width of the bar caret before it is snapped to device pixels.
-const CARET_LOGICAL_WIDTH: f32 = 1.5;
-
-/// Bounds for a bar caret that stays the same width at every screen position.
+/// Bounds for a one-device-pixel bar caret.
 ///
-/// The caret is a hard-edged quad. A width that is not a whole number of
-/// device pixels, drawn at a fractional x, covers one or two physical pixels
-/// depending on where its edges fall relative to pixel centers, so it looks
-/// thicker and thinner as it moves. The origin and size are snapped so every
-/// edge lies on a device-pixel boundary and the width is a constant whole
-/// number of device pixels (the nearest to 1.5 logical pixels, at least one).
+/// The caret is a hard-edged quad. A fractional width drawn at a fractional x
+/// covers one or two physical pixels depending on where its edges fall
+/// relative to pixel centers, so it looks thicker and thinner as it moves.
+/// The origin is snapped to the device-pixel grid and the width is exactly
+/// one device pixel, so the caret stays 1px wide at every position and scale.
 pub fn caret_bounds(origin: Point<Pixels>, height: Pixels, scale_factor: f32) -> Bounds<Pixels> {
     let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
@@ -32,7 +28,7 @@ pub fn caret_bounds(origin: Point<Pixels>, height: Pixels, scale_factor: f32) ->
         1.0
     };
     let snap = |logical: f32| (logical * scale).round() / scale;
-    let width = (CARET_LOGICAL_WIDTH * scale).round().max(1.0) / scale;
+    let width = 1.0 / scale;
     let height = (f32::from(height) * scale).round().max(1.0) / scale;
     Bounds {
         origin: point(px(snap(f32::from(origin.x))), px(snap(f32::from(origin.y)))),
@@ -1606,9 +1602,9 @@ mod tests {
 
     #[test]
     fn caret_width_does_not_depend_on_subpixel_position() {
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
-            let expected_width = (super::CARET_LOGICAL_WIDTH * scale).round().max(1.0) as i32;
-            let expected_height = (22.5 * scale).round().max(1.0) as i32;
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let expected_width = 1;
+            let expected_height = (22.5_f32 * scale).round().max(1.0) as i32;
             for step in 0..32 {
                 let x = 3.0 + step as f32 * 0.125;
                 let y = 40.0 + step as f32 * 0.1;
