@@ -1,5 +1,5 @@
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
+    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, Font, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
@@ -46,10 +46,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window, cx)
     }
 
     fn paint(
@@ -112,10 +112,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window, cx)
     }
 
     fn paint(
@@ -279,10 +279,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, window, cx)
     }
 
     fn paint(
@@ -316,8 +316,84 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    /// The width the text was truncated to fit, when it was measured against one.
+    truncate_width: Option<Pixels>,
+    /// Set for text that does not wrap and has a `text_overflow`, so prepaint can
+    /// truncate it again to the width it was finally given.
+    truncation: Option<Truncation>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+}
+
+/// What `TextLayout::prepaint` needs to truncate a line of text again.
+struct Truncation {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    font: Font,
+    font_size: Pixels,
+    suffix: SharedString,
+    line_clamp: Option<usize>,
+}
+
+impl Truncation {
+    /// Truncates and shapes the text to fit `truncate_width`; `None` if shaping failed.
+    fn shape(
+        &self,
+        truncate_width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(usize, SmallVec<[WrappedLine; 1]>)> {
+        let mut runs = self.runs.clone();
+        let text = cx
+            .text_system()
+            .line_wrapper(self.font.clone(), self.font_size)
+            .truncate_line(self.text.clone(), truncate_width, &self.suffix, &mut runs);
+        let len = text.len();
+        let lines = window
+            .text_system()
+            .shape_text(text, self.font_size, &runs, None, self.line_clamp)
+            .log_err()?;
+        Some((len, lines))
+    }
+}
+
+impl TextLayoutInner {
+    /// Layout measures text against several widths and keeps the size of whichever
+    /// measurement fits its final layout, but the lines kept here are those of the
+    /// last measurement made, so their truncation need not match the width the text
+    /// was finally given: a line measured with no width in mind would overflow its
+    /// box instead of ending in the suffix, and one measured against a narrower
+    /// width would show little more than the suffix. Truncate it again against its
+    /// final width.
+    fn fit_truncation(&mut self, width: Pixels, window: &mut Window, cx: &mut App) {
+        let Some(truncation) = self.truncation.as_ref() else {
+            return;
+        };
+        let truncate_width = match truncation.line_clamp {
+            Some(max_lines) => width * max_lines,
+            None => width,
+        };
+        if self.truncate_width == Some(truncate_width) {
+            return;
+        }
+        let truncated = self.lines.len() != 1 || self.lines[0].text != truncation.text;
+        if !truncated && self.size.is_some_and(|size| size.width <= width) {
+            return;
+        }
+        let Some((len, lines)) = truncation.shape(truncate_width, window, cx) else {
+            return;
+        };
+        let mut size: Size<Pixels> = Size::default();
+        for line in &lines {
+            let line_size = line.size(self.line_height);
+            size.height += line_size.height;
+            size.width = size.width.max(line_size.width).ceil();
+        }
+        self.len = len;
+        self.lines = lines;
+        self.truncate_width = Some(truncate_width);
+        self.size = Some(size);
+    }
 }
 
 impl TextLayout {
@@ -334,7 +410,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -370,13 +446,29 @@ impl TextLayout {
                         (None, "".into())
                     };
 
+                // A measurement of text that does not wrap but truncates is reused only
+                // for the same width: one made against another width ends in the suffix
+                // at the wrong place, or not at all, and has the wrong size.
+                let nowrap_truncation = text_style.white_space == WhiteSpace::Nowrap
+                    && text_style.text_overflow.is_some();
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && text_layout.size.is_some()
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && (!nowrap_truncation || truncate_width == text_layout.truncate_width)
                 {
                     return text_layout.size.unwrap();
                 }
 
+                let truncation = nowrap_truncation.then(|| Truncation {
+                    text: text.clone(),
+                    runs: runs.clone(),
+                    font: text_style.font(),
+                    font_size,
+                    suffix: truncation_suffix.clone(),
+                    line_clamp: text_style.line_clamp,
+                });
+                // Truncation shortens the runs, so start from the full ones every time.
+                let mut runs = runs.clone();
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
                 let text = if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
@@ -406,6 +498,8 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width,
+                        truncation: None,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +518,8 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width,
+                    truncation,
                     size: Some(size),
                     bounds: None,
                 });
@@ -433,13 +529,14 @@ impl TextLayout {
         })
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window, cx: &mut App) {
         let mut element_state = self.0.borrow_mut();
         let element_state = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
         element_state.bounds = Some(bounds);
+        element_state.fit_truncation(bounds.size.width, window, cx);
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {

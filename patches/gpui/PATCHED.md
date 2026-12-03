@@ -96,5 +96,17 @@ Changes from upstream:
   MIME type (`pid/<pid>`) now adds a random suffix: inside a Flatpak every app
   has the same small PID, so one sandboxed GPUI app read another's clipboard
   as its own and pasted its own stale contents instead.
+- `src/elements/text.rs`: text that does not wrap and has a `text_overflow`
+  (`text_ellipsis()` with `whitespace_nowrap()`, or `truncate()`) now ends in
+  the ellipsis at the width it is laid out at. Its measure function reused its
+  first measurement for every later width, so text that layout first measured
+  with no width in mind (the content size of a flex item) overflowed its box and
+  was cut mid-glyph, and text first measured against a narrower width showed
+  nothing but the ellipsis (Mail's thread-list subjects and previews). Each
+  truncation also shortened the text runs kept for the next measurement. Such
+  text now reuses a measurement only for the same width, and prepaint truncates
+  it again when the width it was given is not the one it was last measured
+  against; every measurement starts from the full runs. Wrapping text
+  (`line_clamp`) keeps upstream's measurement reuse.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.
