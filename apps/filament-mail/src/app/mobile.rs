@@ -1,5 +1,6 @@
 use super::*;
 use super::EditorPointer;
+use super::drawer_folders::DRAWER_ROW_HEIGHT;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct SafeInsets {
@@ -73,6 +74,10 @@ pub(super) const MOBILE_WINDOW_CONTROL_WIDTH: f32 = 44.0;
 /// leaving its own buttons room; the window menu (right-click or long press on
 /// the bar) and a double-click still minimize and maximize.
 pub(super) const MOBILE_ALL_WINDOW_CONTROLS_WIDTH: f32 = 480.0;
+/// The Compose button floating over the phone's list: its height and its gap
+/// to the window's corner.
+const FAB_HEIGHT: f32 = 46.0;
+const FAB_MARGIN: f32 = 16.0;
 pub(super) const PULL_REFRESH_THRESHOLD_PX: f32 = 56.0;
 pub(super) const PULL_REFRESH_MAX_PX: f32 = 88.0;
 const DRAWER_OPEN_DURATION: Duration = Duration::from_millis(210);
@@ -215,7 +220,36 @@ pub(super) fn responsive_modal_width(viewport_w: f32, desktop_w: f32) -> Pixels 
     px(desktop_w.min((viewport_w - 16.0).max(280.0)))
 }
 
+/// Where a menu opened from the phone top bar's button at `x` starts: just
+/// under the bar, so it doesn't cover the button.
+pub(super) fn below_top_bar(window: &Window, x: Pixels) -> Point<Pixels> {
+    let frame = app_frame_bounds(window.viewport_size(), window.window_decorations());
+    point(x, frame.top() + px(SafeInsets::current().top + MOBILE_TOP_BAR_HEIGHT))
+}
+
+/// How far above the window's bottom edge toasts sit: on a phone, clear of the
+/// system's bottom inset (navigation bar, on-screen keyboard) and of the Compose
+/// button (`fab_height`, when it shows), or of the reply box.
+pub(super) fn toast_bottom_offset(mobile: bool, fab_height: Option<f32>, inset_bottom: f32) -> f32 {
+    if !mobile {
+        return 20.0;
+    }
+    let above = match fab_height {
+        Some(height) => FAB_MARGIN + height + 12.0,
+        None => 76.0,
+    };
+    inset_bottom + above
+}
+
 impl MailApp {
+    /// Where toasts sit (see [`toast_bottom_offset`]).
+    pub(super) fn toast_bottom(&self, mobile: bool, theme: &FilamentTheme) -> f32 {
+        let fab_shown =
+            mobile && !self.show_onboarding && !self.compose_open && self.selected_thread_id.is_none();
+        let fab_height = fab_shown.then(|| f32::from(theme.sp(FAB_HEIGHT)));
+        toast_bottom_offset(mobile, fab_height, SafeInsets::current().effective_bottom())
+    }
+
     pub(super) fn mobile_drawer_visible(&self) -> bool {
         self.mobile_drawer_open || self.mobile_drawer_anim.value() > 0.005
     }
@@ -413,12 +447,26 @@ impl MailApp {
                 .into_any_element();
         }
 
+        // Writing a message: the composer's own bar.
+        if self.compose_open {
+            return self.render_phone_compose_bar(theme, cx);
+        }
+
         // Reading a thread: back arrow + quick triage actions.
         if let Some(idx) = self.selected_thread_index() {
             let thread = &self.store.threads[idx];
             let flagged = thread.flagged;
             let unread = thread.unread;
             let is_trash = self.folder_selection == FolderSelection::Role(FolderRole::Trash);
+            // The latest message's menu, with what the reader's header holds.
+            let more = thread.messages.last().map(|m| ContextTarget::MessageMenu(m.id.clone()));
+            let more_open = more
+                .as_ref()
+                .is_some_and(|t| {
+                    self.context_menu
+                        .as_ref()
+                        .is_some_and(|m| m.in_top_bar() && m.target() == t)
+                });
 
             return div()
                 .id("mobile-top-bar-reader")
@@ -521,7 +569,25 @@ impl MailApp {
                                     this.close_selected_thread(cx);
                                 }
                             })),
-                        ),
+                        )
+                        .when_some(more, |row, target| {
+                            row.child(
+                                fl_icon_button_untipped(
+                                    "mobile-act-more",
+                                    Icon::More,
+                                    ButtonVariant::Ghost,
+                                    None,
+                                    theme,
+                                )
+                                .w(px(40.0))
+                                .h(px(40.0))
+                                .when(more_open, |b| b.bg(theme.selected))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                    let at = below_top_bar(window, ev.position().x);
+                                    this.open_top_bar_menu(at, target.clone(), cx);
+                                })),
+                            )
+                        }),
                 )
                 .into_any_element();
         }
@@ -850,9 +916,11 @@ impl MailApp {
         div()
             .id("mobile-fab-compose")
             .absolute()
-            .bottom(px(16.0))
-            .right(px(16.0))
-            .h(theme.sp(46.0))
+            .bottom(px(FAB_MARGIN))
+            .right(px(FAB_MARGIN))
+            .h(theme.sp(FAB_HEIGHT))
+            // A tap here is not also a tap on the conversation under it.
+            .occlude()
             .px(px(18.0))
             .bg(theme.sig)
             .border_1()
@@ -895,7 +963,7 @@ impl MailApp {
                         "drawer-folder-{}",
                         role.display_name()
                     )))
-                    .h(theme.sp(42.0))
+                    .h(theme.sp(DRAWER_ROW_HEIGHT))
                     .pr(px(16.0))
                     .bg(if active {
                         theme.selected
@@ -953,7 +1021,7 @@ impl MailApp {
         let mut account_list = div().flex().flex_col().child(
             div()
                 .id("drawer-acc-all")
-                .h(theme.sp(42.0))
+                .h(theme.sp(DRAWER_ROW_HEIGHT))
                 .pr(px(16.0))
                 .bg(if all_active {
                     theme.selected
@@ -1164,7 +1232,8 @@ impl MailApp {
                         })),
                     ),
             )
-            .child(account_list);
+            .child(account_list)
+            .children(self.render_drawer_folders(theme, cx));
 
         let progress = self.mobile_drawer_anim.value().clamp(0.0, 1.0);
         let slide_x = -drawer_w * (1.0 - progress);
@@ -1252,11 +1321,17 @@ impl MailApp {
                             ),
                     )
                     .child(
+                        // A column, so the list scrolls within the room left for it.
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(fl_yscroll(&self.rail_scroll, theme, "mobile-drawer-sb", drawer_body)),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                fl_yscroll(&self.rail_scroll, theme, "mobile-drawer-sb", drawer_body)
+                                    .flex_1(),
+                            ),
                     )
                     .child(
                         div()
@@ -1474,6 +1549,20 @@ mod tests {
             PullOutcome::Released
         );
         assert_eq!(pull, 0.0);
+    }
+
+    #[test]
+    fn toasts_clear_the_compose_button_and_the_system_bars() {
+        assert_eq!(toast_bottom_offset(false, None, 0.0), 20.0);
+        // Above the Compose button, with a gap, however tall zooming makes it.
+        for height in [FAB_HEIGHT, FAB_HEIGHT * 1.25] {
+            let bottom = toast_bottom_offset(true, Some(height), 0.0);
+            assert!(bottom >= FAB_MARGIN + height + 8.0, "{bottom} for {height}");
+        }
+        // Android's navigation bar (or the keyboard) lifts the button, and the toasts too.
+        let bottom = toast_bottom_offset(true, Some(FAB_HEIGHT), 48.0);
+        assert!(bottom >= 48.0 + FAB_MARGIN + FAB_HEIGHT + 8.0);
+        assert_eq!(toast_bottom_offset(true, None, 48.0), 48.0 + 76.0);
     }
 
     #[test]

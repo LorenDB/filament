@@ -25,7 +25,8 @@ pub use icons::{ICON_SIZE, Icon, fl_icon};
 pub use input::{InputKeyOutcome, SelectUnit, TextBuffer, canonical_key, caret_bounds};
 pub use markdown_editor::{DRAG_TICK, DragEnd, MarkdownEditor, MarkdownFormat, RenderOptions};
 pub use menu::{
-    MENU_MIN_WIDTH, MenuItem, fl_menu, menu_first_selectable, menu_last_selectable, menu_step,
+    MENU_MIN_WIDTH, MENU_TOUCH_ROW_HEIGHT, MenuItem, fl_menu, fl_menu_with_row_height,
+    menu_first_selectable, menu_last_selectable, menu_step,
 };
 pub use scrollbar::{
     SCROLLBAR_SIZE, clamped_scroll_offset, fl_scrollbar, fl_yscroll, fl_yscroll_max,

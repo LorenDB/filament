@@ -420,7 +420,7 @@ impl MailApp {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("move-to-{n}")))
-                    .h(theme.sp(34.0))
+                    .h(theme.sp(if self.mobile_layout { 44.0 } else { 34.0 }))
                     .px(px(20.0))
                     .flex()
                     .items_center()

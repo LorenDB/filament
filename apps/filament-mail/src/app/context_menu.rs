@@ -8,8 +8,8 @@ use super::links::{self, MailtoLink};
 use super::shortcuts::Command as Cmd;
 use super::{ActiveInput, MailApp, SettingsTab};
 use filament_ui::{
-    FilamentTheme, MenuItem, SelectableText, fl_menu, menu_first_selectable,
-    menu_last_selectable, menu_step,
+    FilamentTheme, MENU_TOUCH_ROW_HEIGHT, MenuItem, SelectableText, fl_menu_with_row_height,
+    menu_first_selectable, menu_last_selectable, menu_step,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Corner, Entity, Keystroke, MouseButton, MouseDownEvent,
@@ -48,6 +48,8 @@ pub(super) enum ContextTarget {
     AppMenu,
     /// The composer's From button: which account sends.
     ComposeFrom,
+    /// The menu in a phone composer's top bar.
+    ComposeMenu,
     HtmlBody {
         message_id: String,
         link: Option<String>,
@@ -105,6 +107,12 @@ pub(super) enum ContextAction {
     /// Move to Junk, or out of it.
     ReportSpam,
     ToggleOriginalColors,
+    /// Find in the open conversation.
+    FindInConversation,
+    /// The composer's Attach files, Save draft and (on a phone, with Undo) Discard.
+    AttachToCompose,
+    SaveComposeDraft,
+    DiscardCompose,
     FilterAll,
     FilterUnread,
     FilterFlagged,
@@ -130,11 +138,18 @@ pub(super) struct ContextMenuState {
     items: Vec<MenuItem>,
     actions: Vec<Option<ContextAction>>,
     highlighted: Option<usize>,
+    /// Opened from a phone's top bar rather than from what it is about.
+    in_top_bar: bool,
 }
 
 impl ContextMenuState {
     pub(super) fn target(&self) -> &ContextTarget {
         &self.target
+    }
+
+    /// Whether the phone top bar's button opened it (see [`MailApp::open_top_bar_menu`]).
+    pub(super) fn in_top_bar(&self) -> bool {
+        self.in_top_bar
     }
 
     /// Highlights the first item, for a menu opened from the keyboard.
@@ -366,9 +381,24 @@ impl MailApp {
                 items,
                 actions,
                 highlighted: None,
+                in_top_bar: false,
             });
         }
         cx.notify();
+    }
+
+    /// A menu from a button in the phone's top bar, which shows it open; the same
+    /// menu's own button elsewhere (a message's ···) does not.
+    pub(super) fn open_top_bar_menu(
+        &mut self,
+        position: Point<Pixels>,
+        target: ContextTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_context_menu(position, target, cx);
+        if let Some(menu) = self.context_menu.as_mut() {
+            menu.in_top_bar = true;
+        }
     }
 
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -438,10 +468,17 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
-        let panel = fl_menu(
+        // Rows a finger can hit on a phone.
+        let row_height = if self.mobile_layout {
+            MENU_TOUCH_ROW_HEIGHT
+        } else {
+            filament_ui::tokens::CONTROL_MD
+        };
+        let panel = fl_menu_with_row_height(
             "context-menu",
             &menu.items,
             menu.highlighted,
+            row_height,
             theme,
             cx.listener(|this, idx: &usize, _window, cx| this.choose_context_item(*idx, cx)),
             cx.listener(|this, idx: &Option<usize>, _window, cx| {
@@ -458,7 +495,13 @@ impl MailApp {
             .position(menu.position)
             .snap_to_window_with_margin(px(8.0))
             .child(panel);
-        if matches!(menu.target(), ContextTarget::AppMenu) {
+        // Menus of buttons at the right edge open leftwards, under the button.
+        let right_edge = match menu.target() {
+            ContextTarget::AppMenu | ContextTarget::ComposeMenu => true,
+            ContextTarget::MessageMenu(_) => self.mobile_layout,
+            _ => false,
+        };
+        if right_edge {
             anchored_menu = anchored_menu.anchor(Corner::TopRight);
         }
 
@@ -643,6 +686,23 @@ impl MailApp {
                 self.message_items(&mut m, message_id);
             }
             ContextTarget::MessageMenu(message_id) => {
+                let latest = self
+                    .selected_thread_index()
+                    .and_then(|idx| self.store.threads[idx].messages.last())
+                    .is_some_and(|m| m.id == *message_id);
+                if self.mobile_layout && latest {
+                    // A phone's reader has no room for these: its header scrolls away.
+                    m.item("Reply all", self.hint(Cmd::ReplyAll), A::ReplyAll);
+                    m.item("Forward", self.hint(Cmd::Forward), A::Forward);
+                    m.separator();
+                    m.item("Move to\u{2026}", None, A::MoveTo);
+                    m.item(
+                        "Find in conversation",
+                        self.hint(Cmd::FindInMessage),
+                        A::FindInConversation,
+                    );
+                    m.separator();
+                }
                 let msg = self.find_message(message_id);
                 let html_shown = self.config.prefer_html && msg.is_some_and(|m| m.raw_html.is_some());
                 let has_html = msg.is_some_and(|m| m.raw_html.is_some());
@@ -704,6 +764,20 @@ impl MailApp {
                 for (idx, acc) in self.store.accounts.iter().enumerate() {
                     m.item(format!("{} · {}", acc.label, acc.email), None, A::ComposeFrom(idx));
                 }
+            }
+            ContextTarget::ComposeMenu => {
+                m.item("Attach files\u{2026}", None, A::AttachToCompose);
+                m.item("Save draft", None, A::SaveComposeDraft);
+                if self.store.accounts.len() > 1 {
+                    m.separator();
+                    for (idx, acc) in self.store.accounts.iter().enumerate() {
+                        if acc.id != self.compose_account_id {
+                            m.item(format!("Send from {}", acc.label), None, A::ComposeFrom(idx));
+                        }
+                    }
+                }
+                m.separator();
+                m.danger("Discard", None, A::DiscardCompose);
             }
             ContextTarget::Input(input) => {
                 let input = *input;
@@ -957,6 +1031,9 @@ impl MailApp {
                         vec![id.clone()]
                     };
                     self.open_move_dialog(ids, cx);
+                } else if let Some(id) = self.selected_thread_id.clone() {
+                    // From the open conversation's menu.
+                    self.open_move_dialog(vec![id], cx);
                 }
             }
             A::ReportSpam => {
@@ -969,6 +1046,10 @@ impl MailApp {
                 };
                 self.report_spam(ids, cx);
             }
+            A::FindInConversation => self.open_find(cx),
+            A::AttachToCompose => self.pick_compose_attachments(cx),
+            A::SaveComposeDraft => self.save_compose_draft(cx),
+            A::DiscardCompose => self.phone_discard_compose(cx),
             A::Archive | A::ToggleFlag | A::Delete | A::MarkRead | A::MarkUnread
                 if thread_target
                     .as_ref()

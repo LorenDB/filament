@@ -202,27 +202,32 @@ impl MailApp {
         } else {
             format!("{} of {}", self.find_current + 1, self.find_matches.len())
         };
+        // On a phone: room for the field at 360px, and buttons a finger can hit.
+        let phone = self.mobile_layout;
+        let button_h = theme.sp(if phone { 40.0 } else { 26.0 });
         Some(
             div()
                 .id("find-bar")
                 .flex_shrink_0()
-                .mx(px(16.0))
+                .mx(px(if phone { 8.0 } else { 16.0 }))
+                .mt(px(if phone { 6.0 } else { 0.0 }))
                 .mb(px(6.0))
-                .h(theme.sp(36.0))
-                .px(px(10.0))
+                .h(theme.sp(if phone { 48.0 } else { 36.0 }))
+                .px(px(if phone { 4.0 } else { 10.0 }))
                 .bg(theme.surf)
                 .border_1()
                 .border_color(if active { theme.sig } else { theme.line })
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(fl_icon(Icon::Search, theme.sf(13.0), theme.mute))
+                .gap(px(if phone { 4.0 } else { 8.0 }))
+                .when(!phone, |bar| bar.child(fl_icon(Icon::Search, theme.sf(13.0), theme.mute)))
                 .child(
                     div()
                         .id("find-field")
                         .flex_1()
                         .min_w_0()
+                        .when(phone, |field| field.pl(px(6.0)))
                         .overflow_hidden()
                         .editor_pointer(ActiveInput::Find, cx)
                         .child(self.find_query.render_content(
@@ -244,12 +249,12 @@ impl MailApp {
                 )
                 .child(
                     fl_button("find-prev", "Prev", None, ButtonVariant::Ghost, theme)
-                        .h(theme.sp(26.0))
+                        .h(button_h)
                         .on_click(cx.listener(|this, _, _, cx| this.find_step(-1, cx))),
                 )
                 .child(
                     fl_button("find-next", "Next", None, ButtonVariant::Ghost, theme)
-                        .h(theme.sp(26.0))
+                        .h(button_h)
                         .on_click(cx.listener(|this, _, _, cx| this.find_step(1, cx))),
                 )
                 .child(
@@ -262,6 +267,7 @@ impl MailApp {
                         None,
                         theme,
                     )
+                    .when(phone, |b| b.w(px(40.0)).h(px(40.0)))
                     .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
                 )
                 .into_any_element(),

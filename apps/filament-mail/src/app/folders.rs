@@ -93,6 +93,31 @@ impl MailApp {
         rows
     }
 
+    /// A folder's name in the rail. The same name in two accounts (the unified
+    /// view) would be two identical rows, so those say whose they are.
+    pub(super) fn folder_row_label(&self, rows: &[FolderRow], row: &FolderRow) -> String {
+        let mb = &row.mailbox;
+        let leaf = mb.leaf_name();
+        let ambiguous = rows.iter().filter(|other| other.mailbox.leaf_name() == leaf).count() > 1;
+        if !ambiguous {
+            return leaf.to_string();
+        }
+        let tag = self
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.id == mb.account_id)
+            .map(|a| {
+                if a.label.trim().is_empty() {
+                    a.email.clone()
+                } else {
+                    a.label.clone()
+                }
+            })
+            .unwrap_or_else(|| mb.account_id.clone());
+        format!("{leaf} · {tag}")
+    }
+
     pub(super) fn toggle_folder_collapsed(&mut self, account_id: String, mailbox: String, cx: &mut Context<Self>) {
         let key = (account_id, mailbox);
         if !self.collapsed_folders.remove(&key) {

@@ -3,6 +3,7 @@ mod account_problems;
 mod composer;
 mod context_menu;
 mod drafts;
+mod drawer_folders;
 mod find;
 mod folders;
 mod ime;
@@ -13,6 +14,7 @@ mod moving;
 mod offline;
 mod suggest;
 mod panes;
+mod phone_compose;
 mod plain_select;
 mod print;
 mod quotes;
@@ -456,6 +458,8 @@ enum UndoAction {
     },
     /// A sent message still held back: it returns to where it was written.
     Send { id: u64 },
+    /// A message put away by Back (or discarded) on a phone: it opens again.
+    ReopenCompose(Box<ComposeSnapshot>),
     /// Several at once (a bulk action): all are undone together.
     Many(Vec<UndoAction>),
 }
@@ -4380,8 +4384,14 @@ impl MailApp {
 
     /// Cancel, Esc, Ctrl+W or a click outside the composer: closes an unchanged
     /// message, asks before discarding an edited one, and while asking, goes back
-    /// to the message.
+    /// to the message. On a phone it is Back, which keeps an edited message as a
+    /// draft instead of asking.
     fn request_close_compose(&mut self, cx: &mut Context<Self>) {
+        if self.mobile_layout && !self.compose_discard_prompt {
+            // A phone keeps what was written, as its mail apps do.
+            self.phone_compose_back(cx);
+            return;
+        }
         if self.compose_discard_prompt {
             self.compose_discard_prompt = false;
         } else if self.compose_dirty() {
@@ -4390,23 +4400,6 @@ impl MailApp {
             self.clear_compose();
         }
         cx.notify();
-    }
-
-    /// Before another dialog takes the composer's place. An unchanged composer
-    /// closes and this returns true; an edited one stays open, asks whether to
-    /// discard, and this returns false.
-    fn yield_compose(&mut self, cx: &mut Context<Self>) -> bool {
-        // The full-page composer stays where it is under another dialog.
-        if !self.compose_open || !self.mobile_layout {
-            return true;
-        }
-        if self.compose_dirty() {
-            self.compose_discard_prompt = true;
-            cx.notify();
-            return false;
-        }
-        self.clear_compose();
-        true
     }
 
     fn open_reply_all_compose(&mut self, cx: &mut Context<Self>) {
@@ -4841,25 +4834,7 @@ impl MailApp {
         self.persist_compose_draft(false, cx);
         let account_id = self.compose_account_id.clone();
         // Kept until SMTP accepts the message, so a failure loses nothing.
-        let snapshot = ComposeSnapshot {
-            account_id: account_id.clone(),
-            to: self.compose_to.as_str().to_string(),
-            cc: self.compose_cc.as_str().to_string(),
-            bcc: self.compose_bcc.as_str().to_string(),
-            show_cc: self.compose_show_cc,
-            show_bcc: self.compose_show_bcc,
-            subject: self.compose_subject.as_str().to_string(),
-            body: self.compose_body.buffer.as_str().to_string(),
-            rich_html: self.compose_rich_html,
-            attachments: self.compose_attachments.clone(),
-            in_reply_to: self.compose_in_reply_to.clone(),
-            references: self.compose_references.clone(),
-            draft: self.compose_draft.clone(),
-            kind: self.compose_kind,
-            reply_thread: self.compose_reply_thread.clone(),
-            reply_suffix: self.compose_reply_suffix.clone(),
-            reply_opened_rich: self.compose_reply_opened_rich,
-        };
+        let snapshot = self.compose_snapshot();
 
         if self.demo_mode {
             let att_metas = imap_smtp::attachment_meta_from_paths(&snapshot.attachments);
@@ -5186,9 +5161,6 @@ impl MailApp {
     }
 
     fn open_add_account(&mut self, cx: &mut Context<Self>) {
-        if !self.yield_compose(cx) {
-            return;
-        }
         self.palette_open = false;
         self.about_open = false;
         self.close_settings();
@@ -5206,9 +5178,6 @@ impl MailApp {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if !self.yield_compose(cx) {
-            return;
-        }
         self.palette_open = false;
         self.add_account_open = false;
         self.about_open = false;
@@ -5218,9 +5187,6 @@ impl MailApp {
     }
 
     pub(super) fn open_about(&mut self, cx: &mut Context<Self>) {
-        if !self.yield_compose(cx) {
-            return;
-        }
         self.palette_open = false;
         self.add_account_open = false;
         self.close_settings();
@@ -5684,9 +5650,6 @@ impl MailApp {
     }
 
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
-        if !self.yield_compose(cx) {
-            return;
-        }
         self.add_account_open = false;
         self.about_open = false;
         self.close_settings();
@@ -5728,10 +5691,6 @@ impl MailApp {
         }
         if self.source_view.is_some() {
             self.close_source_view(cx);
-            return;
-        }
-        if self.compose_open && self.mobile_layout {
-            self.request_close_compose(cx);
             return;
         }
         self.palette_open = false;
@@ -5906,6 +5865,7 @@ impl MailApp {
                 self.set_status("Undone");
             }
             UndoAction::Send { id } => self.cancel_send(id, cx),
+            UndoAction::ReopenCompose(snapshot) => self.reopen_compose(*snapshot, cx),
         }
     }
 
@@ -6079,7 +6039,7 @@ impl MailApp {
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(if mobile { 76.0 } else { 20.0 }))
+            .bottom(px(self.toast_bottom(mobile, theme)))
             .px(px(16.0))
             .flex()
             .flex_col()
@@ -6093,7 +6053,7 @@ impl MailApp {
                 .max_w(px(520.0))
                 .pl(px(14.0))
                 .pr(px(if toast.undo.is_some() { 6.0 } else { 14.0 }))
-                .py(px(8.0))
+                .py(px(if mobile && toast.undo.is_some() { 1.0 } else { 8.0 }))
                 .bg(theme.surf2)
                 .border_1()
                 .border_color(theme.line2)
@@ -6126,7 +6086,7 @@ impl MailApp {
                         ButtonVariant::Ghost,
                         theme,
                     )
-                    .h(theme.sp(26.0))
+                    .h(theme.sp(if mobile { 44.0 } else { 26.0 }))
                     .text_color(theme.sig)
                     .on_click(cx.listener(move |this, _, _, cx| this.undo_toast(id, cx))),
                 );
@@ -6189,6 +6149,8 @@ impl MailApp {
             Command::Close => {
                 if self.dialog_open() {
                     self.close_dialogs(cx);
+                } else if self.compose_open && self.mobile_layout {
+                    self.request_close_compose(cx);
                 } else if !self.show_onboarding {
                     self.close_selected_thread(cx);
                 }
@@ -6700,7 +6662,7 @@ impl MailApp {
                 self.close_find(cx);
                 cx.stop_propagation();
                 return;
-            } else if self.compose_open && self.active_input.is_compose() {
+            } else if self.compose_open && (self.active_input.is_compose() || self.mobile_layout) {
                 self.request_close_compose(cx);
                 cx.stop_propagation();
                 return;
@@ -7967,28 +7929,7 @@ impl MailApp {
             );
             let unread = self.store.custom_folder_unread_count(&mb.account_id, &mb.name);
             let indent = (row.depth.min(4) as f32) * 12.0;
-            let leaf = mb.leaf_name();
-            // The same label on two accounts (unified view) would otherwise
-            // be two identical rows.
-            let ambiguous = rows.iter().filter(|other| other.mailbox.leaf_name() == leaf).count() > 1;
-            let row_label = if ambiguous {
-                let tag = self
-                    .store
-                    .accounts
-                    .iter()
-                    .find(|a| a.id == mb.account_id)
-                    .map(|a| {
-                        if a.label.trim().is_empty() {
-                            a.email.clone()
-                        } else {
-                            a.label.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| mb.account_id.clone());
-                format!("{leaf} · {tag}")
-            } else {
-                leaf.to_string()
-            };
+            let row_label = self.folder_row_label(&rows, row);
 
             // A fixed-width slot keeps labels aligned whether or not a row has a chevron.
             let chevron: AnyElement = if row.has_children {
@@ -8914,7 +8855,7 @@ impl MailApp {
         let menu_open = self
             .context_menu
             .as_ref()
-            .is_some_and(|m| *m.target() == menu_target);
+            .is_some_and(|m| *m.target() == menu_target && !m.in_top_bar());
 
         let mut summary = if to_line.is_empty() {
             "to undisclosed recipients".to_string()
@@ -9563,7 +9504,8 @@ impl MailApp {
                 );
         }
 
-        if let Some(message_id) = latest_message_id {
+        // A phone has the menu in its top bar, which stays put while this scrolls away.
+        if !mobile && let Some(message_id) = latest_message_id {
             let target = ContextTarget::MessageMenu(message_id);
             icon_group = icon_group.child(
                 fl_icon_button_untipped("act-more", Icon::More, ButtonVariant::Ghost, None, theme)
@@ -9574,7 +9516,9 @@ impl MailApp {
                     })),
             );
         }
-        action_bar = action_bar.child(icon_group);
+        if !mobile {
+            action_bar = action_bar.child(icon_group);
+        }
 
         let reader_pad_x = if mobile { 12.0 } else { READER_PAD_X };
         let header_panel = fl_panel(theme, false, false)
@@ -9653,6 +9597,13 @@ impl MailApp {
             .flex_col();
         let mut child_ix = 0usize;
         let mut spans: Vec<ReaderSpan> = Vec::new();
+        // On a phone the subject and the replies scroll away with the conversation,
+        // leaving the message the room; the top bar keeps the actions in reach.
+        let mut header_panel = Some(header_panel);
+        if mobile && let Some(panel) = header_panel.take() {
+            thread_scroll = thread_scroll.child(div().pt(px(4.0)).pb(px(6.0)).child(panel));
+            child_ix += 1;
+        }
 
         let blocked_sender = thread
             .messages
@@ -10046,14 +9997,14 @@ impl MailApp {
             .flex()
             .flex_col()
             .children(self.render_error_banner(ErrorScope::Reader, theme, cx))
-            .child(
+            .children(header_panel.map(|panel| {
                 div()
                     .flex_shrink_0()
                     .px(px(reader_pad_x))
-                    .pt(px(if mobile { 12.0 } else { 16.0 }))
-                    .pb(px(if mobile { 6.0 } else { 8.0 }))
-                    .child(header_panel),
-            )
+                    .pt(px(16.0))
+                    .pb(px(8.0))
+                    .child(panel)
+            }))
             .children(self.render_find_bar(theme, cx))
             .child(scroll_port)
             .child(composer)
@@ -12086,6 +12037,10 @@ impl Render for MailApp {
             self.mobile_drawer_anim.jump_to(0.0);
             self.layout_class = layout.class;
         }
+        if layout.mobile && self.compose_open && self.selection_bar_visible() {
+            // A phone's composer takes the list's place, and its selection with it.
+            self.end_selection(cx);
+        }
         let decorations = window.window_decorations();
         let resize_inset = RESIZE_INSET;
 
@@ -12098,6 +12053,9 @@ impl Render for MailApp {
 
         let body_area: AnyElement = if self.show_onboarding {
             self.render_onboarding(&theme, viewport_w, viewport_h, cx)
+        } else if layout.mobile && self.compose_open {
+            // A phone writes on a page of its own, under the composer's top bar.
+            self.render_compose_modal(&theme, viewport_w, viewport_h, cx)
         } else if layout.mobile {
             if self.selected_thread_id.is_some() {
                 let reader_slide_x = 28.0 * (1.0 - self.mobile_reader_anim.value().clamp(0.0, 1.0));
@@ -12162,7 +12120,7 @@ impl Render for MailApp {
                         .flex()
                         .flex_col()
                         .bg(theme.bg)
-                        .child(self.render_compose_modal(&theme, viewport_w, viewport_h, true, cx)),
+                        .child(self.render_compose_modal(&theme, viewport_w, viewport_h, cx)),
                 )
             } else {
                 row.child(self.render_reading_pane(&theme, false, cx))
@@ -12252,12 +12210,6 @@ impl Render for MailApp {
                 "palette",
                 true,
                 self.render_command_palette(&theme, viewport_w, viewport_h, cx),
-            ))
-        } else if self.compose_open && layout.mobile {
-            Some((
-                "compose",
-                false,
-                self.render_compose_modal(&theme, viewport_w, viewport_h, false, cx),
             ))
         } else if self.folder_dialog.is_some() {
             Some((

@@ -1,6 +1,6 @@
 use crate::model::{
-    Account, AccountStatus, Address, Attachment, BodyBlock, FolderRole, MailStore, Message,
-    ProviderKind, Thread,
+    Account, AccountStatus, Address, Attachment, BodyBlock, FolderRole, MailStore, MailboxInfo,
+    Message, ProviderKind, Thread,
 };
 
 pub fn seed_store() -> MailStore {
@@ -472,5 +472,23 @@ pub fn seed_store() -> MailStore {
         })
         .collect();
 
-    MailStore::new(accounts, threads)
+    let mut store = MailStore::new(accounts, threads);
+    // Folders of the accounts' own, for the folder rail and the phone's drawer.
+    store.mailboxes = [
+        ("mail", "Projects"),
+        ("mail", "Projects/Harbor"),
+        ("mail", "Projects/Maple Street"),
+        ("mail", "Receipts"),
+        ("gmail", "Travel"),
+    ]
+    .into_iter()
+    .map(|(account, name)| MailboxInfo {
+        account_id: account.to_string(),
+        name: name.to_string(),
+        delimiter: Some("/".to_string()),
+        role: None,
+        unread_count: 0,
+    })
+    .collect();
+    store
 }

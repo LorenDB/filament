@@ -256,7 +256,8 @@ impl MailApp {
         viewport_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.show_onboarding {
+        // A phone's composer has the window to itself; the banner waits for the list.
+        if self.show_onboarding || (mobile && self.compose_open) {
             return None;
         }
         let problems = self.banner_problems();

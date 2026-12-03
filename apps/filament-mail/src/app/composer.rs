@@ -1,9 +1,10 @@
 //! The composer: who a message is from and to, its subject, a formatting
 //! toolbar, the message itself in the live Markdown editor Filament Edit uses,
-//! attachments, and Send. On the desktop it takes over the reading pane; the
-//! phone layout shows it as a dialog.
+//! attachments, and Send. On the desktop it takes over the reading pane; on a
+//! phone it is a page of its own (see `phone_compose`).
 
 use super::*;
+use super::phone_compose::{PhoneComposeLayout, phone_compose_layout};
 use filament_ui::{DRAG_TICK, FONT_MONO, RenderOptions};
 use gpui::{Div, Keystroke, anchored, deferred};
 use md_core::spell::save_personal_word_to;
@@ -328,18 +329,24 @@ impl MailApp {
 
     // ---- rendering -------------------------------------------------------------------
 
-    /// The composer. `page` is the desktop layout: it takes over the reading pane
-    /// (beside the rail and list) until the message is sent, saved or closed.
-    /// Otherwise it is the dialog the phone layout uses.
+    /// The composer: a page that takes over the reading pane on the desktop
+    /// (beside the rail and list) and the window on a phone, until the message is
+    /// sent, saved or closed.
     pub(super) fn render_compose_modal(
         &self,
         theme: &FilamentTheme,
         viewport_w: f32,
         viewport_h: Pixels,
-        page: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
+        // A phone has the title, Back, Send and the menu in its top bar.
+        let phone = self.mobile_layout;
+        let mobile = phone || viewport_w < MOBILE_BREAKPOINT_WIDTH;
+        let parts = if phone {
+            phone_compose_layout(f32::from(viewport_h), theme.scale, self.compose_focus())
+        } else {
+            PhoneComposeLayout::FULL
+        };
         let send_error = self
             .compose_error
             .as_ref()
@@ -362,28 +369,22 @@ impl MailApp {
 
         let drop_sig = theme.sig;
         let drop_bg = theme.surf2;
-        let modal_h = (viewport_h - dialog_top(viewport_h) - px(16.0)).max(px(320.0));
         div()
             .id("compose-modal-panel")
             .occlude()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(page, |p| p.size_full().min_h_0().bg(theme.bg))
-            .when(!page, |p| {
-                p.w(responsive_modal_width(viewport_w, 720.0))
-                    .h(modal_h)
-                    .bg(theme.surf)
-                    .border_1()
-                    .border_color(theme.line)
-            })
+            .size_full()
+            .min_h_0()
+            .bg(theme.bg)
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_color(drop_sig).bg(drop_bg)
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.attach_paths_to_compose(paths.paths().to_vec(), cx);
             }))
-            .child(self.render_compose_header(theme, page, gutter, cx))
+            .when(!phone, |p| p.child(self.render_compose_header(theme, gutter, cx)))
             .when(!notices.is_empty(), |p| {
                 p.child(
                     div()
@@ -396,13 +397,24 @@ impl MailApp {
                         .children(notices),
                 )
             })
-            .child(self.render_envelope(theme, gutter, cx))
-            .child(self.render_compose_toolbar(theme, gutter, mobile, cx))
+            .map(|p| {
+                if parts.envelope {
+                    p.child(self.render_envelope(parts.from, theme, gutter, cx))
+                } else {
+                    p.child(self.render_envelope_summary(theme, gutter, cx))
+                }
+            })
+            .when(parts.toolbar, |p| {
+                p.child(self.render_compose_toolbar(theme, gutter, mobile, cx))
+            })
             .child(self.render_compose_body(theme, gutter, cx))
             .when(!self.compose_attachments.is_empty(), |p| {
                 p.child(self.render_compose_attachments(theme, gutter, cx))
             })
-            .child(self.render_compose_footer(theme, gutter, mobile, cx))
+            // A phone sends from its top bar and keeps the rest in its menu.
+            .when(!phone || self.compose_discard_prompt, |p| {
+                p.child(self.render_compose_footer(theme, gutter, mobile, cx))
+            })
             .into_any_element()
     }
 
@@ -410,12 +422,11 @@ impl MailApp {
     fn render_compose_header(
         &self,
         theme: &FilamentTheme,
-        page: bool,
         gutter: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let subject = self.compose_subject.as_str().trim();
-        let title = if page && !subject.is_empty() {
+        let title = if !subject.is_empty() {
             subject.to_string()
         } else {
             self.compose_kind.title().to_string()
@@ -482,9 +493,11 @@ impl MailApp {
             )
     }
 
-    /// From, To, Cc, Bcc and Subject, one labelled row each.
+    /// From (unless `with_from` is false), To, Cc, Bcc and Subject, one labelled
+    /// row each.
     fn render_envelope(
         &self,
+        with_from: bool,
         theme: &FilamentTheme,
         gutter: Pixels,
         cx: &mut Context<Self>,
@@ -522,7 +535,7 @@ impl MailApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .child(self.render_from_row(theme, gutter, cx))
+            .when(with_from, |col| col.child(self.render_from_row(theme, gutter, cx)))
             .child(self.envelope_row(
                 "To",
                 ActiveInput::ComposeTo,
@@ -652,7 +665,7 @@ impl MailApp {
                         }),
                     )
             });
-        envelope_frame("From", false, false, theme, gutter)
+        envelope_frame("From", false, false, self.envelope_row_h(theme), theme, gutter)
             .child(div().flex_1().min_w_0().flex().items_center().child(sender))
     }
 
@@ -705,9 +718,16 @@ impl MailApp {
             .flex()
             .flex_col()
             .child(
-                envelope_frame(label, active, error.is_some(), theme, gutter)
-                    .child(text_field)
-                    .children(trailing),
+                envelope_frame(
+                    label,
+                    active,
+                    error.is_some(),
+                    self.envelope_row_h(theme),
+                    theme,
+                    gutter,
+                )
+                .child(text_field)
+                .children(trailing),
             )
             .children(suggestions)
             .children(error.map(|message| {
@@ -731,8 +751,8 @@ impl MailApp {
     ) -> impl IntoElement {
         div()
             .id(id)
-            .px(px(8.0))
-            .h(theme.sp(26.0))
+            .px(px(if self.mobile_layout { 10.0 } else { 8.0 }))
+            .h(theme.sp(if self.mobile_layout { 40.0 } else { 26.0 }))
             .flex()
             .items_center()
             .text_color(theme.mute)
@@ -845,7 +865,8 @@ impl MailApp {
         div()
             .flex_shrink_0()
             .px(gutter)
-            .py(px(8.0))
+            .py(px(if self.mobile_layout { 2.0 } else { 8.0 }))
+            .when(self.mobile_layout, |bar| bar.min_h(theme.sp(44.0)))
             .border_b_1()
             .border_color(theme.line.opacity(0.45))
             .flex()
@@ -873,7 +894,7 @@ impl MailApp {
         div()
             .id(id)
             .px(px(10.0))
-            .h(theme.sp(26.0))
+            .h(theme.sp(if self.mobile_layout { 36.0 } else { 26.0 }))
             .flex()
             .items_center()
             .text_size(theme.sz(12.5))
@@ -927,8 +948,8 @@ impl MailApp {
         };
         div()
             .id(SharedString::from(format!("fmt-{format:?}")))
-            .min_w(theme.sp(30.0))
-            .h(theme.sp(28.0))
+            .min_w(theme.sp(if self.mobile_layout { 40.0 } else { 30.0 }))
+            .h(theme.sp(if self.mobile_layout { 40.0 } else { 28.0 }))
             .px(px(6.0))
             .flex()
             .items_center()
@@ -1025,7 +1046,7 @@ impl MailApp {
         div()
             .relative()
             .flex_1()
-            .min_h(theme.sp(120.0))
+            .min_h(theme.sp(if self.mobile_layout { 48.0 } else { 120.0 }))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -1244,11 +1265,12 @@ fn envelope_frame(
     label: &'static str,
     active: bool,
     error: bool,
+    min_h: Pixels,
     theme: &FilamentTheme,
     gutter: Pixels,
 ) -> Div {
     div()
-        .min_h(theme.sp(42.0))
+        .min_h(min_h)
         .px(gutter)
         .flex()
         .flex_row()

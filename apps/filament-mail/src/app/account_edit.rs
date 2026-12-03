@@ -8,9 +8,6 @@ impl MailApp {
         let Some(cfg) = self.config.accounts.iter().find(|a| a.id == account_id).cloned() else {
             return;
         };
-        if !self.yield_compose(cx) {
-            return;
-        }
         self.palette_open = false;
         self.about_open = false;
         self.close_settings();

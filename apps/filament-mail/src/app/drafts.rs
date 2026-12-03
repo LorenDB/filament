@@ -200,6 +200,14 @@ impl MailApp {
 
     /// Throws the open composer away, along with its saved draft.
     pub(super) fn discard_compose(&mut self, cx: &mut Context<Self>) {
+        self.drop_compose(cx);
+        self.set_status("Discarded message");
+        cx.notify();
+    }
+
+    /// Empties and closes the composer, removing its saved draft (and, for an
+    /// expanded reply, the reply box's).
+    pub(super) fn drop_compose(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.compose_reply_thread.clone() {
             self.clear_quick_reply_thread(&thread);
         }
@@ -207,8 +215,29 @@ impl MailApp {
             self.remove_draft(&account, &row, Some(cx));
         }
         self.clear_compose();
-        self.set_status("Discarded message");
-        cx.notify();
+    }
+
+    /// The composer as it is now, to send or to bring back.
+    pub(super) fn compose_snapshot(&self) -> ComposeSnapshot {
+        ComposeSnapshot {
+            account_id: self.compose_account_id.clone(),
+            to: self.compose_to.as_str().to_string(),
+            cc: self.compose_cc.as_str().to_string(),
+            bcc: self.compose_bcc.as_str().to_string(),
+            show_cc: self.compose_show_cc,
+            show_bcc: self.compose_show_bcc,
+            subject: self.compose_subject.as_str().to_string(),
+            body: self.compose_body.buffer.as_str().to_string(),
+            rich_html: self.compose_rich_html,
+            attachments: self.compose_attachments.clone(),
+            in_reply_to: self.compose_in_reply_to.clone(),
+            references: self.compose_references.clone(),
+            draft: self.compose_draft.clone(),
+            kind: self.compose_kind,
+            reply_thread: self.compose_reply_thread.clone(),
+            reply_suffix: self.compose_reply_suffix.clone(),
+            reply_opened_rich: self.compose_reply_opened_rich,
+        }
     }
 
     /// Saves the composer shortly after the last edit. An expanded reply is saved

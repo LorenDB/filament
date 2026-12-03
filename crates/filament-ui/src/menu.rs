@@ -1,4 +1,5 @@
-//! Filament `Menu`: a `surf` panel with a `line` edge holding 36px action rows.
+//! Filament `Menu`: a `surf` panel with a `line` edge holding 36px action rows (44px
+//! for touch, with [`fl_menu_with_row_height`]).
 //!
 //! The highlighted row (pointer or keyboard) gets `surf2` plus a 1px `ink` inset, per the
 //! Menu spec. `danger` rows are `sig`, the only colour in the menu; `disabled` rows stay
@@ -14,6 +15,8 @@ use std::rc::Rc;
 
 /// Minimum menu width, from the Menu spec.
 pub const MENU_MIN_WIDTH: f32 = 200.0;
+/// Row height for menus used by touch, where a 36px row is too small to hit.
+pub const MENU_TOUCH_ROW_HEIGHT: f32 = 44.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
@@ -110,6 +113,28 @@ pub fn fl_menu(
     on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
     on_highlight: impl Fn(&Option<usize>, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    fl_menu_with_row_height(
+        id,
+        items,
+        highlighted,
+        CONTROL_MD,
+        theme,
+        on_select,
+        on_highlight,
+    )
+}
+
+/// [`fl_menu`] with rows `row_height` tall (before zoom) instead of 36px: a touch
+/// layout uses [`MENU_TOUCH_ROW_HEIGHT`], so every row is a comfortable target.
+pub fn fl_menu_with_row_height(
+    id: impl Into<ElementId>,
+    items: &[MenuItem],
+    highlighted: Option<usize>,
+    row_height: f32,
+    theme: &FilamentTheme,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    on_highlight: impl Fn(&Option<usize>, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let on_select = Rc::new(on_select);
     let on_highlight = Rc::new(on_highlight);
 
@@ -149,7 +174,7 @@ pub fn fl_menu(
 
         let mut row = div()
             .id(("menu-item", idx))
-            .h(theme.sp(CONTROL_MD))
+            .h(theme.sp(row_height))
             .px(px(SPACE_12))
             .flex()
             .flex_row()
