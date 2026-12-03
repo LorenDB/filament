@@ -1,6 +1,7 @@
 //! Find in message: a search bar over the open conversation. Matches in plain-text
 //! messages are highlighted and scrolled to; a rendered HTML message is searched through
-//! its text and the search scrolls to that message.
+//! its text and the search scrolls to that message. A message whose hidden quoted history
+//! holds a match shows it while that search lasts, and keeps it shown once Find closes.
 
 use super::*;
 use std::ops::Range;
@@ -61,6 +62,7 @@ impl MailApp {
         self.find_open = false;
         self.find_matches.clear();
         self.find_current = 0;
+        self.quotes.keep_found();
         if self.active_input == ActiveInput::Find {
             self.active_input = ActiveInput::None;
         }
@@ -73,6 +75,7 @@ impl MailApp {
         self.find_current = 0;
         let mut found: Vec<FindMatch> = Vec::new();
         let needle = self.find_query.as_str().to_string();
+        self.open_quotes_for_find(&needle, cx);
         let Some(thread) = self
             .selected_thread_id
             .as_deref()

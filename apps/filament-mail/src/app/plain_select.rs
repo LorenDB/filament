@@ -65,10 +65,12 @@ impl MailApp {
         let Some(drag) = self.plain_drag.clone() else {
             return;
         };
-        let Some(views) = self.plain_views.get(&drag.key).cloned() else {
+        let Some(mut views) = self.plain_views.get(&drag.key).cloned() else {
             self.plain_drag = None;
             return;
         };
+        // The hidden quoted history isn't selected.
+        views.truncate(self.shown_plain_views(&drag.key, views.len()).max(drag.anchor_view + 1));
         if views.is_empty() {
             return;
         }

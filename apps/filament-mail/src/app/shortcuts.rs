@@ -42,6 +42,8 @@ pub(super) enum Command {
     SavePdf,
     Sync,
     ToggleHtml,
+    /// Show or hide the quoted history of every message in the open conversation.
+    ToggleQuotedText,
     AddAccount,
     FilterAll,
     FilterUnread,
@@ -55,7 +57,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 32] = [
+    pub(super) const ALL: [Self; 33] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -82,6 +84,7 @@ impl Command {
         Self::SavePdf,
         Self::Sync,
         Self::ToggleHtml,
+        Self::ToggleQuotedText,
         Self::AddAccount,
         Self::FilterAll,
         Self::FilterUnread,
@@ -115,6 +118,7 @@ impl Command {
             Self::SavePdf => "save_pdf",
             Self::Sync => "sync",
             Self::ToggleHtml => "toggle_html",
+            Self::ToggleQuotedText => "toggle_quoted_text",
             Self::AddAccount => "add_account",
             Self::FilterAll => "filter_all",
             Self::FilterUnread => "filter_unread",
@@ -153,6 +157,7 @@ impl Command {
             Self::SavePdf => "Save the open conversation as PDF",
             Self::Sync => "Sync all accounts",
             Self::ToggleHtml => "Toggle HTML / plain text",
+            Self::ToggleQuotedText => "Show / hide quoted text",
             Self::AddAccount => "Add mail account",
             Self::FilterAll => "Show all conversations",
             Self::FilterUnread => "Show unread only",
@@ -207,6 +212,7 @@ impl Command {
             Self::SavePdf => &[],
             Self::Sync => &["f5"],
             Self::ToggleHtml => &[],
+            Self::ToggleQuotedText => &[],
             Self::AddAccount => &[],
             Self::FilterAll => &[],
             Self::FilterUnread => &[],

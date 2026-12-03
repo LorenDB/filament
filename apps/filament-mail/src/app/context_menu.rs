@@ -1003,7 +1003,9 @@ impl MailApp {
                 if let T::Message { message_id, .. } = &target
                     && let Some(views) = self.plain_body_views(message_id).cloned()
                 {
-                    for view in views {
+                    // Not the hidden quoted history.
+                    let shown = self.shown_plain_views(message_id, views.len());
+                    for view in views.into_iter().take(shown) {
                         view.update(cx, |v, cx| {
                             v.select_all();
                             cx.notify();

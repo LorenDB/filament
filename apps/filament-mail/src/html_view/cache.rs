@@ -4,7 +4,7 @@
 //! `capacity` inactive views are kept (most recently displayed first) so going
 //! back and forth between threads doesn't re-render.
 
-use super::BlitzHtmlView;
+use super::{BlitzHtmlView, QuoteMode};
 use gpui::{Entity, Subscription};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -15,6 +15,8 @@ pub struct HtmlViewKey {
     /// original colors).
     pub adapted: bool,
     pub remote: bool,
+    /// Whether the email's quoted history is hidden.
+    pub quotes: QuoteMode,
 }
 
 /// Generic core, kept free of GPUI types so it can be unit tested.

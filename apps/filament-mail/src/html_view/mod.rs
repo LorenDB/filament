@@ -10,6 +10,7 @@
 
 mod cache;
 mod net;
+mod quotes;
 mod tiles;
 mod worker;
 
@@ -78,6 +79,18 @@ impl HtmlPalette {
     }
 }
 
+/// What to do with an email's trailing quoted history (the earlier messages a
+/// reply repeats below itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuoteMode {
+    /// Leave it alone, and don't look for it (a forward is read in full).
+    Off,
+    /// Leave it out of the rendering.
+    Hide,
+    /// Show it, but still report that there is some.
+    Show,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HtmlRenderOptions {
     pub palette: HtmlPalette,
@@ -90,6 +103,7 @@ pub struct HtmlRenderOptions {
     pub load_cid_parts: bool,
     /// User text/UI zoom multiplier (`1.0` = 100%).
     pub zoom: f32,
+    pub quotes: QuoteMode,
 }
 
 #[cfg(target_os = "linux")]
@@ -326,6 +340,8 @@ pub struct BlitzHtmlView {
     cursor_style: CursorStyle,
     dragging: bool,
     selected_text: Option<String>,
+    /// The email has trailing quoted history (hidden or shown, per its options).
+    quoted_history: bool,
     _events: Task<()>,
 }
 
@@ -432,6 +448,7 @@ impl BlitzHtmlView {
             cursor_style: CursorStyle::Arrow,
             dragging: false,
             selected_text: None,
+            quoted_history: false,
             _events: events,
         }
     }
@@ -447,6 +464,11 @@ impl BlitzHtmlView {
 
     pub fn selected_text(&self) -> Option<String> {
         self.selected_text.clone()
+    }
+
+    /// Whether the email has quoted history that its [`QuoteMode`] hides or shows.
+    pub fn has_quoted_history(&self) -> bool {
+        self.quoted_history
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
@@ -527,6 +549,7 @@ impl BlitzHtmlView {
                         selection,
                     }),
                     ViewEvent::Clipboard(text) => clipboard = Some(text),
+                    ViewEvent::QuotedHistory => self.quoted_history = true,
                 }
             }
         }

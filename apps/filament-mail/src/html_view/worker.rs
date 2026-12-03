@@ -8,8 +8,9 @@
 //! completions wake them explicitly, so nothing polls.
 
 use super::{
-    HtmlRenderOptions, email_ua_stylesheet,
+    HtmlRenderOptions, QuoteMode, email_ua_stylesheet,
     net::{DocNet, EmailNetProvider},
+    quotes,
     tiles::{
         LayoutKey, TILE_PX, TileGeom, expand_range, tile_count, tile_geom, tile_intersects,
         tiles_for_range, total_px,
@@ -158,6 +159,9 @@ pub enum ViewEvent {
         selection: Option<String>,
     },
     Clipboard(String),
+    /// The email has trailing quoted history; with [`QuoteMode::Hide`] it was
+    /// left out. Sent once, before the first layout.
+    QuotedHistory,
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +472,15 @@ impl DocSlot {
             .opts
             .adapt_dark
             .then(|| html_dark::dark_support(&args.html));
-        let doc = super::parse_email_html(&args.html, config);
+        let mut doc = super::parse_email_html(&args.html, config);
+        let quoted = match args.opts.quotes {
+            QuoteMode::Off => false,
+            QuoteMode::Hide => quotes::hide_quoted_history(&mut doc),
+            QuoteMode::Show => quotes::quoted_history(&doc).is_some(),
+        };
+        if quoted {
+            let _ = args.events.send(ViewEvent::QuotedHistory);
+        }
         let timing = super::timing_enabled();
         if timing {
             eprintln!(

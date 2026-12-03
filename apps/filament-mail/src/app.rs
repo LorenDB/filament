@@ -12,6 +12,7 @@ mod suggest;
 mod panes;
 mod plain_select;
 mod print;
+mod quotes;
 mod shortcuts;
 mod source;
 
@@ -198,6 +199,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Toggle Rich HTML / Plain reader",
         command: Command::ToggleHtml,
+    },
+    PaletteCommand {
+        label: "Show / hide quoted text",
+        command: Command::ToggleQuotedText,
     },
     PaletteCommand {
         label: "Filter: All conversations",
@@ -1052,6 +1057,8 @@ pub struct MailApp {
     hovered_link: Option<String>,
     /// Read messages currently collapsed in long threads (3+ messages).
     collapsed_messages: HashSet<String>,
+    /// Messages of the open conversation that show their quoted history.
+    quotes: quotes::QuoteToggles,
     plain_views: HashMap<String, Vec<Entity<SelectableText>>>,
     /// A drag selection under way across a plain-text message's blocks.
     plain_drag: Option<plain_select::PlainDrag>,
@@ -1522,6 +1529,7 @@ impl MailApp {
             html_original_colors: HashSet::new(),
             hovered_link: None,
             collapsed_messages: HashSet::new(),
+            quotes: Default::default(),
             plain_views: HashMap::new(),
             plain_drag: None,
             context_menu: None,
@@ -2197,6 +2205,7 @@ impl MailApp {
         if self.selected_thread_id.as_deref() != Some(thread_id.as_str()) {
             // A failure from the last conversation does not follow to the next.
             self.errors.retain(|e| e.scope != ErrorScope::Reader);
+            self.quotes.clear();
             self.stash_quick_reply();
             self.restore_quick_reply(&thread_id);
             if self.active_input == ActiveInput::QuickReply {
@@ -2288,6 +2297,7 @@ impl MailApp {
         self.hovered_link = None;
         self.allow_remote_images_once = false;
         self.collapsed_messages.clear();
+        self.quotes.clear();
         self.park_html_views(cx);
         self.plain_views.clear();
         self.active_input = ActiveInput::None;
@@ -2350,6 +2360,7 @@ impl MailApp {
             dark,
             adapted: dark && !self.html_original_colors.contains(&msg.id),
             remote: self.remote_images_allowed(msg),
+            quotes: self.html_quote_mode(msg),
         }
     }
 
@@ -2424,7 +2435,7 @@ impl MailApp {
             let Some(raw_html) = msg.raw_html.clone() else {
                 continue;
             };
-            let placeholder = Self::plain_text_of_message(msg);
+            let placeholder = Self::html_placeholder(msg, key.quotes);
             let message_id = msg.id.clone();
             let opts = HtmlRenderOptions {
                 palette: if key.dark && !key.adapted && paper_bg { paper } else { palette },
@@ -2432,6 +2443,7 @@ impl MailApp {
                 allow_remote_images: key.remote,
                 load_cid_parts,
                 zoom,
+                quotes: key.quotes,
             };
             let view = cx.new(|cx| {
                 BlitzHtmlView::new(&message_id, raw_html, placeholder, opts, cx)
@@ -2595,6 +2607,7 @@ impl MailApp {
             self.selected_thread_id = None;
             self.allow_remote_images_once = false;
             self.collapsed_messages.clear();
+            self.quotes.clear();
             self.park_html_views(cx);
             self.plain_views.clear();
             if self.active_input == ActiveInput::QuickReply {
@@ -6107,6 +6120,7 @@ impl MailApp {
             }
             Command::Sync => self.trigger_sync(cx),
             Command::ToggleHtml => self.toggle_prefer_html(cx),
+            Command::ToggleQuotedText => self.toggle_all_quotes(cx),
             Command::AddAccount => self.open_add_account(cx),
             Command::FilterAll => self.set_filter(FilterMode::All, cx),
             Command::FilterUnread => self.set_filter(FilterMode::Unread, cx),
@@ -8967,6 +8981,7 @@ impl MailApp {
                     .flex()
                     .flex_col()
                     .child(view.clone())
+                    .children(self.html_quote_toggle(msg, view, theme, cx))
                     .into_any_element()
             } else {
                 div()
@@ -8980,7 +8995,16 @@ impl MailApp {
             let cached = self.plain_views.get(&pkey);
             let mut si = 0usize;
             let mut body_col = div().flex().flex_col().gap(px(10.0));
-            for block in &msg.body_blocks {
+            let quotes = self.plain_quote_section(msg);
+            for (block_index, block) in msg.body_blocks.iter().enumerate() {
+                if let Some((start, shown)) = quotes
+                    && block_index == start
+                {
+                    body_col = body_col.child(self.render_quote_toggle(&msg.id, shown, theme, cx));
+                    if !shown {
+                        break;
+                    }
+                }
                 match block {
                     BodyBlock::Heading(text) => {
                         let node: AnyElement = cached

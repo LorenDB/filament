@@ -12,7 +12,7 @@
 //!   and without unresponsive tracking-pixel hosts.
 
 use super::{
-    HtmlPalette, HtmlRenderOptions,
+    HtmlPalette, HtmlRenderOptions, QuoteMode,
     tiles::{LayoutKey, tiles_for_range, total_px},
     worker::{self, Cmd, CreateArgs, ViewEvent, ViewId},
 };
@@ -36,6 +36,7 @@ fn opts() -> HtmlRenderOptions {
         allow_remote_images: false,
         load_cid_parts: false,
         zoom: 1.0,
+        quotes: QuoteMode::Off,
     }
 }
 
@@ -51,6 +52,8 @@ struct Harness {
     tile_images: HashMap<u32, Arc<gpui::RenderImage>>,
     links: Vec<String>,
     menus: Vec<Option<String>>,
+    /// The worker reported quoted history.
+    quoted: bool,
 }
 
 impl Harness {
@@ -89,6 +92,7 @@ impl Harness {
                 tile_images: HashMap::new(),
                 links: Vec::new(),
                 menus: Vec::new(),
+                quoted: false,
             },
             ui_cost,
         )
@@ -154,6 +158,7 @@ impl Harness {
             }
             ViewEvent::OpenLink(url) => self.links.push(url),
             ViewEvent::ContextMenu { link, .. } => self.menus.push(link),
+            ViewEvent::QuotedHistory => self.quoted = true,
             _ => {}
         }
     }
@@ -453,6 +458,50 @@ fn worker_dark_adaptation_respects_opt_out_and_dark_support() {
         partial[0] < 40 && partial[1] < 40 && partial[2] < 40,
         "expected a partial dark media query to still be adapted, got {partial:?}"
     );
+}
+
+/// A Gmail reply: 100 px of its own, then the quoted message, an 800 px table.
+const GMAIL_REPLY: &str = r#"<html><body style="margin:0">
+    <div dir="ltr" style="height:100px">Friday works for me.</div>
+    <div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, Nov 24,
+      2025 at 9:12 AM Priya &lt;<a href="mailto:p@example.com">p@example.com</a>&gt; wrote:<br></div>
+      <blockquote class="gmail_quote" style="margin:0 0 0 .8ex;padding-left:1ex">
+        <table width="800" cellpadding="0" cellspacing="0" style="width:800px">
+          <tr><td style="height:400px">Can we meet on Friday?</td></tr>
+        </table></blockquote></div>
+    </body></html>"#;
+
+#[test]
+fn worker_hides_quoted_history_and_shows_it_again() {
+    // Lays the reply out `width` px wide with `quotes`: (key, content height, reported).
+    let render = |quotes: QuoteMode, width: f32| -> (LayoutKey, f32, bool) {
+        let mut o = opts();
+        o.quotes = quotes;
+        let (mut h, _) = Harness::new_with_opts(GMAIL_REPLY.to_string(), o);
+        let want = LayoutKey::new(width, 1.0, 1.0);
+        h.viewport(width, 1.0, (0.0, 800.0));
+        assert!(h.wait_covered(want, (0.0, 800.0), Duration::from_secs(60)).is_some());
+        (h.key.unwrap(), h.content_h.unwrap(), h.quoted)
+    };
+
+    // Hidden: only the reply's own 100 px, which fits a narrow pane unshrunk.
+    let (key, hidden_h, found) = render(QuoteMode::Hide, 400.0);
+    assert!(found, "hidden history is reported");
+    assert!((hidden_h - 100.0).abs() < 2.0, "hidden height {hidden_h}");
+    assert_eq!(key.fit_milli, 1000, "{key:?}");
+
+    // Shown: the whole message, and its wide table shrinks it to fit the pane.
+    let (key, shown_h, found) = render(QuoteMode::Show, 400.0);
+    assert!(found, "shown history is reported too");
+    assert!(key.fit_milli < 520, "{key:?}");
+    assert!(shown_h > hidden_h * 2.0, "shown height {shown_h}");
+
+    // In a pane wide enough for the table, the full height, as without quote handling.
+    let (key, shown_h, _) = render(QuoteMode::Show, 1000.0);
+    let (off_key, off_h, found) = render(QuoteMode::Off, 1000.0);
+    assert!(!found, "Off doesn't look for history");
+    assert_eq!(key, off_key);
+    assert!(shown_h > 500.0 && (shown_h - off_h).abs() < 0.5, "{shown_h} vs {off_h}");
 }
 
 // ---------------------------------------------------------------------------

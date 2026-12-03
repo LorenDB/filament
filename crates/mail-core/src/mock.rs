@@ -91,6 +91,15 @@ pub fn seed_store() -> MailStore {
                             "Budget table is ready for finance.".to_string(),
                             "Visitor guide still needs a final pass on the map page.".to_string(),
                         ]),
+                        // Quoted history, hidden behind "Show quoted text".
+                        BodyBlock::Paragraph(
+                            "On Tue, Nov 25, 2025 at 17:19, Priya Shah <priya@northwind.example> wrote:"
+                                .to_string(),
+                        ),
+                        BodyBlock::Quote(
+                            "I read through the planning draft. The timeline is clear, and the budget section matches what finance asked for last month.\n\nFriday 10:30  review draft\nMonday       send to finance"
+                                .to_string(),
+                        ),
                     ],
                     raw_html: None,
                     has_remote_images: false,
@@ -161,6 +170,68 @@ pub fn seed_store() -> MailStore {
                 sort_epoch: 19,
                 ..Default::default()
             }],
+        },
+        Thread {
+            id: "thr-9".to_string(),
+            account_id: "gmail".to_string(),
+            folder: FolderRole::Inbox,
+            imap_mailbox: None,
+            subject: "Re: Stall at the Pier 4 night market".to_string(),
+            snippet: "Stall 12 is yours, next to the info booth.".to_string(),
+            last_timestamp: "15:40".to_string(),
+            unread: false,
+            flagged: false,
+            messages: vec![
+                Message {
+                    id: "msg-110".to_string(),
+                    from: Address::new("Jordan Hale", "jordan@mailbox.example"),
+                    to: vec![Address::new("Maya Chen", "maya@harbor.example")],
+                    timestamp: "09:12".to_string(),
+                    body_blocks: vec![
+                        BodyBlock::Paragraph("Hi Maya,".to_string()),
+                        BodyBlock::Paragraph(
+                            "Is a stall still free at the Pier 4 night market on Saturday? We'd bring the visitor guides and a table."
+                                .to_string(),
+                        ),
+                        BodyBlock::Paragraph("Jordan".to_string()),
+                    ],
+                    raw_html: Some(
+                        r#"<div dir="ltr">Hi Maya,<div><br></div><div>Is a stall still free at the Pier 4 night market on Saturday? We'd bring the visitor guides and a table.</div><div><br></div><div>Jordan</div></div>"#
+                            .to_string(),
+                    ),
+                    sort_epoch: 11,
+                    ..Default::default()
+                },
+                // A Gmail reply: the quoted history is hidden behind "Show quoted text".
+                Message {
+                    id: "msg-111".to_string(),
+                    from: Address::new("Maya Chen", "maya@harbor.example"),
+                    to: vec![Address::new("Jordan Hale", "jordan@mailbox.example")],
+                    timestamp: "15:40".to_string(),
+                    body_blocks: vec![
+                        BodyBlock::Paragraph("Hi Jordan,".to_string()),
+                        BodyBlock::Paragraph(
+                            "Stall 12 is yours, next to the info booth. Setup starts at 16:00; bring your own table cover."
+                                .to_string(),
+                        ),
+                        BodyBlock::Paragraph("Maya".to_string()),
+                        BodyBlock::Paragraph(
+                            "On Mon, Nov 24, 2025 at 9:12 AM Jordan Hale <jordan@mailbox.example> wrote:"
+                                .to_string(),
+                        ),
+                        BodyBlock::Quote(
+                            "Hi Maya,\n\nIs a stall still free at the Pier 4 night market on Saturday? We'd bring the visitor guides and a table.\n\nJordan"
+                                .to_string(),
+                        ),
+                    ],
+                    raw_html: Some(
+                        r#"<div dir="ltr">Hi Jordan,<div><br></div><div>Stall 12 is yours, next to the info booth. Setup starts at 16:00; bring your own table cover.</div><div><br></div><div>Maya</div></div><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, Nov 24, 2025 at 9:12 AM Jordan Hale &lt;<a href="mailto:jordan@mailbox.example">jordan@mailbox.example</a>&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">Hi Maya,<div><br></div><div>Is a stall still free at the Pier 4 night market on Saturday? We'd bring the visitor guides and a table.</div><div><br></div><div>Jordan</div></div></blockquote></div>"#
+                            .to_string(),
+                    ),
+                    sort_epoch: 18,
+                    ..Default::default()
+                },
+            ],
         },
         Thread {
             id: "thr-3".to_string(),

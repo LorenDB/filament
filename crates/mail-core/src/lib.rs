@@ -10,6 +10,7 @@ pub mod mock;
 pub mod model;
 pub mod oauth;
 pub mod provider;
+pub mod quotes;
 pub mod report;
 pub mod secrets;
 pub mod storage;
