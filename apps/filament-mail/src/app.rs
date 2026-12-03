@@ -6,6 +6,7 @@ mod drafts;
 mod find;
 mod folders;
 mod ime;
+mod keyboard;
 mod links;
 mod mobile;
 mod moving;
@@ -98,6 +99,8 @@ enum ActiveInput {
     SettingsSignature,
     Find,
     FolderName,
+    /// The filter box of the Move to dialog.
+    MoveFilter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +240,26 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Quit Filament Mail",
         command: Command::Quit,
+    },
+    PaletteCommand {
+        label: "Undo last action",
+        command: Command::Undo,
+    },
+    PaletteCommand {
+        label: "Move conversation to folder…",
+        command: Command::MoveTo,
+    },
+    PaletteCommand {
+        label: "Report spam / Not spam",
+        command: Command::ReportSpam,
+    },
+    PaletteCommand {
+        label: "Next message in conversation",
+        command: Command::NextMessage,
+    },
+    PaletteCommand {
+        label: "Previous message in conversation",
+        command: Command::PreviousMessage,
     },
 ];
 
@@ -954,6 +977,8 @@ pub struct MailApp {
     /// "Move to" dialog, for these conversations.
     move_dialog: Option<Vec<String>>,
     move_scroll: ScrollHandle,
+    move_filter: TextBuffer,
+    move_index: usize,
     /// Conversations moving to a folder on the server, hidden until it finishes.
     moving_threads: HashSet<String>,
     /// Accounts that need the person: the banner's state (`app/account_problems.rs`).
@@ -1034,6 +1059,8 @@ pub struct MailApp {
     reader_scroll: ScrollHandle,
     /// The thread `reader_scroll` belongs to; another thread starts at the top.
     reader_scroll_thread: Option<String>,
+    /// The message the last next/previous-message key went to (`app/keyboard.rs`).
+    reader_cursor: Option<String>,
     reply_scroll: ScrollHandle,
     compose_fields_scroll: ScrollHandle,
     /// Ticks while the mouse drags in the composer's body, to scroll it when
@@ -1459,6 +1486,8 @@ impl MailApp {
             multi_anchor: None,
             move_dialog: None,
             move_scroll: ScrollHandle::new(),
+            move_filter: TextBuffer::new(),
+            move_index: 0,
             moving_threads: HashSet::new(),
             problems: Default::default(),
             compose_discard_prompt: false,
@@ -1519,6 +1548,7 @@ impl MailApp {
             rail_scroll: ScrollHandle::new(),
             reader_scroll: ScrollHandle::new(),
             reader_scroll_thread: None,
+            reader_cursor: None,
             reply_scroll: ScrollHandle::new(),
             compose_fields_scroll: ScrollHandle::new(),
             compose_drag_ticker: None,
@@ -5673,7 +5703,8 @@ impl MailApp {
             cx.notify();
             return;
         }
-        if self.move_dialog.take().is_some() {
+        if self.move_dialog.is_some() {
+            self.close_move_dialog();
             cx.notify();
             return;
         }
@@ -6172,6 +6203,16 @@ impl MailApp {
             Command::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             Command::ZoomReset => self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx),
             Command::ToggleSidebar => self.toggle_sidebar(cx),
+            Command::Undo
+            | Command::MoveTo
+            | Command::ReportSpam
+            | Command::ScrollPageDown
+            | Command::ScrollPageUp
+            | Command::ReadNext
+            | Command::ScrollTop
+            | Command::ScrollBottom
+            | Command::NextMessage
+            | Command::PreviousMessage => self.run_keyboard_command(command, cx),
             Command::Quit => {
                 if self.request_quit(cx) {
                     cx.quit();
@@ -6267,6 +6308,7 @@ impl MailApp {
             ActiveInput::SettingsSignature => Some(&self.signature_buffer),
             ActiveInput::Find => Some(&self.find_query),
             ActiveInput::FolderName => Some(&self.folder_name),
+            ActiveInput::MoveFilter => Some(&self.move_filter),
             ActiveInput::None => None,
         }
     }
@@ -6291,6 +6333,7 @@ impl MailApp {
             ActiveInput::SettingsSignature => Some(&mut self.signature_buffer),
             ActiveInput::Find => Some(&mut self.find_query),
             ActiveInput::FolderName => Some(&mut self.folder_name),
+            ActiveInput::MoveFilter => Some(&mut self.move_filter),
             ActiveInput::None => None,
         }
     }
@@ -6304,6 +6347,7 @@ impl MailApp {
                 self.ensure_valid_selection(cx);
             }
             ActiveInput::Palette => self.palette_index = 0,
+            ActiveInput::MoveFilter => self.move_index = 0,
             ActiveInput::Find => self.recompute_find(cx),
             ActiveInput::ComposeTo
             | ActiveInput::ComposeCc
@@ -6682,6 +6726,13 @@ impl MailApp {
                 }
             }
 
+            if self.move_dialog.is_some()
+                && self.active_input == ActiveInput::MoveFilter
+                && self.move_dialog_key(key, cx)
+            {
+                return;
+            }
+
             if self.compose_open && self.handle_suggestion_key(key, ks, cx) {
                 return;
             }
@@ -6791,7 +6842,7 @@ impl MailApp {
                     ActiveInput::SettingsSignature => self.save_signature(cx),
                     ActiveInput::Find => self.find_step(if ks.modifiers.shift { -1 } else { 1 }, cx),
                     ActiveInput::FolderName => self.submit_folder_dialog(cx),
-                    ActiveInput::Palette | ActiveInput::None => {}
+                    ActiveInput::Palette | ActiveInput::MoveFilter | ActiveInput::None => {}
                 },
                 InputKeyOutcome::Ignored => {}
             }
@@ -6803,6 +6854,9 @@ impl MailApp {
             return;
         }
         if let Some(command) = self.keymap.lookup(ks, Scope::List, false) {
+            // A command may focus a text field (Reply, Forward); its key must not then
+            // be typed into it as well.
+            cx.stop_propagation();
             self.run_command(command, cx);
         }
     }
@@ -7204,7 +7258,8 @@ impl MailApp {
                         )
                         .child(div().text_color(theme.mute).text_size(theme.sz(12.0)).child(
                             "Allow letter, number, and symbol keys (when bound below) to act on the \
-                             mail list. Ctrl shortcuts, function keys, arrows, and Delete always work.",
+                             mail list. Ctrl and Alt shortcuts, function keys, arrows, Page Up/Down, Home, End, \
+                             and Delete always work.",
                         )),
                 )
                 .child(

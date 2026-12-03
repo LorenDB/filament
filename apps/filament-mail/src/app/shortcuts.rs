@@ -54,10 +54,24 @@ pub(super) enum Command {
     ZoomReset,
     ToggleSidebar,
     Quit,
+    /// Take back the most recent action that offers Undo.
+    Undo,
+    /// Open the folder picker for the open (or chosen) conversations.
+    MoveTo,
+    /// Move to Junk; in a Junk folder, back to the Inbox.
+    ReportSpam,
+    ScrollPageDown,
+    ScrollPageUp,
+    /// Page down, and at the bottom go on to the next unread conversation.
+    ReadNext,
+    ScrollTop,
+    ScrollBottom,
+    NextMessage,
+    PreviousMessage,
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 33] = [
+    pub(super) const ALL: [Self; 43] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -91,6 +105,16 @@ impl Command {
         Self::FilterFlagged,
         Self::ExportBugReport,
         Self::Quit,
+        Self::Undo,
+        Self::MoveTo,
+        Self::ReportSpam,
+        Self::ScrollPageDown,
+        Self::ScrollPageUp,
+        Self::ReadNext,
+        Self::ScrollTop,
+        Self::ScrollBottom,
+        Self::NextMessage,
+        Self::PreviousMessage,
     ];
 
     /// Key under `[shortcuts]` in config.toml.
@@ -129,6 +153,16 @@ impl Command {
             Self::ZoomReset => "zoom_reset",
             Self::ToggleSidebar => "toggle_sidebar",
             Self::Quit => "quit",
+            Self::Undo => "undo",
+            Self::MoveTo => "move_to",
+            Self::ReportSpam => "report_spam",
+            Self::ScrollPageDown => "scroll_page_down",
+            Self::ScrollPageUp => "scroll_page_up",
+            Self::ReadNext => "read_next",
+            Self::ScrollTop => "scroll_top",
+            Self::ScrollBottom => "scroll_bottom",
+            Self::NextMessage => "next_message",
+            Self::PreviousMessage => "previous_message",
         }
     }
 
@@ -168,6 +202,16 @@ impl Command {
             Self::ZoomReset => "Reset text size",
             Self::ToggleSidebar => "Show / hide the folder list",
             Self::Quit => "Quit Filament Mail",
+            Self::Undo => "Undo the last action",
+            Self::MoveTo => "Move to folder…",
+            Self::ReportSpam => "Report spam / Not spam",
+            Self::ScrollPageDown => "Scroll the conversation down a page",
+            Self::ScrollPageUp => "Scroll the conversation up a page",
+            Self::ReadNext => "Page down, then next unread conversation",
+            Self::ScrollTop => "Scroll to the top of the conversation",
+            Self::ScrollBottom => "Scroll to the bottom of the conversation",
+            Self::NextMessage => "Next message in the conversation",
+            Self::PreviousMessage => "Previous message in the conversation",
         }
     }
 
@@ -193,19 +237,19 @@ impl Command {
             Self::Settings => &["ctrl-,"],
             Self::ToggleTheme => &[],
             Self::Close => &["ctrl-w"],
-            Self::NextThread => &["down"],
-            Self::PreviousThread => &["up"],
-            Self::Reply => &["ctrl-r"],
-            Self::ReplyAll => &["ctrl-shift-r"],
+            Self::NextThread => &["down", "j"],
+            Self::PreviousThread => &["up", "k"],
+            Self::Reply => &["ctrl-r", "r"],
+            Self::ReplyAll => &["ctrl-shift-r", "shift-r"],
             // Works while typing a reply and while the full composer is open.
             Self::ExpandReply => &["ctrl-shift-e"],
-            Self::Forward => &[],
+            Self::Forward => &["f"],
             Self::ForwardAsAttachment => &[],
             Self::Compose => &["ctrl-n"],
-            Self::Archive => &[],
-            Self::Delete => &["delete"],
-            Self::ToggleFlag => &[],
-            Self::ToggleUnread => &[],
+            Self::Archive => &["e", "a", "ctrl-e"],
+            Self::Delete => &["delete", "backspace", "#"],
+            Self::ToggleFlag => &["s"],
+            Self::ToggleUnread => &["u"],
             Self::Search => &["ctrl-shift-f"],
             Self::FindInMessage => &["ctrl-f"],
             Self::Print => &["ctrl-p"],
@@ -224,6 +268,16 @@ impl Command {
             Self::ZoomReset => &["ctrl-0"],
             Self::ToggleSidebar => &["ctrl-b"],
             Self::Quit => &["ctrl-q"],
+            Self::Undo => &["ctrl-z", "z"],
+            Self::MoveTo => &["v"],
+            Self::ReportSpam => &["!", "shift-j"],
+            Self::ScrollPageDown => &["pagedown"],
+            Self::ScrollPageUp => &["pageup", "shift-space"],
+            Self::ReadNext => &["space"],
+            Self::ScrollTop => &["home"],
+            Self::ScrollBottom => &["end"],
+            Self::NextMessage => &["n", "alt-down"],
+            Self::PreviousMessage => &["p", "alt-up"],
         }
     }
 
@@ -559,7 +613,12 @@ mod tests {
         let mut seen = Vec::new();
         for cmd in Command::ALL {
             for b in map.bindings(cmd) {
-                assert!(!b.is_single_key(), "{cmd:?} has single-key default {}", b.unparse());
+                // Bare keys type text, so only the mail list (never a text field) may have them.
+                assert!(
+                    !b.is_single_key() || cmd.scope() == Scope::List,
+                    "{cmd:?} has single-key default {}",
+                    b.unparse()
+                );
                 assert!(!seen.contains(b), "{} bound twice", b.unparse());
                 seen.push(b.clone());
             }
@@ -590,6 +649,58 @@ mod tests {
 
         let ids: std::collections::HashSet<_> = Command::ALL.iter().map(|c| c.id()).collect();
         assert_eq!(ids.len(), Command::ALL.len());
+    }
+
+    #[test]
+    fn the_triage_and_reading_keys_are_bound() {
+        let (map, problems) = Keymap::from_config(&AppConfig::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        let list = |key: &Keystroke| map.lookup(key, Scope::List, false);
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(list(&plain("e")), Some(Command::Archive));
+        assert_eq!(list(&plain("a")), Some(Command::Archive));
+        assert_eq!(list(&ks("e", None, ctrl())), Some(Command::Archive));
+        assert_eq!(list(&plain("s")), Some(Command::ToggleFlag));
+        assert_eq!(list(&plain("u")), Some(Command::ToggleUnread));
+        assert_eq!(list(&plain("r")), Some(Command::Reply));
+        assert_eq!(list(&ks("r", Some("R"), shift())), Some(Command::ReplyAll));
+        assert_eq!(list(&plain("f")), Some(Command::Forward));
+        assert_eq!(list(&plain("v")), Some(Command::MoveTo));
+        assert_eq!(list(&ks("1", Some("!"), shift())), Some(Command::ReportSpam));
+        assert_eq!(list(&ks("j", Some("J"), shift())), Some(Command::ReportSpam));
+        assert_eq!(list(&ks("3", Some("#"), shift())), Some(Command::Delete));
+        assert_eq!(list(&plain("backspace")), Some(Command::Delete));
+        assert_eq!(list(&ks("z", None, ctrl())), Some(Command::Undo));
+        assert_eq!(list(&plain("z")), Some(Command::Undo));
+        assert_eq!(list(&plain("j")), Some(Command::NextThread));
+        assert_eq!(list(&plain("k")), Some(Command::PreviousThread));
+        assert_eq!(list(&plain("n")), Some(Command::NextMessage));
+        assert_eq!(list(&ks("down", None, alt)), Some(Command::NextMessage));
+        assert_eq!(list(&plain("p")), Some(Command::PreviousMessage));
+        assert_eq!(list(&plain("space")), Some(Command::ReadNext));
+        assert_eq!(list(&ks("space", Some(" "), shift())), Some(Command::ScrollPageUp));
+        assert_eq!(list(&plain("pagedown")), Some(Command::ScrollPageDown));
+        assert_eq!(list(&plain("pageup")), Some(Command::ScrollPageUp));
+        assert_eq!(list(&plain("home")), Some(Command::ScrollTop));
+        assert_eq!(list(&plain("end")), Some(Command::ScrollBottom));
+        // Bare keys never match while a text field has focus, and the switch turns
+        // them off while Ctrl, Alt and navigation keys carry on.
+        for key in ["e", "r", "z", "n", "space"] {
+            assert_eq!(map.lookup(&plain(key), Scope::List, true), None, "{key}");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.single_key_shortcuts = false;
+        let (off, _) = Keymap::from_config(&cfg);
+        let list = |key: &Keystroke| off.lookup(key, Scope::List, false);
+        assert_eq!(list(&plain("e")), None);
+        assert_eq!(list(&plain("space")), None);
+        assert_eq!(list(&ks("z", None, ctrl())), Some(Command::Undo));
+        assert_eq!(list(&ks("e", None, ctrl())), Some(Command::Archive));
+        assert_eq!(list(&plain("pagedown")), Some(Command::ScrollPageDown));
+        assert_eq!(list(&ks("down", None, alt)), Some(Command::NextMessage));
     }
 
     #[test]

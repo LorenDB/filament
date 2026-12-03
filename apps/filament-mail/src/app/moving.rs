@@ -294,12 +294,16 @@ impl MailApp {
         }
         self.close_context_menu(cx);
         self.move_dialog = Some(ids);
-        self.active_input = ActiveInput::None;
+        self.move_filter.clear();
+        self.move_index = 0;
+        // A phone would raise its on-screen keyboard over the list, so the filter box
+        // is focused there only when tapped.
+        self.active_input = if self.mobile_layout { ActiveInput::None } else { ActiveInput::MoveFilter };
         cx.notify();
     }
 
     pub(super) fn move_threads(&mut self, ids: Vec<String>, target: MoveTarget, cx: &mut Context<Self>) {
-        self.move_dialog = None;
+        self.close_move_dialog();
         let source = self.folder_selection.clone();
         let label = match &target {
             MoveTarget::Role(r) => r.display_name().to_string(),
@@ -393,8 +397,22 @@ impl MailApp {
     ) -> AnyElement {
         let ids = self.move_dialog.clone().unwrap_or_default();
         let mut list = div().flex().flex_col();
-        for (n, (label, target)) in self.move_targets(&ids).into_iter().enumerate() {
+        let targets = self.filtered_move_targets(&ids);
+        if targets.is_empty() {
+            list = list.child(
+                div()
+                    .h(theme.sp(34.0))
+                    .px(px(20.0))
+                    .flex()
+                    .items_center()
+                    .text_color(theme.mute)
+                    .text_size(theme.sz(14.0))
+                    .child("No matching folders."),
+            );
+        }
+        for (n, (label, target)) in targets.into_iter().enumerate() {
             let ids = ids.clone();
+            let selected = n == self.move_index;
             list = list.child(
                 div()
                     .id(SharedString::from(format!("move-to-{n}")))
@@ -405,13 +423,15 @@ impl MailApp {
                     .cursor_pointer()
                     .text_color(theme.ink)
                     .text_size(theme.sz(14.0))
-                    .hover(|s| s.bg(theme.hover))
+                    .bg(if selected { theme.selected } else { gpui::transparent_black() })
+                    .when(!selected, |row| row.hover(|s| s.bg(theme.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.move_threads(ids.clone(), target.clone(), cx)
                     }))
                     .child(label),
             );
         }
+        let filter_focused = self.active_input == ActiveInput::MoveFilter;
         let count = ids.len();
         fl_panel(theme, false, true)
             .w(responsive_modal_width(viewport_w, 380.0))
@@ -449,6 +469,29 @@ impl MailApp {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.close_dialogs(cx))),
                     ),
+            )
+            .child(
+                div()
+                    .id("move-filter-field")
+                    .mx(px(20.0))
+                    .mb(px(8.0))
+                    .h(theme.sp(36.0))
+                    .px(px(12.0))
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(if filter_focused { theme.sig } else { theme.line })
+                    .flex()
+                    .items_center()
+                    .editor_pointer(ActiveInput::MoveFilter, cx)
+                    .child(self.move_filter.render_content(
+                        "Filter folders…",
+                        filter_focused,
+                        false,
+                        false,
+                        14.0,
+                        20.0,
+                        theme,
+                    )),
             )
             .child(fl_yscroll_max(
                 &self.move_scroll,

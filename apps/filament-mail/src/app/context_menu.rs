@@ -100,6 +100,8 @@ pub(super) enum ContextAction {
     /// Save the conversation or message as PDF.
     SavePdf,
     MoveTo,
+    /// Move to Junk, or out of it.
+    ReportSpam,
     ToggleOriginalColors,
     FilterAll,
     FilterUnread,
@@ -503,7 +505,8 @@ impl MailApp {
                     m.item("Mark read", None, A::MarkRead);
                     m.item("Mark unread", None, A::MarkUnread);
                     m.item("Flag / unflag", None, A::ToggleFlag);
-                    m.item("Move to…", None, A::MoveTo);
+                    m.item("Move to…", self.hint(Cmd::MoveTo), A::MoveTo);
+                    m.item(self.report_spam_label(), self.hint(Cmd::ReportSpam), A::ReportSpam);
                     m.separator();
                     m.danger("Delete", None, A::Delete);
                     return m.finish();
@@ -521,7 +524,8 @@ impl MailApp {
                     A::Archive,
                     thread.folder != FolderRole::Archive,
                 );
-                m.item("Move to…", None, A::MoveTo);
+                m.item("Move to…", self.hint(Cmd::MoveTo), A::MoveTo);
+                m.item(self.report_spam_label(), self.hint(Cmd::ReportSpam), A::ReportSpam);
                 m.item(
                     if thread.flagged { "Unflag" } else { "Flag" },
                     self.hint(Cmd::ToggleFlag),
@@ -657,6 +661,8 @@ impl MailApp {
                     A::ToggleHtml,
                     has_html,
                 );
+                m.separator();
+                m.item(self.report_spam_label(), self.hint(Cmd::ReportSpam), A::ReportSpam);
                 m.separator();
                 m.item(
                     "Export for bug report",
@@ -934,6 +940,16 @@ impl MailApp {
                     };
                     self.open_move_dialog(ids, cx);
                 }
+            }
+            A::ReportSpam => {
+                let ids = match &thread_target {
+                    Some(id) if self.multi_selected.len() > 1 && self.multi_selected.contains(id) => {
+                        self.multi_selected.clone()
+                    }
+                    Some(id) => vec![id.clone()],
+                    None => self.bulk_ids(),
+                };
+                self.report_spam(ids, cx);
             }
             A::Archive | A::ToggleFlag | A::Delete | A::MarkRead | A::MarkUnread
                 if thread_target

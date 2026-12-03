@@ -12,7 +12,7 @@ A fast, native email client for Linux written in Rust with GPUI. It syncs over I
 - **Dark-mode adaptation for light emails.** Light-background HTML templates are automatically adapted to the dark reading pane while preserving contrast, with a one-click toggle to view original colors or switch to plain text.
 - **IMAP, SMTP, and push updates.** Works with standard IMAP/SMTP servers as well as personal Gmail and Outlook (OAuth2). Each account keeps an IMAP `IDLE` connection on `INBOX` so new mail arrives without manual polling, and scrolling past cached threads loads older mail from the server.
 - **Local and server search.** Messages are indexed locally in SQLite with FTS5 for instant filtering; queries also search the IMAP server for older mail that isn't cached yet.
-- **Keyboard shortcuts and command palette.** Standard shortcuts (`Ctrl+N`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+F`, `F5`, `Delete`) and a command palette (`Ctrl+K`) are built in. Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or cleared in Settings, including optional single-key triage shortcuts.
+- **Keyboard shortcuts and command palette.** Standard shortcuts (`Ctrl+N`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+F`, `F5`, `Delete`), single-key triage and reading keys (`e` archive, `s` flag, `u` unread, `v` move, `!` spam, `Space` to page down, `n`/`p` between messages, `Ctrl+Z` undo) and a command palette (`Ctrl+K`) are built in. Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or cleared in Settings, and the single-key ones switched off.
 - **System keyring storage.** Account passwords and OAuth2 refresh tokens are stored in your desktop keyring (Secret Service / KWallet), never in plaintext config files.
 - **Thread view and composer.** Groups replies by standard `Message-ID` / `In-Reply-To` / `References` headers, collapses read messages in a thread, and supports inline quick reply, reply all, forward, forward as attachment, file attachments (picked or dropped, including into the Flatpak), and plain-text or Markdown composition. The composer is Filament Edit's live Markdown editor: formatting toolbar and shortcuts, smart lists, spell checking with suggestions, and HTML that matches what you wrote.
 - **Printing and PDF (Linux desktop).** Print a conversation (`Ctrl+P`) or one message (its `⋯` menu or right-click) through the desktop's print dialog, or save it as a PDF. Messages print as they read: the HTML with its inline images (remote images only if the reader would load them), or the plain text, under each message's sender, recipients, date, and attachments.
@@ -107,11 +107,21 @@ Inside Flatpak, config, cache, state, and downloaded attachments stay inside `~/
 
 | Key | Action |
 |---|---|
-| `Down` / `Up` | Next / previous conversation |
+| `Down` / `Up` (or `j` / `k`) | Next / previous conversation |
+| `Space` / `Shift+Space`, `PgDn` / `PgUp` | Scroll the open conversation a page; `Space` at the end goes on to the next unread conversation |
+| `Home` / `End` | Top / bottom of the open conversation |
+| `n` / `p` (or `Alt+Down` / `Alt+Up`) | Next / previous message in the conversation (opens it if folded) |
 | `Ctrl+N` | Compose new message |
-| `Ctrl+R` | Focus quick reply |
-| `Ctrl+Shift+R` | Reply all |
-| `Delete` | Move to Trash (asks before permanently deleting from Trash) |
+| `r` / `Ctrl+R` | Reply (quick reply box) |
+| `Shift+R` / `Ctrl+Shift+R` | Reply all |
+| `f` | Forward |
+| `e` / `a` / `Ctrl+E` | Archive |
+| `Delete` / `Backspace` / `#` | Move to Trash (asks before permanently deleting from Trash) |
+| `s` | Flag / unflag |
+| `u` | Mark read / unread |
+| `v` | Move to folder (type to filter, `Up` / `Down`, `Enter`) |
+| `!` / `Shift+J` | Report spam (move to Junk); in a Junk folder, Not spam (back to the Inbox) |
+| `Ctrl+Z` / `z` | Undo the last action that offered Undo |
 | `Ctrl+F` | Focus search |
 | `F5` | Sync all accounts |
 | `Ctrl+P` | Print the open conversation |
@@ -123,7 +133,7 @@ Inside Flatpak, config, cache, state, and downloaded attachments stay inside `~/
 | `Ctrl+Enter` | Send active reply or compose draft |
 | `Esc` | Close overlay, leave input, or deselect conversation (asks before discarding an edited draft) |
 
-Every shortcut except `Esc` and `Ctrl+Enter` can be rebound, added, or cleared in **Settings → Shortcuts** (including optional single-key shortcuts such as `j`/`k`, `e` to archive, `s` to flag, or `u` to toggle unread). List shortcuts only trigger when no dialog is open and no text field is focused. If you add bare-key bindings and later want to disable them without clearing them, turn off **Single-key shortcuts** in Settings — `Ctrl` combinations, function keys, arrow keys, and `Delete` keep working.
+Every shortcut except `Esc` and `Ctrl+Enter` can be rebound, added, or cleared in **Settings → Shortcuts** (the letter keys above are the defaults). List shortcuts only trigger when no dialog is open and no text field is focused, so typing never triggers them. To turn all bare-key bindings off without clearing them, switch off **Single-key shortcuts** in Settings — `Ctrl` and `Alt` combinations, function keys, arrow keys, `Page Up`/`Page Down`, `Home`, `End`, and `Delete` keep working.
 
 Shortcut overrides are saved in `config.toml`:
 

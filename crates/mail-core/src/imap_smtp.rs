@@ -2068,6 +2068,22 @@ mod tests {
     }
 
     #[test]
+    fn junk_is_found_by_flag_or_by_the_usual_names() {
+        let pick = |server: &[ListedMailbox]| pick_mailbox_for_role(server, FolderRole::Junk);
+        for name in ["Junk", "Spam", "Junk E-mail", "Junk Email", "Bulk Mail"] {
+            let server = vec![listed("INBOX", "/", &[]), listed(name, "/", &[])];
+            assert_eq!(pick(&server).as_deref(), Some(name), "{name}");
+        }
+        let gmail = vec![listed("INBOX", "/", &[]), listed("[Gmail]/Spam", "/", &["Junk"])];
+        assert_eq!(pick(&gmail).as_deref(), Some("[Gmail]/Spam"));
+        let dotted = vec![listed("INBOX", ".", &[]), listed("INBOX.Junk", ".", &[])];
+        assert_eq!(pick(&dotted).as_deref(), Some("INBOX.Junk"));
+        // A folder that only has "spam" in a longer name is not the Junk folder.
+        let none = vec![listed("INBOX", "/", &[]), listed("Spam Reports", "/", &[])];
+        assert_eq!(pick(&none), None);
+    }
+
+    #[test]
     fn server_without_archive_has_none_to_pick() {
         let server = vec![
             listed("INBOX", "/", &[]),
