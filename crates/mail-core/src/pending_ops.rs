@@ -32,6 +32,8 @@ pub struct HeldChanges {
     pub flags: HashSet<u32>,
     /// Messages deleted or moved away here, not to be downloaded again.
     pub removed: HashSet<u32>,
+    /// Every message of the mailbox (a pending "empty").
+    pub all_removed: bool,
 }
 
 impl HeldChanges {
@@ -50,6 +52,10 @@ impl HeldChanges {
                 self.flags.extend(uids);
             }
             ImapCommand::MarkAllRead { mailbox: m } if m == mailbox => self.all_flags = true,
+            ImapCommand::EmptyMailbox { mailbox: m } if m == mailbox => {
+                self.all_flags = true;
+                self.all_removed = true;
+            }
             ImapCommand::Move {
                 mailbox: m, uids, ..
             }
@@ -85,6 +91,7 @@ impl ImapCommand {
             Self::Delete { .. } => "delete",
             Self::MarkRead { .. } => "mark_read",
             Self::MarkAllRead { .. } => "mark_all_read",
+            Self::EmptyMailbox { .. } => "empty_mailbox",
             Self::AppendSent { .. } => "append_sent",
             Self::SaveDraft { .. } => "save_draft",
         }
@@ -98,7 +105,8 @@ impl ImapCommand {
             | Self::MoveToMailbox { mailbox, .. }
             | Self::Delete { mailbox, .. }
             | Self::MarkRead { mailbox, .. }
-            | Self::MarkAllRead { mailbox } => Some(mailbox),
+            | Self::MarkAllRead { mailbox }
+            | Self::EmptyMailbox { mailbox } => Some(mailbox),
             Self::AppendSent { .. } | Self::SaveDraft { .. } => None,
         }
     }
@@ -118,6 +126,12 @@ impl MailDb {
     /// waiting (the worker uploads whatever the draft holds when it runs), taking
     /// over the server copies they were to delete. Returns the op's `seq`.
     pub fn enqueue_op(&self, account_id: &str, cmd: &ImapCommand) -> anyhow::Result<i64> {
+        if let ImapCommand::EmptyMailbox { mailbox } = cmd {
+            anyhow::ensure!(
+                crate::empty_folder::is_emptiable_mailbox(mailbox),
+                "refusing to empty {mailbox}"
+            );
+        }
         let tx = self.conn.unchecked_transaction()?;
         let mut cmd = cmd.clone();
         if let ImapCommand::SaveDraft {
@@ -483,6 +497,29 @@ mod tests {
         .unwrap();
         let other = t.db.held_changes("a", "Other", now).unwrap();
         assert!(other.all_flags && other.holds_flags(77));
+    }
+
+    #[test]
+    fn emptying_a_mailbox_is_queued_and_holds_the_whole_mailbox() {
+        let t = temp_db();
+        let empty = ImapCommand::EmptyMailbox {
+            mailbox: "Trash".into(),
+        };
+        t.db.enqueue_op("a", &empty).unwrap();
+        assert_eq!(cmds(&t.db, "a"), vec![empty]);
+        let now = now_epoch_secs();
+        let held = t.db.held_changes("a", "Trash", now).unwrap();
+        assert!(held.all_removed && held.holds_flags(5));
+        assert!(
+            t.db.downloadable_uids("a", "Trash", &[1, 2, 3])
+                .unwrap()
+                .is_empty()
+        );
+        // Other mailboxes and accounts are untouched.
+        let inbox = t.db.held_changes("a", "INBOX", now).unwrap();
+        assert!(!inbox.all_removed);
+        assert_eq!(t.db.downloadable_uids("a", "INBOX", &[1, 2]).unwrap(), vec![1, 2]);
+        assert_eq!(t.db.downloadable_uids("b", "Trash", &[1]).unwrap(), vec![1]);
     }
 
     #[test]

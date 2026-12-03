@@ -1000,6 +1000,7 @@ impl MailApp {
                         this.selected_thread_id = None;
                         this.open_folder(FolderSelection::Role(role), cx);
                     }))
+                    .context_menu(ContextTarget::Folder(FolderSelection::Role(role)), cx)
                     .child(
                         div()
                             .h_full()

@@ -67,6 +67,9 @@ pub enum ImapCommand {
     MarkRead { mailbox: String, uids: Vec<u32> },
     /// Add `\Seen` to every message in the mailbox, cached or not.
     MarkAllRead { mailbox: String },
+    /// Permanently delete every message in the mailbox (Empty Trash, Empty Junk),
+    /// cached or not: flag them all `\Deleted` and EXPUNGE, then drop the cached rows.
+    EmptyMailbox { mailbox: String },
     /// APPEND a sent message to the Sent mailbox with `\Seen`. When the
     /// server reports APPENDUID, the local Sent row `local_row_id` is tied to
     /// the server copy so the next sync does not duplicate it.
@@ -104,6 +107,7 @@ impl ImapCommand {
             Self::Delete { uids, .. } => format!("delete {} message(s)", uids.len()),
             Self::MarkRead { uids, .. } => format!("mark {} message(s) read", uids.len()),
             Self::MarkAllRead { mailbox } => format!("mark everything in {mailbox} read"),
+            Self::EmptyMailbox { mailbox } => format!("empty {mailbox}"),
             Self::AppendSent { .. } => "save a copy to Sent".to_string(),
             Self::SaveDraft { .. } => "save a draft to the Drafts folder".to_string(),
         }
@@ -117,7 +121,10 @@ impl ImapCommand {
             | Self::MoveToMailbox { uids, .. }
             | Self::Delete { uids, .. }
             | Self::MarkRead { uids, .. } => uids.is_empty(),
-            Self::MarkAllRead { .. } | Self::AppendSent { .. } | Self::SaveDraft { .. } => false,
+            Self::MarkAllRead { .. }
+            | Self::EmptyMailbox { .. }
+            | Self::AppendSent { .. }
+            | Self::SaveDraft { .. } => false,
         }
     }
 }
@@ -883,6 +890,25 @@ impl WorkerBackend for ImapBackend {
                     cache_changed: changed > 0,
                 })
             }
+            ImapCommand::EmptyMailbox { mailbox } => {
+                // Whatever got queued, only the account's Trash or Junk is emptied.
+                anyhow::ensure!(
+                    self.db()?.mailbox_is_emptiable(&account_id, mailbox)?,
+                    "{mailbox} is not this account's Trash or Junk folder; not emptying it"
+                );
+                let exists = self.select(mailbox)?;
+                if exists > 0 {
+                    let session = self.session.as_mut().expect("connected");
+                    imap_smtp::empty_selected_mailbox(session)?;
+                }
+                let db = self.db()?;
+                let cached = db.local_uids(&account_id, mailbox)?;
+                let removed = db.delete_local_uids(&account_id, mailbox, &cached)?;
+                Ok(CommandOutcome {
+                    warning: None,
+                    cache_changed: removed > 0,
+                })
+            }
             ImapCommand::Delete { mailbox, uids } => {
                 self.select(mailbox)?;
                 let session = self.session.as_mut().expect("connected");
@@ -1328,6 +1354,36 @@ mod tests {
                     account_id: h.account.clone()
                 })
         );
+    }
+
+    #[test]
+    fn emptying_a_mailbox_survives_being_offline_and_runs_in_order() {
+        let h = Harness::new("w-empty");
+        h.offline.store(true, Ordering::SeqCst);
+        let empty = ImapCommand::EmptyMailbox {
+            mailbox: "Trash".into(),
+        };
+        h.queue(flags("INBOX", &[2], false, true));
+        h.queue(empty.clone());
+        let worker = h.spawn(fast_opts());
+        wait_until("the worker reports the stall", || {
+            h.last_queue_event().is_some_and(|(_, stalled)| stalled.is_some())
+        });
+        assert_eq!(h.waiting(), 2);
+        h.offline.store(false, Ordering::SeqCst);
+        assert!(worker.retry_now());
+        wait_until("the queue is sent", || h.waiting() == 0);
+        assert_eq!(h.execs(), vec![flags("INBOX", &[2], false, true), empty]);
+        assert!(h.failures().is_empty());
+    }
+
+    #[test]
+    fn describes_emptying_a_mailbox() {
+        let cmd = ImapCommand::EmptyMailbox {
+            mailbox: "Trash".into(),
+        };
+        assert_eq!(cmd.describe(), "empty Trash");
+        assert!(!cmd.has_no_messages());
     }
 
     #[test]

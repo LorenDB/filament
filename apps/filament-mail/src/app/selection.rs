@@ -297,11 +297,6 @@ impl MailApp {
                     Some(action) if actions.contains(&action) => {
                         self.run_bar_action(action, Point::default(), cx)
                     }
-                    // Says why several can't be deleted from the Trash.
-                    Some(BarAction::Delete) => {
-                        let ids = self.multi_selected.clone();
-                        self.delete_threads(&ids, cx);
-                    }
                     _ => {
                         self.set_status("Already archived");
                         cx.notify();
@@ -431,10 +426,7 @@ impl MailApp {
         if self.folder_selection != FolderSelection::Role(FolderRole::Archive) {
             actions.push(BarAction::Archive);
         }
-        // Several at once can't be deleted for good: that is one at a time.
-        if self.folder_selection != FolderSelection::Role(FolderRole::Trash) {
-            actions.push(BarAction::Delete);
-        }
+        actions.push(BarAction::Delete);
         actions.push(BarAction::SetUnread(!chosen().any(|t| t.unread)));
         actions.push(BarAction::Flag);
         actions.push(BarAction::Move);
@@ -454,6 +446,11 @@ impl MailApp {
         }
         match action {
             BarAction::Archive => self.archive_threads(&ids, cx),
+            BarAction::Delete if self.folder_selection == FolderSelection::Role(FolderRole::Trash) => {
+                // Asks first; the selection ends once they are deleted.
+                self.delete_threads(&ids, cx);
+                return;
+            }
             BarAction::Delete => self.delete_threads(&ids, cx),
             BarAction::SetUnread(unread) => self.set_threads_unread(&ids, unread, cx),
             BarAction::Flag => self.flag_threads(&ids, cx),

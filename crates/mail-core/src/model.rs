@@ -769,68 +769,36 @@ impl Thread {
     /// Reply-To if present, else its From. If every message is ours, the
     /// first To of the latest message.
     pub fn reply_target(&self, self_emails: &[String]) -> Option<Address> {
-        if let Some(parent) = self.reply_parent(self_emails) {
-            return Some(
-                parent
-                    .reply_to
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| parent.from.clone()),
-            );
-        }
-        self.messages.last()?.to.first().cloned()
+        self.reply_parent(self_emails)
+            .or_else(|| self.messages.last())?
+            .reply_address(self_emails)
     }
 
     /// Extra recipients for reply-all (meant for Cc): the parent message's
     /// To + Cc, minus our own addresses and the `reply_target`, deduplicated
     /// case-insensitively.
     pub fn reply_all_recipients(&self, self_emails: &[String]) -> Vec<Address> {
-        let Some(parent) = self
-            .reply_parent(self_emails)
+        self.reply_parent(self_emails)
             .or_else(|| self.messages.last())
-        else {
-            return Vec::new();
-        };
-        let mut seen: Vec<String> = self_emails
-            .iter()
-            .map(|e| e.trim().to_ascii_lowercase())
-            .collect();
-        if let Some(target) = self.reply_target(self_emails) {
-            seen.push(target.email.trim().to_ascii_lowercase());
-        }
-        let mut out = Vec::new();
-        for addr in parent.to.iter().chain(parent.cc.iter()) {
-            let key = addr.email.trim().to_ascii_lowercase();
-            if key.is_empty() || key == "unknown@unknown" || seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            out.push(addr.clone());
-        }
-        out
+            .map(|parent| parent.reply_all_cc(self_emails))
+            .unwrap_or_default()
     }
 
     /// Threading headers for a reply to the latest message that has a
-    /// Message-ID: `(In-Reply-To, References)`, with References = parent's
-    /// References (or its In-Reply-To when it has none) + parent's Message-ID
-    /// (RFC 5322 3.6.4). Ids are bare, without angle brackets.
+    /// Message-ID: `(In-Reply-To, References)` (see `Message::reply_headers`).
     pub fn reply_headers(&self) -> (Option<String>, Vec<String>) {
-        let Some(parent) = self.messages.iter().rev().find(|m| m.message_id.is_some()) else {
-            return (None, Vec::new());
-        };
-        let parent_id = parent.message_id.clone();
-        let mut references: Vec<String> = Vec::new();
-        let inherited: Vec<String> = if parent.references.is_empty() {
-            parent.in_reply_to.iter().cloned().collect()
-        } else {
-            parent.references.clone()
-        };
-        for id in inherited.into_iter().chain(parent_id.iter().cloned()) {
-            if !id.is_empty() && !references.contains(&id) {
-                references.push(id);
-            }
+        match self.messages.iter().rev().find(|m| m.message_id.is_some()) {
+            Some(parent) => parent.reply_headers(),
+            None => (None, Vec::new()),
         }
-        (parent_id, references)
+    }
+
+    /// Whether a plain reply to the conversation answers `message_id`, which is
+    /// what the reply box under the reader sends.
+    pub fn replies_answer(&self, message_id: &str, self_emails: &[String]) -> bool {
+        self.reply_parent(self_emails)
+            .or_else(|| self.messages.last())
+            .is_some_and(|m| m.id == message_id)
     }
 }
 

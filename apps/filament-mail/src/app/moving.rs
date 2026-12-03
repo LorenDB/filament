@@ -158,14 +158,14 @@ impl MailApp {
     pub(super) fn delete_threads(&mut self, ids: &[String], cx: &mut Context<Self>) {
         let source = self.folder_selection.clone();
         if source == FolderSelection::Role(FolderRole::Trash) {
-            self.set_status("Open conversations one at a time to delete them permanently");
-            cx.notify();
+            // Deleting from Trash is for good: one question for all of them.
+            self.request_permanent_delete(ids.to_vec(), cx);
             return;
         }
         let mut undos = Vec::new();
         let mut count = 0;
         for id in ids {
-            // A search's match in Trash is deleted for good only one at a time.
+            // A search's match in Trash is only deleted for good from Trash itself.
             let source = self.action_source(id);
             if source == FolderSelection::Role(FolderRole::Trash) {
                 continue;
@@ -320,6 +320,9 @@ impl MailApp {
         };
         match target {
             MoveTarget::Role(FolderRole::Archive) => self.archive_threads(&ids, cx),
+            MoveTarget::Role(FolderRole::Trash) if source == FolderSelection::Role(FolderRole::Trash) => {
+                self.set_status("Already in Trash");
+            }
             MoveTarget::Role(FolderRole::Trash) => self.delete_threads(&ids, cx),
             MoveTarget::Role(role) => {
                 if source == FolderSelection::Role(role) {

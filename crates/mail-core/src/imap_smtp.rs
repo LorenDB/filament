@@ -1598,6 +1598,14 @@ pub fn delete_selected_uids(
     })
 }
 
+/// Permanently deletes every message in the selected mailbox: all are flagged
+/// `\Deleted`, then expunged (no UID set needed, since nothing is to be kept).
+pub fn empty_selected_mailbox(session: &mut Session<Connection>) -> anyhow::Result<()> {
+    session.uid_store("1:*", "+FLAGS.SILENT (\\Deleted)")?;
+    session.expunge()?;
+    Ok(())
+}
+
 /// IMAP APPENDs a formatted message to `mailbox` with the given flags.
 /// Returns `(uidvalidity, uid)` of the new message when the server reports
 /// APPENDUID (UIDPLUS).

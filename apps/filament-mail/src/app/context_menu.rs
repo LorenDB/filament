@@ -83,6 +83,8 @@ pub(super) enum ContextAction {
     Delete,
     OpenFolder,
     MarkFolderRead,
+    /// Empty Trash or Junk (`app/empty_folder.rs`).
+    EmptyFolder,
     OpenAccount,
     ComposeFromAccount,
     SyncNow,
@@ -693,7 +695,8 @@ impl MailApp {
                     m.item("Move to…", self.hint(Cmd::MoveTo), A::MoveTo);
                     m.item(self.report_spam_label(), self.hint(Cmd::ReportSpam), A::ReportSpam);
                     m.separator();
-                    m.danger("Delete", None, A::Delete);
+                    let trash = self.folder_selection == FolderSelection::Role(FolderRole::Trash);
+                    m.danger(if trash { "Delete permanently" } else { "Delete" }, None, A::Delete);
                     return m.finish();
                 }
                 m.item("Open", None, A::OpenThread);
@@ -752,6 +755,9 @@ impl MailApp {
                     A::MarkFolderRead,
                     self.folder_unread_count(sel) > 0,
                 );
+                if let Some(role) = super::empty_folder::emptiable_role(sel) {
+                    m.danger(format!("Empty {}…", role.display_name()), None, A::EmptyFolder);
+                }
                 if matches!(sel, FolderSelection::Custom { .. }) {
                     m.separator();
                     m.item("New sub-folder…", None, A::NewSubfolder);
@@ -840,11 +846,11 @@ impl MailApp {
                     .selected_thread_index()
                     .and_then(|idx| self.store.threads[idx].messages.last())
                     .is_some_and(|m| m.id == *message_id);
+                // The keys answer the newest message, so only its menu shows them.
+                self.message_reply_items(&mut m, latest);
+                m.separator();
                 if self.mobile_layout && latest {
                     // A phone's reader has no room for these: its header scrolls away.
-                    m.item("Reply all", self.hint(Cmd::ReplyAll), A::ReplyAll);
-                    m.item("Forward", self.hint(Cmd::Forward), A::Forward);
-                    m.separator();
                     m.item("Move to\u{2026}", None, A::MoveTo);
                     m.item(
                         "Find in conversation",
@@ -977,6 +983,21 @@ impl MailApp {
         m.finish()
     }
 
+    /// Reply, Reply all, Forward and Forward as attachment for one message, with
+    /// the keys' hints when it is the newest message (which they answer).
+    fn message_reply_items(&self, m: &mut MenuBuilder, latest: bool) {
+        use ContextAction as A;
+        let hint = |cmd| if latest { self.hint(cmd) } else { None };
+        m.item("Reply", hint(Cmd::Reply), A::Reply);
+        m.item("Reply all", hint(Cmd::ReplyAll), A::ReplyAll);
+        m.item("Forward", hint(Cmd::Forward), A::Forward);
+        m.item(
+            "Forward as attachment",
+            hint(Cmd::ForwardAsAttachment),
+            A::ForwardAsAttachment,
+        );
+    }
+
     fn message_items(&self, m: &mut MenuBuilder, message_id: &str) {
         use ContextAction as A;
         let thread_has_html = self
@@ -1011,13 +1032,11 @@ impl MailApp {
             );
         }
         m.separator();
-        m.item("Reply", self.hint(Cmd::Reply), A::Reply);
-        m.item("Forward", self.hint(Cmd::Forward), A::Forward);
-        m.item(
-            "Forward as attachment",
-            self.hint(Cmd::ForwardAsAttachment),
-            A::ForwardAsAttachment,
-        );
+        let latest = self
+            .selected_thread_index()
+            .and_then(|idx| self.store.threads[idx].messages.last())
+            .is_some_and(|m| m.id == message_id);
+        self.message_reply_items(m, latest);
         m.separator();
         m.item_enabled(
             if self.config.prefer_html {
@@ -1086,6 +1105,20 @@ impl MailApp {
             _ => None,
         };
         match action {
+            // A message's own menu answers that message.
+            A::Reply | A::ReplyAll | A::Forward
+                if matches!(
+                    &target,
+                    T::Message { .. } | T::HtmlBody { .. } | T::MessageMenu(_)
+                ) =>
+            {
+                if let T::Message { message_id, .. }
+                | T::HtmlBody { message_id, .. }
+                | T::MessageMenu(message_id) = &target
+                {
+                    self.run_message_reply_action(action, message_id, cx);
+                }
+            }
             A::OpenThread | A::Reply | A::ReplyAll | A::Forward => {
                 if let Some(id) = &thread_target {
                     self.open_thread_target(id, cx);
@@ -1254,6 +1287,13 @@ impl MailApp {
             A::MarkFolderRead => {
                 if let T::Folder(sel) = target {
                     self.mark_folder_read(sel, cx);
+                }
+            }
+            A::EmptyFolder => {
+                if let T::Folder(sel) = &target
+                    && let Some(role) = super::empty_folder::emptiable_role(sel)
+                {
+                    self.request_empty_folder(role, cx);
                 }
             }
             A::OpenAccount => {

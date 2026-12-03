@@ -282,7 +282,7 @@ impl MailDb {
         Ok(uids
             .iter()
             .copied()
-            .filter(|u| !held.removed.contains(u))
+            .filter(|u| !held.all_removed && !held.removed.contains(u))
             .collect())
     }
 

@@ -4,6 +4,7 @@ mod composer;
 mod context_menu;
 mod drafts;
 mod drawer_folders;
+mod empty_folder;
 mod find;
 mod folders;
 mod ime;
@@ -20,6 +21,7 @@ mod phone_compose;
 mod plain_select;
 mod print;
 mod quotes;
+mod reply_to;
 mod search;
 mod selection;
 mod send_checks;
@@ -41,6 +43,7 @@ use crate::html_view::{
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use drafts::{ComposeKind, PendingSend, StashedReply, Unsent};
+use empty_folder::PurgeRequest;
 use moving::{DragGhost, ThreadDrag};
 use send_checks::{SendCheck, SendCheckTarget};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
@@ -1020,6 +1023,9 @@ pub struct MailApp {
     /// A conversation in Trash waiting for "Delete permanently?" to be confirmed,
     /// and the folder it is deleted from.
     pending_permanent_delete: Option<(String, FolderSelection)>,
+    /// Several conversations, or a whole Trash or Junk, waiting for "Permanently
+    /// delete?" to be confirmed (`app/empty_folder.rs`).
+    pending_purge: Option<PurgeRequest>,
     /// Why the last send attempt stopped, shown in the composer.
     compose_error: Option<ComposeError>,
     add_account_open: bool,
@@ -1536,6 +1542,7 @@ impl MailApp {
             compose_discard_prompt: false,
             compose_error: None,
             pending_permanent_delete: None,
+            pending_purge: None,
             send_check: None,
             add_account_open: false,
             add_preset: ProviderKind::Imap,
@@ -4365,105 +4372,11 @@ impl MailApp {
     }
 
     fn open_reply_all_compose(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.selected_thread_index() else {
-            return;
-        };
-        let t = &self.store.threads[idx];
-        let self_emails = self.store.self_emails(&t.account_id);
-        let to_addr = t
-            .reply_target(&self_emails)
-            .map(|a| a.email)
-            .unwrap_or_default();
-        let cc_list: Vec<String> = t
-            .reply_all_recipients(&self_emails)
-            .into_iter()
-            .map(|a| a.email)
-            .collect();
-        let subj = if t.subject.to_ascii_lowercase().starts_with("re:") {
-            t.subject.clone()
-        } else {
-            format!("Re: {}", t.subject)
-        };
-        let (in_reply_to, references) = t.reply_headers();
-        let account_id = t.account_id.clone();
-        let quote = t.reply_quote(&self_emails);
-
-        self.park_open_compose(cx);
-        self.palette_open = false;
-        self.add_account_open = false;
-        self.about_open = false;
-        self.close_settings();
-        self.compose_open = true;
-        self.ensure_spell_checker(cx);
-        self.compose_kind = ComposeKind::ReplyAll;
-        self.compose_account_id = account_id;
-        self.compose_to.set_text(to_addr);
-        self.compose_cc.set_text(cc_list.join(", "));
-        self.compose_show_cc = !self.compose_cc.is_empty();
-        self.compose_bcc.clear();
-        self.compose_show_bcc = false;
-        self.compose_subject.set_text(subj);
-        // Reply above the signature, with the message it answers quoted below.
-        let mut body = String::from("\n\n");
-        if let Some(sig) = self.signature_block(&self.compose_account_id) {
-            body.push_str(&sig);
-            body.push_str("\n\n");
-        }
-        if let Some(quote) = quote {
-            body.push_str(&quote);
-        }
-        self.compose_body.set_text(body);
-        self.compose_attachments.clear();
-        self.compose_in_reply_to = in_reply_to;
-        self.compose_references = references;
-        self.mark_compose_baseline();
-        self.active_input = ActiveInput::ComposeBody;
-        cx.notify();
+        self.open_reply_to_message(None, true, cx);
     }
 
     fn open_forward_compose(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.selected_thread_index() else {
-            return;
-        };
-        let t = &self.store.threads[idx];
-        let subj = if t.subject.to_ascii_lowercase().starts_with("fwd:") {
-            t.subject.clone()
-        } else {
-            format!("Fwd: {}", t.subject)
-        };
-        let mut forward_attachments = Vec::new();
-        let mut quoted = String::from("\n\n---------- Forwarded message ----------\n");
-        if let Some(last) = t.messages.last() {
-            quoted.push_str(&format!(
-                "From: {}\nDate: {}\nSubject: {}\n\n",
-                last.from.display_full(),
-                last.timestamp,
-                t.subject
-            ));
-            for block in &last.body_blocks {
-                match block {
-                    BodyBlock::Heading(s)
-                    | BodyBlock::Paragraph(s)
-                    | BodyBlock::Quote(s)
-                    | BodyBlock::Code(s) => {
-                        quoted.push_str(s);
-                        quoted.push_str("\n\n");
-                    }
-                    BodyBlock::BulletList(items) => {
-                        for item in items {
-                            quoted.push_str("- ");
-                            quoted.push_str(item);
-                            quoted.push('\n');
-                        }
-                        quoted.push('\n');
-                    }
-                    BodyBlock::Divider => quoted.push_str("---\n"),
-                }
-            }
-            forward_attachments = self.materialize_message_attachments(last);
-        }
-        let account_id = t.account_id.clone();
-        self.open_forward_draft(account_id, subj, quoted, forward_attachments, cx);
+        self.open_forward_message(None, cx);
     }
 
     /// Reopens a saved draft message (including any cached attachments) in the
@@ -5640,7 +5553,7 @@ impl MailApp {
             cx.notify();
             return;
         }
-        if self.pending_permanent_delete.take().is_some() {
+        if self.pending_permanent_delete.take().is_some() || self.pending_purge.take().is_some() {
             cx.notify();
             return;
         }
@@ -6103,6 +6016,7 @@ impl MailApp {
             || self.settings_open
             || self.about_open
             || self.pending_permanent_delete.is_some()
+            || self.pending_purge.is_some()
             || self.send_check.is_some()
             || self.quit_prompt
             || self.move_dialog.is_some()
@@ -6572,6 +6486,17 @@ impl MailApp {
         if self.unsubscribe_dialog.is_some() {
             match key {
                 "enter" => self.confirm_unsubscribe(cx),
+                "escape" => self.close_dialogs(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // "Permanently delete N conversations?" the same.
+        if self.pending_purge.is_some() {
+            match key {
+                "enter" => self.confirm_purge(cx),
                 "escape" => self.close_dialogs(cx),
                 _ => {}
             }
@@ -8816,6 +8741,7 @@ impl MailApp {
                 .children(self.render_search_scope(theme, true, width, cx))
                 .children(self.render_search_suggestions(theme, true, width, cx));
             container = container.children(self.render_sync_status(theme, true, cx));
+            container = container.children(self.render_empty_folder_bar(theme, cx));
             if let Some(pull) = self.render_mobile_pull_indicator(theme, width) {
                 container = container.child(pull);
             }
@@ -8837,7 +8763,8 @@ impl MailApp {
                         .flatten(),
                 )
                 .children(self.render_error_banner(ErrorScope::List, theme, cx))
-                .children(self.render_sync_status(theme, false, cx));
+                .children(self.render_sync_status(theme, false, cx))
+                .children(self.render_empty_folder_bar(theme, cx));
         }
         container.child(list_body)
     }
@@ -12349,6 +12276,8 @@ impl Render for MailApp {
             Some(("confirm-quit", false, self.render_quit_confirm(&theme, viewport_w, cx)))
         } else if self.pending_permanent_delete.is_some() {
             Some(("confirm-delete", false, self.render_delete_confirm(&theme, viewport_w, cx)))
+        } else if self.pending_purge.is_some() {
+            Some(("confirm-purge", false, self.render_purge_confirm(&theme, viewport_w, cx)))
         } else if self.move_dialog.is_some() {
             Some((
                 "move",
