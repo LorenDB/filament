@@ -6,7 +6,8 @@
 # repository is mirrored first, so an app that was not rebuilt this time keeps
 # its last published build, and the others get static deltas from it. The
 # site is generated from the repository's contents, not from BUILD_ROOT, so it
-# lists every app the repository holds.
+# lists every app the repository holds. Its landing page leaves an
+# <!-- android --> line for packaging/fdroid/make-repo.sh to fill in.
 #
 # Environment variables:
 #   PAGES_URL         Base URL where the site is published
@@ -208,7 +209,7 @@ cat > "$out_dir/index.html" <<EOF
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Filament — Flatpak Repository</title>
+  <title>Filament — Install</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; color: #1f2328; }
     @media (prefers-color-scheme: dark) { body { background: #0d1117; color: #e6edf3; } pre { background: #161b22; } a { color: #ff7b5c; } }
@@ -223,8 +224,9 @@ cat > "$out_dir/index.html" <<EOF
 </head>
 <body>
   <h1>Filament</h1>
-  <p>Flatpak builds of the Filament apps, updated from every commit to <code>master</code>. Install an app below; afterwards <code>flatpak update</code> keeps it current.</p>
+  <p>Builds of the Filament apps, updated from every commit to <code>master</code>. Install an app below; afterwards <code>flatpak update</code> keeps it current.</p>
 ${app_entries}
+  <!-- android -->
   <p style="margin-top: 2.5rem;">
     <a href="${homepage_url}">Source</a> &middot;
     <a href="filament.flatpakrepo">filament.flatpakrepo</a> (adds the whole repository as a remote)

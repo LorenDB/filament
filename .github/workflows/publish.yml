@@ -1,15 +1,19 @@
-# Rolling Flatpak builds, compiled inside the Freedesktop 26.08 SDK.
+# Rolling builds: Flatpaks compiled inside the Freedesktop 26.08 SDK, and
+# Filament Mail's Android APK.
 #
-# Every push to master builds each app, exports the builds into one
-# GPG-signed OSTree repository, and publishes it to GitHub Pages, so
-# `flatpak update` always installs the latest master. If one app fails to
-# build, the others are still published and the failed one keeps its last
-# published build.
+# Every push to master builds each app, exports the Flatpaks into one
+# GPG-signed OSTree repository and the APK into an F-Droid repository, and
+# publishes both to GitHub Pages, so `flatpak update` and F-Droid always
+# install the latest master. If one app fails to build, the others are still
+# published and the failed one keeps its last published build. Without the
+# Android signing secrets, the APK is built and uploaded as a workflow artifact
+# but not published.
 #
 # A tag vX.Y.Z (matching Cargo.toml) does the same and also creates a GitHub
-# release with the .flatpakref files attached. A manual run builds the site
-# and uploads it as a workflow artifact without publishing.
-name: Flatpak
+# release with the .flatpakref files attached. A manual run builds everything
+# and uploads the .flatpakref files and the APK as workflow artifacts without
+# publishing.
+name: Publish
 
 on:
   push:
@@ -26,7 +30,7 @@ permissions:
 
 # A newer push to the same branch or tag supersedes a run still in progress.
 concurrency:
-  group: flatpak-${{ github.ref }}
+  group: publish-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -182,11 +186,131 @@ jobs:
           path: ${{ env.FLATPAK_CACHE_DIR }}
           key: build-${{ matrix.app }}-${{ steps.sdk.outputs.key }}-${{ github.sha }}
 
+  # Filament Mail for Android: the Rust library cross-compiled with the
+  # runner's NDK, packaged by Gradle into an arm64 APK.
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ABI: arm64-v8a
+      RUST_TARGET: aarch64-linux-android
+      HAS_ANDROID_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # versionCode is the number of commits (android/build.sh), and
+          # date-sources.sh diffs against the cached build's commit.
+          fetch-depth: 0
+
+      # Gradle 8.14 runs on Java 17 to 24. Temurin 21 is in the runner's tool
+      # cache, so this downloads nothing.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust for Android
+        id: toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+          rustup default stable
+          ndk=${ANDROID_NDK_HOME:-$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)}
+          ndk_revision=$(sed -n 's/^Pkg.Revision *= *//p' "$ndk/source.properties")
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "$(rustc -V); NDK $ndk_revision in $ndk"
+          # The compiler cache starts over when either changes.
+          echo "key=android-$RUST_TARGET-$(rustc -V | cut -d' ' -f2)-ndk$ndk_revision" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ steps.toolchain.outputs.key }}-${{ github.sha }}
+          restore-keys: ${{ steps.toolchain.outputs.key }}-
+
+      - name: Date the sources for an incremental build
+        if: steps.compiler-cache.outputs.cache-matched-key != ''
+        run: packaging/flatpak/date-sources.sh target
+
+      # Gradle itself and the Android Gradle plugin; saved again only when the
+      # Gradle files change.
+      - name: Cache Gradle's downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts', 'android/gradle.properties') }}
+
+      - name: Prepare the signing key
+        if: env.HAS_ANDROID_KEY == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          (umask 077 && base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$RUNNER_TEMP/android.keystore")
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/android.keystore" >> "$GITHUB_ENV"
+
+      - name: Note the missing signing key
+        if: env.HAS_ANDROID_KEY != 'true'
+        run: echo "::warning::ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD are not both set, so the APK is signed with a throwaway debug key and is not published. See packaging/fdroid/README.md."
+
+      - name: Build the APK
+        timeout-minutes: 45
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: filamentmail
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: android/build.sh --abi "$ABI" --release
+
+      - name: Check the APK
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$build_tools/apksigner" verify --print-certs "$apk"
+          unzip -l "$apk" "lib/$ABI/libfilament_mail.so"
+          code=$("$build_tools/aapt2" dump badging "$apk" | sed -n "s/^package: .* versionCode='\([0-9]*\)'.*/\1/p")
+          mkdir -p dist
+          cp "$apk" "dist/dev.lorendb.filamentmail_${code}.apk"
+          ls -l dist
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*.apk
+          retention-days: 7
+          # An APK is already compressed.
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Record what the compiler cache was built from
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        run: git rev-parse HEAD > target/source-rev
+
+      - name: Save the compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ steps.toolchain.outputs.key }}-${{ github.sha }}
+
   repo:
-    needs: build
+    needs: [build, android]
     # Publish whatever built: an app whose build failed keeps its previous build.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      HAS_ANDROID_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -273,6 +397,51 @@ jobs:
           SYNC_PREVIOUS=1 \
           SOURCE_REV="$GITHUB_SHA" \
             packaging/flatpak/make-repo.sh
+
+      - name: Note that the F-Droid repository is off
+        if: env.HAS_ANDROID_KEY != 'true'
+        run: echo "::notice::The Android signing secrets are not set, so there is no F-Droid repository. See packaging/fdroid/README.md."
+
+      # When the Android build failed there is no APK, and make-repo.sh
+      # republishes the one already on GitHub Pages.
+      - name: Download the APK
+        if: env.HAS_ANDROID_KEY == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: android-apk
+          path: android-apk
+          merge-multiple: true
+
+      # keytool and jarsigner, for make-repo.sh and fdroid update.
+      - uses: actions/setup-java@v4
+        if: env.HAS_ANDROID_KEY == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install fdroidserver
+        if: env.HAS_ANDROID_KEY == 'true'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fdroidserver"
+          "$RUNNER_TEMP/fdroidserver/bin/pip" install --quiet fdroidserver==2.4.6
+          echo "$RUNNER_TEMP/fdroidserver/bin" >> "$GITHUB_PATH"
+
+      - name: Add the F-Droid repository
+        if: env.HAS_ANDROID_KEY == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore=$RUNNER_TEMP/android.keystore
+          trap 'rm -f "$keystore"' EXIT
+          (umask 077 && base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$keystore")
+          ANDROID_KEYSTORE_PATH="$keystore" \
+          APK_DIR=android-apk \
+          PAGES_URL="$PAGES_URL" \
+          SYNC_PREVIOUS=1 \
+            packaging/fdroid/make-repo.sh
 
       - name: Upload .flatpakref artifact
         uses: actions/upload-artifact@v4

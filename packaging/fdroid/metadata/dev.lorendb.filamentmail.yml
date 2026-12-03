@@ -1,0 +1,28 @@
+Categories:
+  - Email
+  - Internet
+License: MIT
+WebSite: https://github.com/LorenDB/filament
+SourceCode: https://github.com/LorenDB/filament
+IssueTracker: https://github.com/LorenDB/filament/issues
+
+Name: Filament Mail
+Summary: A fast, native email client that renders HTML mail itself
+Description: |-
+    Filament Mail is a fast, native email client written in Rust. It syncs mail
+    over IMAP, sends with SMTP, and keeps a local copy for instant search. HTML
+    mail is laid out and drawn by the app itself, with no web view, and remote
+    images stay blocked until you allow them.
+
+    * Any IMAP/SMTP provider, plus personal Gmail and Outlook accounts
+    * A phone layout with a drawer for accounts and folders, pull to refresh, and touch scrolling
+    * Search of the local copy and the server
+    * Plain-text or Markdown messages
+    * Attachments that open in other apps
+    * Account passwords kept in the Android Keystore
+
+    This build comes from the latest commit to the master branch, so it has the
+    newest changes and, sometimes, new bugs. Please report problems at
+    https://github.com/LorenDB/filament/issues.
+
+    Filament Mail needs a phone with Vulkan 1.1 and Android 9 or newer.

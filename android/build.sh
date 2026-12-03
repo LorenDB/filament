@@ -4,10 +4,21 @@ set -euo pipefail
 # Build Filament Mail for Android (Rust native library + APK).
 # Usage:
 #   android/build.sh [--abi x86_64|arm64-v8a|all] [--release] [--install] [--run] [--demo]
+#
+# The APK's versionCode is the number of commits in HEAD, so a build of a later
+# commit installs over a build of an earlier one, and its versionName is
+# Cargo.toml's version and the commit. FILAMENT_VERSION_CODE and
+# FILAMENT_VERSION_NAME override them; a shallow clone must set the code.
+#
+# A release build is signed with the key in ANDROID_KEYSTORE_PATH (with
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD), or
+# with the debug key when that is unset. Cargo's output goes to
+# CARGO_TARGET_DIR if set.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="$ROOT_DIR/android"
 JNI_LIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
+TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-$ROOT_DIR/target}")"
 
 ABI="arm64-v8a"
 PROFILE="debug"
@@ -44,6 +55,20 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -z "${FILAMENT_VERSION_CODE:-}" ]]; then
+    if [[ "$(git -C "$ROOT_DIR" rev-parse --is-shallow-repository)" != "false" ]]; then
+        echo "Cannot count the commits for versionCode in a shallow clone: run" >&2
+        echo "'git fetch --unshallow' or set FILAMENT_VERSION_CODE." >&2
+        exit 1
+    fi
+    FILAMENT_VERSION_CODE="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+fi
+if [[ -z "${FILAMENT_VERSION_NAME:-}" ]]; then
+    cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)"
+    FILAMENT_VERSION_NAME="$cargo_version ($(git -C "$ROOT_DIR" rev-parse --short=7 HEAD))"
+fi
+export FILAMENT_VERSION_CODE FILAMENT_VERSION_NAME
 
 ANDROID_SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/Sdk}}"
 if [[ ! -d "$ANDROID_SDK" ]]; then
@@ -103,7 +128,12 @@ build_abi() {
         cargo "${cargo_args[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
 
     mkdir -p "$JNI_LIBS_DIR/$abi"
-    cp "$ROOT_DIR/target/$target/$PROFILE/libfilament_mail.so" "$JNI_LIBS_DIR/$abi/libfilament_mail.so"
+    cp "$TARGET_DIR/$target/$PROFILE/libfilament_mail.so" "$JNI_LIBS_DIR/$abi/libfilament_mail.so"
+    if [[ "$PROFILE" == "release" ]]; then
+        # The symbol table is a third of the library; the loader and JNI need
+        # only the dynamic symbols. (Gradle's own strip removes debug info only.)
+        "$NDK_BIN/llvm-strip" --strip-unneeded "$JNI_LIBS_DIR/$abi/libfilament_mail.so"
+    fi
 }
 
 rm -rf "$JNI_LIBS_DIR"
@@ -124,7 +154,7 @@ if [[ "$PROFILE" == "release" ]]; then
     APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
 fi
 
-echo "==> Running Gradle :app:$GRADLE_TASK..."
+echo "==> Running Gradle :app:$GRADLE_TASK for $FILAMENT_VERSION_NAME (versionCode $FILAMENT_VERSION_CODE)..."
 (
     cd "$ANDROID_DIR"
     export ANDROID_HOME="$ANDROID_SDK"

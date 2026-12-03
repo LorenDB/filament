@@ -13,3 +13,4 @@
 /android/app/build/
 /android/local.properties
 /android/app/src/main/jniLibs/
+/packaging/fdroid/_work/

@@ -49,13 +49,14 @@ FLATPAK_CACHE_DIR=~/.cache/filament-flatpak/mail packaging/flatpak/build.sh mail
 
 ## Rolling releases (GitHub Pages OSTree repo)
 
-`.github/workflows/flatpak.yml` publishes one OSTree repository holding every app, at `https://lorendb.github.io/filament/repo/`. GitHub Pages serves it (deployed with `actions/deploy-pages`, so no binary blobs are committed to git). Each app gets a `.flatpakref` beside it, and `filament.flatpakrepo` adds the whole repository as a remote.
+`.github/workflows/publish.yml` publishes one OSTree repository holding every app, at `https://lorendb.github.io/filament/repo/`. GitHub Pages serves it (deployed with `actions/deploy-pages`, so no binary blobs are committed to git). Each app gets a `.flatpakref` beside it, and `filament.flatpakrepo` adds the whole repository as a remote. The same workflow and site also carry the F-Droid repository for Filament Mail on Android ([packaging/fdroid/README.md](../fdroid/README.md)).
 
 On every push to `master`:
 
 1. The `build` job builds each app in parallel inside `org.freedesktop.Sdk//26.08` (`packaging/flatpak/build.sh <app>`). The SDK and each app's compiler output come from the Actions cache (see below).
 2. The `repo` job runs `packaging/flatpak/make-repo.sh`. It mirrors the apps already published on GitHub Pages, so `flatpak update` gets static deltas and an app whose build failed keeps its last published build. It then exports and GPG-signs the new builds, prunes older history (`--prune-depth=2`), and writes a `.flatpakref` per app, `filament.flatpakrepo`, and `index.html` from what the repository now holds.
-3. `deploy-pages` publishes `packaging/flatpak/_site/` to GitHub Pages.
+3. Once the Android signing secrets are set, the `repo` job also adds the F-Droid repository to the site (`packaging/fdroid/make-repo.sh`), in `fdroid/` and as a section of the landing page.
+4. `deploy-pages` publishes `packaging/flatpak/_site/` to GitHub Pages.
 
 A newer push cancels a run that is still building. Installed apps follow `master`: `flatpak update` always installs the latest published build.
 
@@ -118,5 +119,5 @@ Commit `cargo-sources.json` and `cargo-sources.stamp` with the lockfile. `build.
 ## Adding an app
 
 1. Add a manifest named `<app ID>.yml` here; copy an existing one and change the `id`, `command`, `finish-args`, module name, `CARGO_HOME`, and install commands.
-2. Add its short name to the `case` in `build.sh` and to the `app` matrix in `.github/workflows/flatpak.yml`.
+2. Add its short name to the `case` in `build.sh` and to the `app` matrix in `.github/workflows/publish.yml`.
 3. Install `<app ID>.metainfo.xml` and a scalable `<app ID>.svg` icon from the manifest: `make-repo.sh` reads the app's name, summary, and icon from them. Also install 16–48px icons, drawn with `packaging/icons/` (see its README).

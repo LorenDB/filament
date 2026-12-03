@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Date a fresh checkout's files so a build with a restored FLATPAK_CACHE_DIR
-# recompiles only what changed since the cached build.
+# Date a fresh checkout's files so a build with a restored compiler cache (a
+# FLATPAK_CACHE_DIR, or the Android job's target directory) recompiles only
+# what changed since the cached build.
 #
 #   packaging/flatpak/date-sources.sh <cache dir>
 #

@@ -45,7 +45,9 @@ flatpak run dev.lorendb.FilamentMail
 
 Filament Mail also builds and runs on **Android** (API 28+, Vulkan 1.1+ / 1.3) using the same GPUI + Blitz + `mail-core` stack, with a responsive single-pane mobile layout, slide-over mailbox/account drawer, touch/fling scrolling, Android KeyStore credential storage, and soft-keyboard / safe-area inset handling.
 
-Prerequisites: Android SDK (platform 35), Android NDK, Java 17+, and the Rust Android targets (`rustup target add aarch64-linux-android x86_64-linux-android`).
+To install it, add the F-Droid repository described in the [top-level README](../../README.md#android-f-droid); it is built from every commit to `master`.
+
+To build it yourself you need the Android SDK (platform 35), the Android NDK, Java 17 to 24 (Gradle 8.14 does not run on newer Java), and the Rust Android targets (`rustup target add aarch64-linux-android x86_64-linux-android`). `versionCode` is the number of commits, so a build of a later commit installs over an earlier one; a release build is signed with the key in `ANDROID_KEYSTORE_PATH`, or the debug key without it (see [packaging/fdroid/README.md](../../packaging/fdroid/README.md)).
 
 ```bash
 # Build for physical Android phones (arm64-v8a):

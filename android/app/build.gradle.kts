@@ -3,6 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// android/build.sh sets these from git: the number of commits, and Cargo.toml's
+// version with the commit.
+val cargoVersion = Regex("""(?m)^version = "([^"]+)"""")
+    .find(rootDir.resolve("../Cargo.toml").readText())!!.groupValues[1]
+
 android {
     namespace = "dev.lorendb.filamentmail"
     compileSdk = 35
@@ -11,8 +16,15 @@ android {
         applicationId = "dev.lorendb.filamentmail"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = System.getenv("FILAMENT_VERSION_CODE")?.toInt() ?: 1
+        versionName = System.getenv("FILAMENT_VERSION_NAME") ?: cargoVersion
+    }
+
+    // Leave out the dependency list AGP encrypts with Google's key: only Play can
+    // read it, and F-Droid's scanner flags it.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     signingConfigs {
@@ -54,6 +66,9 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // android/build.sh strips release builds itself, with the NDK it
+            // compiled with.
+            keepDebugSymbols += "**/libfilament_mail.so"
         }
     }
 }

@@ -35,6 +35,10 @@ flatpak update --user dev.lorendb.FilamentMail
 
 To build a Flatpak locally against the Freedesktop 26.08 SDK, see [packaging/flatpak/README.md](packaging/flatpak/README.md).
 
+### Android (F-Droid)
+
+Filament Mail also runs on Android 9 or newer with Vulkan 1.1. Every commit to `master` is published to an F-Droid repository on the same site: on your phone, open <https://lorendb.github.io/filament/> and tap **Add to F-Droid**, then install Filament Mail from it in F-Droid (or Droid-ify or Neo Store), which keeps it up to date. How the repository is built and signed is in [packaging/fdroid/README.md](packaging/fdroid/README.md).
+
 ### Building from source
 
 You need **Rust 1.98 or newer** and the native development libraries for Vulkan, Wayland/X11, Fontconfig, FreeType, and OpenSSL.
@@ -94,6 +98,7 @@ Bundled fonts: **Geist** and **Geist Mono** (SIL Open Font License 1.1) are embe
 - `apps/filament-mcp` — Filament MCP: the settings window and the read-only MCP servers for Mail and Edit.
 - `patches/` — vendored crates patched through `[patch.crates-io]`, GPUI among them; every app builds against them.
 - `packaging/flatpak/` — Flatpak manifests and the scripts that build and publish the repository.
+- `packaging/fdroid/` — the F-Droid repository for Filament Mail's Android build: its metadata and the script that builds it.
 - `android/` — the Android project for Filament Mail.
 
 ```bash
