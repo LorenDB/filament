@@ -596,6 +596,67 @@ pub fn delete_mailbox(cfg: &AccountConfig, secret: &str, mailbox: &str) -> anyho
     result
 }
 
+/// One entry of a LIST response, as far as folder resolution needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedMailbox {
+    pub name: String,
+    pub delimiter: Option<String>,
+    /// The attributes as their debug text, like `FolderRole::classify` takes.
+    pub attrs: Vec<String>,
+}
+
+impl ListedMailbox {
+    fn selectable(&self) -> bool {
+        !self.attrs.iter().any(|a| a == "NoSelect")
+    }
+}
+
+/// Every mailbox the server lists, with its delimiter and attributes.
+pub fn list_mailboxes(session: &mut Session<Connection>) -> anyhow::Result<Vec<ListedMailbox>> {
+    let names = session.list(Some(""), Some("*"))?;
+    Ok(names
+        .iter()
+        .map(|entry| ListedMailbox {
+            name: entry.name().to_string(),
+            delimiter: entry.delimiter().map(ToString::to_string),
+            attrs: entry.attributes().iter().map(|a| format!("{a:?}")).collect(),
+        })
+        .collect())
+}
+
+/// Finds the server mailbox that plays `role`. The server's special-use flag
+/// (RFC 6154) decides first, so localized names ("Papierkorb", "[Gmail]/Bin")
+/// work; folders without one are matched by [`FolderRole::classify`], the same
+/// rules sync shows the folder list with.
+pub fn pick_mailbox_for_role(mailboxes: &[ListedMailbox], role: FolderRole) -> Option<String> {
+    if role == FolderRole::Inbox {
+        return Some("INBOX".to_string());
+    }
+    if matches!(role, FolderRole::Flagged | FolderRole::Custom) {
+        return None;
+    }
+    let usable = || {
+        mailboxes.iter().filter(|mb| {
+            mb.selectable() && !FolderRole::is_hidden_mailbox(&mb.name, mb.delimiter.as_deref())
+        })
+    };
+    if let Some((_, flagged)) = usable()
+        .filter_map(|mb| role.special_use_rank(&mb.attrs).map(|rank| (rank, mb)))
+        .min_by_key(|(rank, _)| *rank)
+    {
+        return Some(flagged.name.clone());
+    }
+    // Several folders can match by name ("Archive" and "Projects/Archive");
+    // the shallowest is the account's own.
+    usable()
+        .filter(|mb| FolderRole::classify(&mb.name, mb.delimiter.as_deref(), &mb.attrs) == Some(role))
+        .min_by_key(|mb| {
+            let delim = mb.delimiter.as_deref().filter(|d| !d.is_empty()).unwrap_or("/");
+            mb.name.matches(delim).count()
+        })
+        .map(|mb| mb.name.clone())
+}
+
 pub fn resolve_imap_mailbox(
     session: &mut Session<Connection>,
     role: FolderRole,
@@ -603,52 +664,65 @@ pub fn resolve_imap_mailbox(
     if role == FolderRole::Inbox {
         return Ok(Some("INBOX".to_string()));
     }
+    Ok(pick_mailbox_for_role(&list_mailboxes(session)?, role))
+}
 
-    let candidates: &[&str] = match role {
-        FolderRole::Inbox => &["INBOX"],
-        FolderRole::Sent => &["Sent", "Sent Mail", "Sent Messages", "Sent Items", "[Gmail]/Sent Mail"],
-        FolderRole::Archive => &["Archive", "All Mail", "[Gmail]/All Mail"],
-        FolderRole::Trash => &["Trash", "Deleted", "Deleted Items", "[Gmail]/Trash"],
-        FolderRole::Drafts => &["Drafts", "[Gmail]/Drafts"],
-        FolderRole::Junk => &["Junk", "Spam", "Junk Email", "[Gmail]/Spam"],
-        FolderRole::Important => &["Important", "[Gmail]/Important"],
-        FolderRole::Outbox => &["Outbox"],
-        FolderRole::Notes => &["Notes"],
-        FolderRole::Flagged | FolderRole::Custom => return Ok(None),
+/// The names to try, best first, for a new top-level "Archive" folder, and
+/// the delimiter to record for it. Servers that keep every folder below
+/// INBOX (Cyrus, some Dovecot setups: "INBOX.Sent") only accept
+/// "INBOX.Archive"; when the layout doesn't say, both are tried.
+pub fn archive_folder_candidates(mailboxes: &[ListedMailbox]) -> (Vec<String>, Option<String>) {
+    let inbox = mailboxes.iter().find(|mb| mb.name.eq_ignore_ascii_case("INBOX"));
+    let delimiter = inbox
+        .and_then(|mb| mb.delimiter.clone())
+        .or_else(|| mailboxes.iter().find_map(|mb| mb.delimiter.clone()))
+        .filter(|d| !d.is_empty());
+    let delim = delimiter.as_deref().unwrap_or("/");
+    let prefix = format!("INBOX{delim}");
+    let starts_with_prefix = |name: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
     };
+    let mut others = mailboxes.iter().filter(|mb| !mb.name.eq_ignore_ascii_case("INBOX")).peekable();
+    let all_below_inbox = others.peek().is_some() && others.all(|mb| starts_with_prefix(&mb.name));
+    let plain = "Archive".to_string();
+    let prefixed = format!("{prefix}Archive");
+    let names = if all_below_inbox {
+        vec![prefixed, plain]
+    } else {
+        vec![plain, prefixed]
+    };
+    (names, delimiter)
+}
 
-    let names = session.list(Some(""), Some("*"))?;
-    let mut server_mailboxes: Vec<String> = Vec::new();
-    for entry in names.iter() {
-        let selectable = !entry
-            .attributes()
-            .iter()
-            .any(|attr| format!("{attr:?}") == "NoSelect");
-        if selectable {
-            server_mailboxes.push(entry.name().to_string());
+/// Creates and subscribes the account's Archive folder for servers that have
+/// none, as other clients do. Returns the mailbox the server accepted.
+pub fn create_archive_mailbox(
+    session: &mut Session<Connection>,
+    account_id: &str,
+) -> anyhow::Result<MailboxInfo> {
+    let listed = list_mailboxes(session)?;
+    let (names, delimiter) = archive_folder_candidates(&listed);
+    let mut last_err = None;
+    for name in names {
+        match session.create(&name) {
+            Ok(()) => {
+                // An unsubscribed folder still works; some clients hide it.
+                let _ = session.subscribe(&name);
+                return Ok(MailboxInfo {
+                    account_id: account_id.to_string(),
+                    name,
+                    delimiter,
+                    role: Some(FolderRole::Archive),
+                    unread_count: 0,
+                });
+            }
+            Err(err) => last_err = Some(anyhow::Error::from(err).context(format!("creating {name}"))),
         }
     }
-
-    for candidate in candidates {
-        if let Some(found) = server_mailboxes
-            .iter()
-            .find(|mb| mb.eq_ignore_ascii_case(candidate))
-        {
-            return Ok(Some(found.clone()));
-        }
-    }
-
-    for candidate in candidates {
-        let needle = candidate.to_ascii_lowercase();
-        if let Some(found) = server_mailboxes
-            .iter()
-            .find(|mb| mb.to_ascii_lowercase().ends_with(&needle))
-        {
-            return Ok(Some(found.clone()));
-        }
-    }
-
-    Ok(None)
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("no Archive folder name to create"))
+        .context("the server has no Archive folder"))
 }
 
 /// What one sync pass changed locally.
@@ -1885,6 +1959,160 @@ pub fn send_smtp(
 
 #[cfg(test)]
 mod tests {
+
+    fn listed(name: &str, delim: &str, attrs: &[&str]) -> ListedMailbox {
+        ListedMailbox {
+            name: name.to_string(),
+            delimiter: Some(delim.to_string()),
+            attrs: attrs
+                .iter()
+                .map(|a| match *a {
+                    "NoSelect" => a.to_string(),
+                    flag => format!(r#"Extension("\\{flag}")"#),
+                })
+                .collect(),
+        }
+    }
+
+    fn german_server() -> Vec<ListedMailbox> {
+        vec![
+            listed("INBOX", "/", &[]),
+            listed("Entwürfe", "/", &["Drafts"]),
+            listed("Gesendete Objekte", "/", &["Sent"]),
+            listed("Papierkorb", "/", &["Trash"]),
+            listed("Werbung", "/", &["Junk"]),
+            listed("Archiv", "/", &["Archive"]),
+            listed("Rechnungen", "/", &[]),
+        ]
+    }
+
+    #[test]
+    fn special_use_flags_find_localized_folders() {
+        let server = german_server();
+        let pick = |role| pick_mailbox_for_role(&server, role);
+        assert_eq!(pick(FolderRole::Trash).as_deref(), Some("Papierkorb"));
+        assert_eq!(pick(FolderRole::Sent).as_deref(), Some("Gesendete Objekte"));
+        assert_eq!(pick(FolderRole::Drafts).as_deref(), Some("Entwürfe"));
+        assert_eq!(pick(FolderRole::Junk).as_deref(), Some("Werbung"));
+        assert_eq!(pick(FolderRole::Archive).as_deref(), Some("Archiv"));
+        assert_eq!(pick(FolderRole::Inbox).as_deref(), Some("INBOX"));
+        assert_eq!(pick(FolderRole::Custom), None);
+    }
+
+    #[test]
+    fn special_use_flag_beats_an_english_name() {
+        let server = vec![
+            listed("INBOX", "/", &[]),
+            listed("Trash", "/", &[]),
+            listed("Papierkorb", "/", &["Trash"]),
+        ];
+        assert_eq!(
+            pick_mailbox_for_role(&server, FolderRole::Trash).as_deref(),
+            Some("Papierkorb")
+        );
+    }
+
+    #[test]
+    fn uk_gmail_uses_bin_and_all_mail() {
+        let server = vec![
+            listed("INBOX", "/", &[]),
+            listed("[Gmail]", "/", &["NoSelect"]),
+            listed("[Gmail]/All Mail", "/", &["All"]),
+            listed("[Gmail]/Bin", "/", &["Trash"]),
+            listed("[Gmail]/Drafts", "/", &["Drafts"]),
+            listed("[Gmail]/Sent Mail", "/", &["Sent"]),
+            listed("[Gmail]/Spam", "/", &["Junk"]),
+            listed("Archive", "/", &[]),
+        ];
+        let pick = |role| pick_mailbox_for_role(&server, role);
+        assert_eq!(pick(FolderRole::Trash).as_deref(), Some("[Gmail]/Bin"));
+        assert_eq!(pick(FolderRole::Archive).as_deref(), Some("[Gmail]/All Mail"));
+        assert_eq!(pick(FolderRole::Sent).as_deref(), Some("[Gmail]/Sent Mail"));
+        assert_eq!(pick(FolderRole::Junk).as_deref(), Some("[Gmail]/Spam"));
+    }
+
+    #[test]
+    fn archive_flag_beats_all_flag() {
+        let server = vec![
+            listed("INBOX", "/", &[]),
+            listed("All", "/", &["All"]),
+            listed("Archive", "/", &["Archive"]),
+        ];
+        assert_eq!(
+            pick_mailbox_for_role(&server, FolderRole::Archive).as_deref(),
+            Some("Archive")
+        );
+    }
+
+    #[test]
+    fn unflagged_folders_fall_back_to_names_and_prefer_the_shallowest() {
+        let server = vec![
+            listed("INBOX", ".", &[]),
+            listed("INBOX.Projects.Archive", ".", &[]),
+            listed("INBOX.Archive", ".", &[]),
+            listed("INBOX.Deleted Items", ".", &[]),
+            listed("INBOX.Sent", ".", &[]),
+            listed("INBOX.Drafts", ".", &[]),
+        ];
+        let pick = |role| pick_mailbox_for_role(&server, role);
+        assert_eq!(pick(FolderRole::Archive).as_deref(), Some("INBOX.Archive"));
+        assert_eq!(pick(FolderRole::Trash).as_deref(), Some("INBOX.Deleted Items"));
+        assert_eq!(pick(FolderRole::Sent).as_deref(), Some("INBOX.Sent"));
+        assert_eq!(pick(FolderRole::Drafts).as_deref(), Some("INBOX.Drafts"));
+        assert_eq!(pick(FolderRole::Junk), None);
+    }
+
+    #[test]
+    fn server_without_archive_has_none_to_pick() {
+        let server = vec![
+            listed("INBOX", "/", &[]),
+            listed("Sent", "/", &["Sent"]),
+            listed("Trash", "/", &["Trash"]),
+        ];
+        assert_eq!(pick_mailbox_for_role(&server, FolderRole::Archive), None);
+    }
+
+    #[test]
+    fn unselectable_and_hidden_folders_are_never_chosen() {
+        let server = vec![
+            listed("INBOX", "/", &[]),
+            listed("Trash", "/", &["NoSelect", "Trash"]),
+            listed("Sync Issues/Trash", "/", &[]),
+        ];
+        assert_eq!(pick_mailbox_for_role(&server, FolderRole::Trash), None);
+    }
+
+    #[test]
+    fn archive_folder_goes_below_inbox_only_where_the_server_requires_it() {
+        let plain = vec![listed("INBOX", "/", &[]), listed("Sent", "/", &["Sent"])];
+        assert_eq!(
+            archive_folder_candidates(&plain),
+            (
+                vec!["Archive".to_string(), "INBOX/Archive".to_string()],
+                Some("/".to_string())
+            )
+        );
+
+        let prefixed = vec![
+            listed("INBOX", ".", &[]),
+            listed("INBOX.Sent", ".", &["Sent"]),
+            listed("INBOX.Trash", ".", &["Trash"]),
+        ];
+        assert_eq!(
+            archive_folder_candidates(&prefixed),
+            (
+                vec!["INBOX.Archive".to_string(), "Archive".to_string()],
+                Some(".".to_string())
+            )
+        );
+
+        // Nothing else on the server: top level first, the prefix as a retry.
+        let bare = vec![listed("INBOX", ".", &[])];
+        assert_eq!(
+            archive_folder_candidates(&bare).0,
+            vec!["Archive".to_string(), "INBOX.Archive".to_string()]
+        );
+    }
 
     #[test]
     fn folder_names_are_one_level_and_printable() {

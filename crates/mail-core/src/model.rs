@@ -202,6 +202,24 @@ impl FolderRole {
             .unwrap_or(self)
     }
 
+    /// How strongly the LIST attributes `attrs` say this role (RFC 6154):
+    /// `Some(0)` for the role's own flag, `Some(1)` for a weaker equivalent
+    /// (`\All` for Archive), `None` without one. Lower ranks win.
+    pub fn special_use_rank(self, attrs: &[String]) -> Option<u8> {
+        let attr = |needle: &str| has_special_use(attrs, needle);
+        match self {
+            Self::Sent => attr("Sent").then_some(0),
+            Self::Drafts => attr("Drafts").then_some(0),
+            Self::Trash => attr("Trash").then_some(0),
+            Self::Junk => attr("Junk").then_some(0),
+            Self::Archive if attr("Archive") => Some(0),
+            Self::Archive => attr("All").then_some(1),
+            Self::Flagged => attr("Flagged").then_some(0),
+            Self::Important => attr("Important").then_some(0),
+            Self::Inbox | Self::Outbox | Self::Notes | Self::Custom => None,
+        }
+    }
+
     /// Exchange's sync-failure tree. These are not mail and stay out of the
     /// folder list.
     pub fn is_hidden_mailbox(name: &str, delimiter: Option<&str>) -> bool {

@@ -506,6 +506,18 @@ impl ImapBackend {
         Ok(found)
     }
 
+    /// Creates the Archive folder on a server that has none and records it,
+    /// so the folder list shows it without waiting for the next sync.
+    fn create_archive_folder(&mut self) -> anyhow::Result<String> {
+        let account_id = self.cfg.id.clone();
+        let session = self.session.as_mut().expect("connected");
+        let created = imap_smtp::create_archive_mailbox(session, &account_id)?;
+        self.db()?.add_mailbox(&created)?;
+        self.role_cache
+            .insert(FolderRole::Archive, Some(created.name.clone()));
+        Ok(created.name)
+    }
+
     /// Moves `uids` from `mailbox` to `dest` on the server, then points the cache at
     /// the copies (or drops the rows so the destination's sync refetches them).
     /// `new_role` is the role the moved rows take when it isn't the one they carry.
@@ -641,8 +653,10 @@ impl WorkerBackend for ImapBackend {
                 uids,
                 target,
             } => {
-                let Some(dest) = self.resolve_role(*target)? else {
-                    anyhow::bail!("no {} folder found on the server", target.display_name());
+                let dest = match self.resolve_role(*target)? {
+                    Some(dest) => dest,
+                    None if *target == FolderRole::Archive => self.create_archive_folder()?,
+                    None => anyhow::bail!("no {} folder found on the server", target.display_name()),
                 };
                 self.move_uids(mailbox, uids, &dest, None)
             }
