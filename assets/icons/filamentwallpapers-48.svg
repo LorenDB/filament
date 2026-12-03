@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" version="1.2" baseProfile="tiny">
+  <title>Filament Wallpapers</title>
+  <!-- 48px drawing on the pixel grid. The full design is filamentwallpapers.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="2" x2="0" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="2" x2="0" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="44" height="44" rx="9" ry="9" fill="url(#tile)"/>
+  <rect x="2.5" y="2.5" width="43" height="43" rx="8.5" ry="8.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Crop-mark corner brackets -->
+  <path d="M6 8h4v1h-4z M38 8h4v1h-4z M6 9h1v3h-1z M41 9h1v3h-1z M6 36h1v3h-1z M41 36h1v3h-1z M6 39h4v1h-4z M38 39h4v1h-4z" fill="#62666e"/>
+  <!-- Screen -->
+  <rect x="11" y="16" width="26" height="16" fill="#0a0a0b"/>
+  <!-- Stars and Braille dots -->
+  <path d="M14 18h1v1h-1z M33 18h1v1h-1z" fill="#ecebe7" fill-opacity="0.6"/>
+  <path d="M17 21h1v1h-1z M30 21h1v1h-1z" fill="#ecebe7" fill-opacity="0.3"/>
+  <path d="M13 29h1v1h-1z M34 29h1v1h-1z" fill="#ecebe7" fill-opacity="0.2"/>
+  <path d="M15 29h1v1h-1z M32 29h1v1h-1z" fill="#ecebe7" fill-opacity="0.2"/>
+  <!-- Horizon, fading out -->
+  <path d="M13 25h4v1h-4z M31 25h4v1h-4z" fill="#ff5b37" fill-opacity="0.5"/>
+  <!-- Horizon -->
+  <path d="M17 25h14v1h-14z" fill="#ff5b37"/>
+  <!-- Reflection -->
+  <path d="M20 27h8v1h-8z" fill="#ff5b37" fill-opacity="0.6"/>
+  <path d="M22 29h4v1h-4z" fill="#ff5b37" fill-opacity="0.4"/>
+  <!-- Square sun -->
+  <path d="M21 18h6v6h-6z" fill="#ff5b37"/>
+  <!-- Screen frame -->
+  <path d="M10 15h28v1h-28z M10 16h1v16h-1z M37 16h1v16h-1z M10 32h28v1h-28z" fill="#ecebe7"/>
+</svg>

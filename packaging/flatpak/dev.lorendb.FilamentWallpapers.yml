@@ -1,0 +1,60 @@
+# Builds Filament Wallpapers inside org.freedesktop.Sdk//26.08 so the binary
+# links the runtime's libraries (libxcb, libxkbcommon), not the host's.
+#
+# It needs no file system access: wallpapers and recipes are saved and
+# opened through the file chooser portal, and "Set as wallpaper" goes
+# through the wallpaper portal, which reads the image from the app's own
+# data folder.
+id: dev.lorendb.FilamentWallpapers
+default-branch: stable
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+command: filament-wallpapers
+separate-locales: false
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm23
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # GPUI draws with Vulkan.
+  - --device=dri
+build-options:
+  no-debuginfo: true
+  strip: true
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm23/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm23/lib
+  env:
+    CARGO_HOME: /run/build/filamentwallpapers/cargo
+    CARGO_NET_OFFLINE: "true"
+    LIBCLANG_PATH: /usr/lib/sdk/llvm23/lib
+    OPENSSL_NO_VENDOR: "1"
+modules:
+  - name: filamentwallpapers
+    buildsystem: simple
+    build-commands:
+      # build.sh with FLATPAK_CACHE_DIR mounts a cache folder at /run/ccache.
+      # Cargo's output kept there is reused by the next build.
+      - if [ "$CCACHE_DIR" = /run/ccache ]; then mkdir -p /run/ccache/cargo-target && ln -s /run/ccache/cargo-target target; fi
+      - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
+      - cargo --offline build --release --locked -p filament-wallpapers
+      - install -Dm755 target/release/filament-wallpapers ${FLATPAK_DEST}/bin/filament-wallpapers
+      - strip --strip-unneeded ${FLATPAK_DEST}/bin/filament-wallpapers
+      - install -Dm644 assets/dev.lorendb.FilamentWallpapers.desktop ${FLATPAK_DEST}/share/applications/dev.lorendb.FilamentWallpapers.desktop
+      - install -Dm644 assets/dev.lorendb.FilamentWallpapers.metainfo.xml ${FLATPAK_DEST}/share/metainfo/dev.lorendb.FilamentWallpapers.metainfo.xml
+      - install -Dm644 assets/icons/filamentwallpapers.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/dev.lorendb.FilamentWallpapers.svg
+      - install -Dm644 assets/icons/filamentwallpapers-16.svg ${FLATPAK_DEST}/share/icons/hicolor/16x16/apps/dev.lorendb.FilamentWallpapers.svg
+      - install -Dm644 assets/icons/filamentwallpapers-22.svg ${FLATPAK_DEST}/share/icons/hicolor/22x22/apps/dev.lorendb.FilamentWallpapers.svg
+      - install -Dm644 assets/icons/filamentwallpapers-24.svg ${FLATPAK_DEST}/share/icons/hicolor/24x24/apps/dev.lorendb.FilamentWallpapers.svg
+      - install -Dm644 assets/icons/filamentwallpapers-32.svg ${FLATPAK_DEST}/share/icons/hicolor/32x32/apps/dev.lorendb.FilamentWallpapers.svg
+      - install -Dm644 assets/icons/filamentwallpapers-48.svg ${FLATPAK_DEST}/share/icons/hicolor/48x48/apps/dev.lorendb.FilamentWallpapers.svg
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/LICENSE
+      - install -Dm644 patches/xattr/LICENSE-MIT ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-MIT
+      - install -Dm644 patches/xattr/LICENSE-APACHE ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/xattr/LICENSE-APACHE
+      - install -Dm644 assets/fonts/OFL.txt ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/geist-font/OFL.txt
+    sources:
+      - type: dir
+        path: stage
+      - cargo-sources.json

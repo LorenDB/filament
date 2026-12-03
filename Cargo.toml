@@ -5,9 +5,11 @@ members = [
     "crates/mail-core",
     "crates/md-core",
     "crates/filament-print",
+    "crates/wallpaper-core",
     "apps/filament-mail",
     "apps/filament-mcp",
     "apps/filament-edit",
+    "apps/filament-wallpapers",
 ]
 
 [workspace.package]
@@ -47,6 +49,7 @@ filament-ui = { path = "crates/filament-ui" }
 mail-core = { path = "crates/mail-core" }
 md-core = { path = "crates/md-core" }
 filament-print = { path = "crates/filament-print" }
+wallpaper-core = { path = "crates/wallpaper-core" }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
@@ -70,4 +73,9 @@ opt-level = 3
 # and unoptimized it about doubled the app's CPU use in dev builds. The crate is
 # small, so an edit there still rebuilds in a few seconds.
 [profile.dev.package.filament-ui]
+opt-level = 3
+
+# And wallpaper-core: it computes every dot of a wallpaper, and unoptimized
+# the preview and the preset thumbnails fell far behind the controls.
+[profile.dev.package.wallpaper-core]
 opt-level = 3

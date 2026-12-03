@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" version="1.2" baseProfile="tiny">
+  <title>Filament Wallpapers</title>
+  <!-- 24px drawing on the pixel grid. The full design is filamentwallpapers.svg. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="1" x2="0" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#16171a"/>
+      <stop offset="0.45" stop-color="#111214"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="1" x2="0" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5a5e66"/>
+      <stop offset="0.4" stop-color="#3a3d43"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="22" height="22" rx="5" ry="5" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="21" height="21" rx="4.5" ry="4.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Screen -->
+  <rect x="4" y="7" width="16" height="10" fill="#0a0a0b"/>
+  <!-- Stars and Braille dots -->
+  <path d="M6 8h1v1h-1z M17 8h1v1h-1z" fill="#ecebe7" fill-opacity="0.6"/>
+  <!-- Horizon -->
+  <path d="M5 12h14v1h-14z" fill="#ff5b37" fill-opacity="0.65"/>
+  <!-- Reflection -->
+  <path d="M11 14h2v1h-2z" fill="#ff5b37" fill-opacity="0.55"/>
+  <!-- Square sun -->
+  <path d="M11 9h2v2h-2z" fill="#ff5b37"/>
+  <!-- Screen frame -->
+  <path d="M3 6h18v1h-18z M3 7h1v10h-1z M20 7h1v10h-1z M3 17h18v1h-18z" fill="#ecebe7"/>
+</svg>

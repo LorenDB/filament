@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Loren Burkholder -->
+<component type="desktop-application">
+  <id>dev.lorendb.FilamentWallpapers</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Filament Wallpapers</name>
+  <summary>Make wallpapers in Filament's Braille dot style</summary>
+  <developer id="dev.lorendb">
+    <name>Loren Burkholder</name>
+  </developer>
+  <launchable type="desktop-id">dev.lorendb.FilamentWallpapers.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#c23211</color>
+    <color type="primary" scheme_preference="dark">#ff5b37</color>
+  </branding>
+  <url type="homepage">https://lorendb.dev</url>
+  <url type="vcs-browser">https://github.com/LorenDB/filament</url>
+  <url type="bugtracker">https://github.com/LorenDB/filament/issues</url>
+  <description>
+    <p>Filament Wallpapers draws wallpapers entirely in the Braille dot field that the Filament apps show behind their windows. Pick a subject and an ambient background, a palette and the size of the dots, and see the result at once, shrunk to fit or dot for dot.</p>
+    <ul>
+      <li>Fourteen subjects, such as a helix, a spiral galaxy, an orbiting system or a waveform, over nine backgrounds, such as stars, rain, contour lines or an aurora</li>
+      <li>Twelve palettes, or a mix of your own ground, ink and accent colours</li>
+      <li>Move, zoom, turn and mirror the subject; drag it about in the preview</li>
+      <li>Shuffle for a new wallpaper at random, or vary the one you have</li>
+      <li>Save it at your screen's size or every common size, set it as your desktop background, and save its recipe to make it again</li>
+      <li>Every control works from the keyboard</li>
+    </ul>
+  </description>
+  <releases>
+    <release version="0.2.0" date="2026-12-03">
+      <description>
+        <p>First release of Filament Wallpapers.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+  <requires>
+    <display_length compare="ge">900</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>

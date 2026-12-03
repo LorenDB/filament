@@ -7,6 +7,7 @@ Each Filament app is built inside the Freedesktop 26.08 SDK so its binary links 
 | Filament Mail | `mail` | `dev.lorendb.FilamentMail.yml` |
 | Filament Edit | `edit` | `dev.lorendb.FilamentEdit.yml` |
 | Filament MCP | `mcp` | `dev.lorendb.FilamentMCP.yml` |
+| Filament Wallpapers | `wallpapers` | `dev.lorendb.FilamentWallpapers.yml` |
 
 ## One-time local build setup
 

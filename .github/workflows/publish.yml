@@ -48,6 +48,7 @@ jobs:
           - mail
           - edit
           - mcp
+          - wallpapers
     env:
       # Compiler output kept between runs; see build.sh and date-sources.sh.
       FLATPAK_CACHE_DIR: ${{ github.workspace }}/.flatpak-builder/compiler-cache

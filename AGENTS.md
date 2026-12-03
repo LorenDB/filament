@@ -5,6 +5,7 @@ Filament is a suite of keyboard-first Linux apps (Rust 1.98+, edition 2024) buil
 - **Filament Mail** — an email client. It speaks IMAP/SMTP, caches mail in SQLite, and renders HTML natively with Blitz — there is no WebKit/Chromium. It also builds for Android.
 - **Filament Edit** — a Markdown editor that styles Markdown live while keeping every syntax character visible and editable.
 - **Filament MCP** — a settings window plus read-only MCP servers that let AI agents use Mail's cache and the Markdown documents shared from Edit, with a switch per app.
+- **Filament Wallpapers** — a wallpaper maker: foreground and background effects, palettes and dot sizes mixed in a Braille dot field, set through the wallpaper portal or saved as PNGs and TOML recipes.
 
 The shipped target is Linux (Wayland/X11, Vulkan). The apps share one `Cargo.lock`, the `filament-ui` design system, the patched crates in `patches/`, and one Flatpak repository.
 
@@ -13,18 +14,21 @@ The shipped target is Linux (Wayland/X11, Vulkan). The apps share one `Cargo.loc
 - `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` (undo, IME marked text, word/line selection, text moves), `MarkdownEditor` (the live Markdown editor in `markdown_editor.rs`, used by Edit and Mail's composer), menus, scrollbars, the Braille field, the client-side window chrome (`window.rs`: title-bar buttons, resize handles), bundled fonts. No app logic.
 - `crates/mail-core` — Mail's UI-free protocol and storage layer: IMAP/SMTP, OAuth, MIME parsing, SQLite cache, sync state, bug-report bundles. Most of Mail's tests live here.
 - `crates/md-core` — the UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, folder scanning (`files.rs`, shared by Edit's sidebar and Filament MCP), Edit's config, `email_html` (the HTML Mail sends for a Markdown message) and `document_html` (what Edit prints).
+- `crates/wallpaper-core` — Wallpapers' UI-free renderer: the Braille dot field and its dithering (`field.rs`), foreground and background effects, palettes, `Recipe` (every choice, saved as TOML), `render`, and `downscale` (linear-light, for previews).
 - `crates/filament-print` — printing for Mail and Edit, without GPUI: lays out HTML sections with Blitz on pages (`layout.rs`), paints them into a vector PDF with krilla (`pdf.rs`, an anyrender `PaintScene`), and prints through the XDG print portal (`portal.rs`).
 - `apps/filament-mail` — Mail's desktop binary and Android library. `app.rs` holds most app state and rendering; `app/{composer,shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
 - `apps/filament-edit` — Edit's binary. `app.rs` holds app state and rendering; `document.rs` tracks each open document against the file on disk; `workspace.rs` scans folders; `watcher.rs` reports file changes.
 - `apps/filament-mcp` — Filament MCP's binary: with no arguments the settings window (`ui.rs`), with `serve <app>` that app's stdio MCP server (`server.rs`). `apps.rs` lists the apps; `mail.rs` and `edit.rs` are their tools; `locate.rs` finds each app's data on the host or in its Flatpak; `config.rs` is the settings file.
+- `apps/filament-wallpapers` — Wallpapers' binary: with no arguments the window, with `render` a CLI that writes PNGs. `app.rs` holds state and actions, `ui.rs` renders, `controls.rs` lists the panel's controls, `preview.rs` plans preview and thumbnail renders, `portal.rs` sets the wallpaper, `cli.rs` is `render`/`presets`.
 
-Keep `mail-core`, `md-core` and `filament-print` free of GPUI, and `filament-ui` free of app logic. `filament-ui` changes reach every app: build the whole workspace (`cargo build --workspace`), not just the app you are working on.
+Keep `mail-core`, `md-core`, `wallpaper-core` and `filament-print` free of GPUI, and `filament-ui` free of app logic. `filament-ui` changes reach every app: build the whole workspace (`cargo build --workspace`), not just the app you are working on.
 
 ## Build and run
 
 - `cargo run --release -p filament-mail -- --demo` — sample inbox; no account or network needed. Use this for Mail UI work.
 - `cargo run -p filament-edit -- [files or folders]` — `--demo` opens a sample document instead.
 - `cargo run -p filament-mcp` — the settings window; `-- serve mail|edit` runs a server on stdio (`--help` lists `serve mail`'s `--db`, `--config`, `--reports-dir`, `--offline`).
+- `cargo run --release -p filament-wallpapers` — the window; `-- render [--preset NAME|--recipe FILE|--random SEED] [--size WxH] [--palette NAME] [--out DIR]` writes PNGs without one (`-- presets` lists the presets).
 - Native build dependencies and distro package lists are in `README.md`.
 - Dev builds intentionally optimize all dependencies (and `filament-ui`) at `opt-level = 3`; keep those profile overrides. First/clean builds are slow, so avoid `cargo clean`.
 - `android/build.sh --abi arm64-v8a [--release]` builds Mail's APK; it needs the Android SDK and NDK, Java 17–24, and `rustup target add aarch64-linux-android` (Mail's README has the details).
@@ -34,10 +38,11 @@ Keep `mail-core`, `md-core` and `filament-print` free of GPUI, and `filament-ui`
 - `cargo test --workspace` — headless and fast; tests use temp dirs and loopback sockets, with no external network or keyring access.
 - `cargo test -p mail-core <filter>` — run one test.
 - `cargo test -p filament-mail html_view::bench -- --ignored --nocapture` — HTML renderer benchmark.
+- `cargo run --release -p filament-wallpapers -- render --preset Horizon --size 1920x1080 --out DIR` — renders a wallpaper the way the window does, to check an effect change without a display.
 - `cargo run -p filament-print --example html2pdf -- page.html out.pdf [a4|letter]` — lays out an HTML file the way the apps print it, to check pages and breaks (`pdftoppm`/`pdftotext` to inspect).
 - `cargo clippy --workspace --all-targets` passes with pre-existing warnings; don't chase unrelated ones.
 - There is no test/lint CI, only the Publish workflow (Flatpaks and the Android APK). Desktop builds and tests never compile Mail's `target_os = "android"` code, so a change to shared crates can break only the Android build; that workflow's `android` job is what catches it.
-- Formatting: `filament-ui`, `md-core`, `filament-edit`, and `filament-mcp` are rustfmt-clean; keep them that way (`cargo fmt -p filament-ui -p md-core -p filament-edit -p filament-mcp`). `mail-core` and `filament-mail` are not, and `cargo fmt` would reformat much of them; there, format only code you touch.
+- Formatting: `filament-ui`, `md-core`, `wallpaper-core`, `filament-edit`, `filament-mcp`, and `filament-wallpapers` are rustfmt-clean; keep them that way (`cargo fmt -p filament-ui -p md-core -p wallpaper-core -p filament-edit -p filament-mcp -p filament-wallpapers`). `mail-core` and `filament-mail` are not, and `cargo fmt` would reformat much of them; there, format only code you touch.
 
 ## Architecture notes
 
@@ -70,12 +75,19 @@ Keep `mail-core`, `md-core` and `filament-print` free of GPUI, and `filament-ui`
 - Edit's tools only reach documents in the shared folders (scanned like Edit's sidebar, with `md_core::files`) and Edit's recent files.
 - Adding an app: follow the checklist at the top of `apps.rs`, then give the Flatpak read access to its data in `dev.lorendb.FilamentMCP.yml`.
 
+### Filament Wallpapers
+
+- A `Recipe` (`wallpaper-core/src/recipe.rs`) is every choice that makes a wallpaper; it is what undo, presets, saved `.toml` recipes and the config's last recipe store. Its structs are `#[serde(default)]`, so give a new field a `Default` that keeps older recipes looking as they did.
+- Effects are sized in units of the sheet's short side and dots by `Geometry::for_scale`, so a recipe looks the same at any size. An effect is a `Foreground` or `Background` variant with an arm in its `sample`; list it in `ALL` (at the end), `id`, `label` and `summary`, and the panel and `Recipe::random` offer it.
+- Rendering runs on the background executor, never the UI thread: the preview renders the whole wallpaper at its real size and shrinks it with `downscale`, so the preview shows the dots the file will have; preset thumbnails render at 1920×1200 and shrink. One preview render runs at a time; when it lands, the next frame starts another if the recipe, size or view changed meanwhile.
+- **Set as wallpaper** writes the PNG to `$XDG_DATA_HOME/filamentwallpapers/` and hands it to the XDG wallpaper portal (`portal.rs`, ashpd); the folder keeps the newest three. Settings and the last recipe live in `$XDG_CONFIG_HOME/filamentwallpapers/config.toml`. Don't set the real wallpaper while testing: use a nested compositor with scratch XDG dirs.
+
 ## Data and storage (Filament Mail)
 
 - SQLite schema is versioned with `PRAGMA user_version` and `MIGRATIONS` in `mail-core/src/storage.rs`. Append a new migration; never edit an applied one. Add a migration test when changing the schema.
 - `MailDb::open_read_only` (used by `filament-mcp` and bug reports) refuses a cache whose schema is not exactly this build's version. After a schema bump, open the app once to migrate before using the MCP server. It never writes, so it also opens a cache in a read-only folder.
 - Passwords and OAuth tokens live in the OS keyring (`mail-core/src/secrets.rs`); never write them to config or SQLite.
-- App IDs (`dev.lorendb.FilamentMail`, `dev.lorendb.FilamentEdit`, `dev.lorendb.FilamentMCP`) and config/data directory names (`filamentmail`, `filamentedit`, `filamentmcp`) are what existing installs use; don't rename them.
+- App IDs (`dev.lorendb.FilamentMail`, `dev.lorendb.FilamentEdit`, `dev.lorendb.FilamentMCP`, `dev.lorendb.FilamentWallpapers`) and config/data directory names (`filamentmail`, `filamentedit`, `filamentmcp`, `filamentwallpapers`) are what existing installs use; don't rename them.
 
 ## Patched dependencies
 
@@ -86,7 +98,7 @@ Keep `mail-core`, `md-core` and `filament-print` free of GPUI, and `filament-ui`
 
 - Releases are rolling: every push to `master` builds every app's Flatpak, and Mail's Android APK, and publishes them to the Flatpak and F-Droid repositories on GitHub Pages, which installed apps update from. Don't push work that isn't ready to ship.
 - Android (`packaging/fdroid/README.md`): CI builds an arm64 APK, and `packaging/fdroid/make-repo.sh` publishes it once the keystore secrets are set. `versionCode` is the commit count, so `master`'s history must never be rewritten.
-- Flatpak builds run inside the Freedesktop 26.08 SDK (`packaging/flatpak/build.sh mail|edit|mcp`); a host `cargo` binary will not run in the sandbox. The SDK ships Rust 1.98, so don't require newer compiler features for shipped builds.
+- Flatpak builds run inside the Freedesktop 26.08 SDK (`packaging/flatpak/build.sh mail|edit|mcp|wallpapers`); a host `cargo` binary will not run in the sandbox. The SDK ships Rust 1.98, so don't require newer compiler features for shipped builds.
 - CI keeps the SDK and each app's Cargo output in the Actions cache, so a push recompiles only the crates it changed ("Build caches" in `packaging/flatpak/README.md`). A manifest must build through its `target` link into the cache.
 - After changing `Cargo.lock`, run `packaging/flatpak/update-cargo-sources.sh` and commit `cargo-sources.json` and `cargo-sources.stamp`.
 - App icons: `assets/icons/<app>.svg` is the hand-drawn full design. The 16–48px drawings beside it are generated by `packaging/icons/generate.py` (`--check` verifies them, `--preview FILE` writes a zoomed HTML preview); change the designs there, not the SVGs. See `packaging/icons/README.md`.

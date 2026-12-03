@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Filament Wallpapers
+GenericName=Wallpaper Maker
+Comment=Make wallpapers in Filament's Braille dot style
+Exec=filament-wallpapers
+Icon=dev.lorendb.FilamentWallpapers
+Terminal=false
+Categories=Graphics;
+Keywords=wallpaper;background;desktop;generator;braille;dots;palette;
+StartupNotify=true
+StartupWMClass=dev.lorendb.FilamentWallpapers

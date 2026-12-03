@@ -1,0 +1,22 @@
+[package]
+name = "filament-wallpapers"
+description = "Filament Wallpapers: mix effects and palettes into wallpapers drawn in Filament's Braille dot field"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+filament-ui.workspace = true
+gpui.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+toml.workspace = true
+wallpaper-core.workspace = true
+
+# "Set as wallpaper" goes through the XDG desktop portal.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+futures = "0.3"

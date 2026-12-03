@@ -2244,6 +2244,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "filament-wallpapers"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ashpd 0.11.1",
+ "filament-ui",
+ "futures",
+ "gpui",
+ "image",
+ "rfd",
+ "serde",
+ "smallvec",
+ "toml 0.8.23",
+ "wallpaper-core",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8134,6 +8151,16 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wallpaper-core"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

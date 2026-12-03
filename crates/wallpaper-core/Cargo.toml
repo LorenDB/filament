@@ -1,0 +1,12 @@
+[package]
+name = "wallpaper-core"
+description = "Filament Wallpapers' renderer: background and foreground effects drawn in the Braille dot field, with palettes and recipes"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+serde.workspace = true
+toml.workspace = true

@@ -4,15 +4,15 @@
 #
 #   packaging/flatpak/build.sh <app> [--install]
 #
-# <app> is mail, edit, or mcp. The build lands in packaging/flatpak/_build/<app>,
-# where make-repo.sh picks it up.
+# <app> is mail, edit, mcp, or wallpapers. The build lands in
+# packaging/flatpak/_build/<app>, where make-repo.sh picks it up.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 
 usage() {
-  echo "usage: $0 mail|edit|mcp [--install]" >&2
+  echo "usage: $0 mail|edit|mcp|wallpapers [--install]" >&2
   exit 2
 }
 
@@ -21,6 +21,7 @@ case $app in
   mail) app_id=dev.lorendb.FilamentMail ;;
   edit) app_id=dev.lorendb.FilamentEdit ;;
   mcp) app_id=dev.lorendb.FilamentMCP ;;
+  wallpapers) app_id=dev.lorendb.FilamentWallpapers ;;
   *) usage ;;
 esac
 install_app=0
