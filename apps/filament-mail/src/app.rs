@@ -7,6 +7,8 @@ mod drawer_folders;
 mod empty_folder;
 mod find;
 mod folders;
+mod image_attachments;
+mod image_viewer;
 mod ime;
 mod keyboard;
 mod links;
@@ -1094,6 +1096,10 @@ pub struct MailApp {
     /// Width of the reading pane in the last frame (counting any resize border),
     /// which decides how its rows wrap.
     reader_width: f32,
+    /// Decoded thumbnails of image attachments, and the thread decoding them.
+    pictures: RefCell<image_attachments::Pictures>,
+    /// The full-window picture viewer, while open.
+    image_viewer: Option<image_viewer::ImageViewer>,
     is_syncing: bool,
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
@@ -1596,6 +1602,8 @@ impl MailApp {
             mobile_layout: false,
             layout_class: LayoutClass::Wide,
             reader_width: 0.0,
+            pictures: RefCell::default(),
+            image_viewer: None,
             is_syncing: false,
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
@@ -5562,6 +5570,10 @@ impl MailApp {
             cx.notify();
             return;
         }
+        if self.image_viewer.is_some() {
+            self.close_image_viewer(cx);
+            return;
+        }
         if self.move_dialog.is_some() {
             self.close_move_dialog();
             cx.notify();
@@ -6019,6 +6031,7 @@ impl MailApp {
             || self.pending_purge.is_some()
             || self.send_check.is_some()
             || self.quit_prompt
+            || self.image_viewer.is_some()
             || self.move_dialog.is_some()
             || self.folder_dialog.is_some()
             || self.source_view.is_some()
@@ -6509,6 +6522,13 @@ impl MailApp {
             if key == "escape" {
                 self.close_dialogs(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        // The picture viewer takes every key: arrows, zoom, Esc.
+        if self.image_viewer.is_some() {
+            self.image_viewer_key(ks, cx);
             cx.stop_propagation();
             return;
         }
@@ -9295,6 +9315,14 @@ impl MailApp {
                         ),
                 );
             }
+            // Pictures show as tiles that open the viewer; other files as chips.
+            let (pictures, visible_attachments) =
+                self.split_picture_attachments(&msg.id, visible_attachments);
+            if !pictures.is_empty() {
+                att_section =
+                    att_section.child(self.render_picture_tiles(msg, &pictures, theme, cx));
+            }
+            let has_chips = !visible_attachments.is_empty();
             let mut att_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
             for (part_index, att) in visible_attachments {
                 let msg_id = msg.id.clone();
@@ -9328,7 +9356,9 @@ impl MailApp {
                     })),
                 );
             }
-            att_section = att_section.child(att_row);
+            if has_chips {
+                att_section = att_section.child(att_row);
+            }
             inner = inner.child(att_section);
         }
 
@@ -10690,7 +10720,12 @@ impl MailApp {
                 }),
         );
 
-        let mut att_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        let mut att_chips = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
         for (idx, path) in paths.iter().enumerate() {
             let name = path
                 .file_name()
@@ -10702,15 +10737,14 @@ impl MailApp {
                 .unwrap_or_else(|_| "missing".to_string());
             let tip = format!("Remove {name}");
             att_chips = att_chips.child(
-                fl_button_with_icon(
+                // A picture shows a thumbnail in place of the paperclip.
+                self.outgoing_attachment_chip(
                     SharedString::from(format!("{id_prefix}-rm-{idx}")),
-                    Icon::Paperclip,
+                    path,
                     format!("{name} · {size_label} ×"),
-                    None,
-                    ButtonVariant::Secondary,
                     theme,
+                    cx,
                 )
-                .h(theme.target(32.0))
                 .tooltip(fl_tooltip(tip, None, theme))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -12270,6 +12304,10 @@ impl Render for MailApp {
                 )
             });
 
+        // The picture viewer covers the window; a dialog raised meanwhile goes over it.
+        if self.image_viewer.is_some() {
+            app_frame = app_frame.child(self.render_image_viewer(&theme, window, cx));
+        }
         let dialog = if self.send_check.is_some() {
             Some(("send-check", false, self.render_send_check(&theme, viewport_w, cx)))
         } else if self.quit_prompt {

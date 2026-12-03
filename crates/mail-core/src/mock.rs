@@ -261,10 +261,21 @@ pub fn seed_store() -> MailStore {
                         "Confirm which rooms stay open during the first week.".to_string(),
                         "Send any access questions to the building manager by Wednesday.".to_string(),
                     ]),
+                    BodyBlock::Paragraph(
+                        "The brief is attached, with photos from Tuesday's visit and the floor plan."
+                            .to_string(),
+                    ),
                 ],
                 raw_html: None,
                 has_remote_images: false,
-                attachments: vec![],
+                attachments: std::iter::once(Attachment {
+                    filename: "maple-street-brief.pdf".to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    size_bytes: 148_480,
+                    ..Default::default()
+                })
+                .chain(demo_image_attachments("msg-104"))
+                .collect(),
                 imap_uid: None,
                 imap_mailbox: None,
                 message_id: None,
@@ -497,4 +508,340 @@ pub fn seed_store() -> MailStore {
     })
     .collect();
     store
+}
+
+/// A picture attached to a sample message. It is drawn in code when asked for,
+/// so the repository carries no image files and the sample inbox no bytes.
+struct DemoImage {
+    message_id: &'static str,
+    /// Where it sits in the message's `attachments` (its `part_index`).
+    part_index: usize,
+    filename: &'static str,
+    width: u32,
+    height: u32,
+    draw: fn(&mut Canvas),
+}
+
+const DEMO_IMAGES: [DemoImage; 3] = [
+    DemoImage {
+        message_id: "msg-104",
+        part_index: 1,
+        filename: "front-entrance.png",
+        width: 640,
+        height: 426,
+        draw: draw_front_entrance,
+    },
+    DemoImage {
+        message_id: "msg-104",
+        part_index: 2,
+        filename: "kitchen.png",
+        width: 480,
+        height: 640,
+        draw: draw_kitchen,
+    },
+    DemoImage {
+        message_id: "msg-104",
+        part_index: 3,
+        filename: "floor-plan.png",
+        width: 600,
+        height: 600,
+        draw: draw_floor_plan,
+    },
+];
+
+/// The image attachments of a sample message, in `part_index` order.
+fn demo_image_attachments(message_id: &str) -> Vec<Attachment> {
+    DEMO_IMAGES
+        .iter()
+        .filter(|img| img.message_id == message_id)
+        .map(|img| Attachment {
+            filename: img.filename.to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: stored_png_len(img.width, img.height) as u64,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The bytes of a sample message's attachment, as
+/// [`crate::MailDb::load_attachment_by_index`] gives a cached one's: its media
+/// type and contents. Only the sample pictures have bytes; the other sample
+/// attachments (the PDFs) are names only.
+pub fn attachment_bytes(message_id: &str, part_index: usize) -> Option<(String, Vec<u8>)> {
+    let img = DEMO_IMAGES
+        .iter()
+        .find(|img| img.message_id == message_id && img.part_index == part_index)?;
+    let mut canvas = Canvas::new(img.width, img.height, 0xffffff);
+    (img.draw)(&mut canvas);
+    Some(("image/png".to_string(), canvas.png()))
+}
+
+/// An RGB picture drawn from rectangles and gradients.
+struct Canvas {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(width: u32, height: u32, color: u32) -> Self {
+        let mut canvas = Self {
+            width,
+            height,
+            rgb: vec![0; width as usize * height as usize * 3],
+        };
+        canvas.rect(0, 0, width, height, color);
+        canvas
+    }
+
+    fn put(&mut self, x: u32, y: u32, color: u32) {
+        let i = (y as usize * self.width as usize + x as usize) * 3;
+        self.rgb[i..i + 3].copy_from_slice(&color.to_be_bytes()[1..]);
+    }
+
+    /// Fills `x0..x1` × `y0..y1`, clipped to the canvas.
+    fn rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, color: u32) {
+        for y in y0..y1.min(self.height) {
+            for x in x0..x1.min(self.width) {
+                self.put(x, y, color);
+            }
+        }
+    }
+
+    /// Fills `x0..x1` × `y0..y1` with a vertical blend from `top` to `bottom`.
+    fn gradient(&mut self, (x0, y0, x1, y1): (u32, u32, u32, u32), top: u32, bottom: u32) {
+        let span = y1.saturating_sub(y0).max(2) - 1;
+        for y in y0..y1.min(self.height) {
+            let t = (y - y0) as f32 / span as f32;
+            let mix = |shift: u32| {
+                let (a, b) = ((top >> shift) & 0xff, (bottom >> shift) & 0xff);
+                ((a as f32 + (b as f32 - a as f32) * t).round() as u32) << shift
+            };
+            let color = mix(16) | mix(8) | mix(0);
+            for x in x0..x1.min(self.width) {
+                self.put(x, y, color);
+            }
+        }
+    }
+
+    /// The canvas as a PNG, its image data stored without compression.
+    fn png(&self) -> Vec<u8> {
+        let row = self.width as usize * 3;
+        let mut raw = Vec::with_capacity((row + 1) * self.height as usize);
+        for line in self.rgb.chunks(row.max(1)).take(self.height as usize) {
+            raw.push(0); // no filter
+            raw.extend_from_slice(line);
+        }
+        let mut zlib = vec![0x78, 0x01];
+        let blocks = raw.len().div_ceil(STORED_BLOCK).max(1);
+        for (i, block) in raw.chunks(STORED_BLOCK).enumerate() {
+            zlib.push(u8::from(i + 1 == blocks));
+            let len = block.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&self.width.to_be_bytes());
+        ihdr.extend_from_slice(&self.height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        png_chunk(&mut out, b"IDAT", &zlib);
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+}
+
+/// The most a stored (uncompressed) deflate block holds.
+const STORED_BLOCK: usize = 65_535;
+
+/// The length of [`Canvas::png`] for a `width` × `height` canvas.
+fn stored_png_len(width: u32, height: u32) -> usize {
+    let raw = (width as usize * 3 + 1) * height as usize;
+    let zlib = 2 + raw + 5 * raw.div_ceil(STORED_BLOCK).max(1) + 4;
+    8 + (12 + 13) + (12 + zlib) + 12
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (n, entry) in table.iter_mut().enumerate() {
+        let mut c = n as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *entry = c;
+    }
+    !bytes.iter().fold(!0u32, |c, &b| {
+        table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8)
+    })
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in bytes.chunks(5552) {
+        for &byte in chunk {
+            a += byte as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
+/// A brick front with two rows of windows and a door, on a pavement.
+fn draw_front_entrance(c: &mut Canvas) {
+    c.gradient((0, 0, 640, 380), 0x8fbbe0, 0xe6edf1);
+    c.rect(50, 58, 590, 76, 0x6b3a2e);
+    c.rect(60, 76, 580, 380, 0xa0533f);
+    for y in (88..380).step_by(12) {
+        c.rect(60, y, 580, y + 1, 0x8a4535);
+    }
+    for row in 0..2 {
+        for col in 0..4 {
+            let (x, y) = (95 + col * 125, 104 + row * 110);
+            c.rect(x, y, x + 70, y + 84, 0xebe6dc);
+            c.gradient((x + 6, y + 6, x + 64, y + 78), 0x5a7890, 0x2e4253);
+            c.rect(x + 33, y + 6, x + 37, y + 78, 0xebe6dc);
+            c.rect(x + 6, y + 40, x + 64, y + 44, 0xebe6dc);
+            c.rect(x - 4, y + 84, x + 74, y + 90, 0xd8d2c6);
+        }
+    }
+    c.rect(246, 300, 394, 314, 0x22303a);
+    c.rect(272, 314, 368, 380, 0xebe6dc);
+    c.rect(280, 320, 360, 380, 0x3b2a20);
+    c.rect(318, 320, 322, 380, 0x2a1d16);
+    c.rect(348, 350, 352, 358, 0xd9b45a);
+    c.rect(0, 380, 640, 426, 0xb9b6ae);
+    c.rect(256, 380, 384, 390, 0x96938c);
+    for x in (0..640).step_by(80) {
+        c.rect(x, 380, x + 2, 426, 0xa3a098);
+    }
+    c.rect(0, 412, 640, 415, 0x85827b);
+}
+
+/// Cabinets around a window, a counter, and a tiled floor.
+fn draw_kitchen(c: &mut Canvas) {
+    c.rect(0, 0, 480, 520, 0xe8dcc6);
+    c.rect(150, 70, 330, 250, 0xfbfaf7);
+    c.gradient((160, 80, 320, 240), 0x9cc6e8, 0xdcebf4);
+    c.rect(238, 80, 242, 240, 0xfbfaf7);
+    for x0 in [20, 340] {
+        c.rect(x0, 50, x0 + 120, 232, 0xf4f1ea);
+        c.rect(x0 + 59, 50, x0 + 61, 232, 0xcfc8bb);
+        c.rect(x0 + 48, 200, x0 + 52, 220, 0x8c8f93);
+        c.rect(x0 + 68, 200, x0 + 72, 220, 0x8c8f93);
+    }
+    c.rect(0, 250, 480, 330, 0xf7f5f0);
+    for y in (250..330).step_by(20) {
+        c.rect(0, y, 480, y + 1, 0xd9d2c4);
+    }
+    for x in (0..480).step_by(30) {
+        c.rect(x, 250, x + 1, 330, 0xd9d2c4);
+    }
+    c.rect(0, 330, 480, 348, 0x2f3437);
+    c.rect(0, 348, 480, 520, 0x7a5a3f);
+    for x in (0..480).step_by(96) {
+        c.rect(x, 348, x + 3, 520, 0x5e4430);
+        c.rect(x + 40, 366, x + 56, 370, 0xc9ccd0);
+    }
+    c.rect(0, 506, 480, 520, 0x3a2b1f);
+    for ty in 0..3 {
+        for tx in 0..12 {
+            let color = if (tx + ty) % 2 == 0 {
+                0xd8d3c8
+            } else {
+                0x9b968c
+            };
+            c.rect(tx * 40, 520 + ty * 40, tx * 40 + 40, 560 + ty * 40, color);
+        }
+    }
+}
+
+/// Four rooms on squared paper, with doors and windows.
+fn draw_floor_plan(c: &mut Canvas) {
+    c.rect(0, 0, 600, 600, 0xf3f1ea);
+    for i in (0..600).step_by(20) {
+        let color = if i % 100 == 0 { 0xc6d0dc } else { 0xdde3ea };
+        c.rect(i, 0, i + 1, 600, color);
+        c.rect(0, i, 600, i + 1, color);
+    }
+    c.rect(68, 68, 326, 326, 0xe3ecf4);
+    c.rect(334, 68, 532, 246, 0xf6e7cf);
+    c.rect(68, 334, 326, 532, 0xe2f0e6);
+    c.rect(334, 254, 532, 532, 0xefe3f0);
+    let wall = 0x23344a;
+    c.rect(60, 60, 540, 68, wall);
+    c.rect(60, 532, 400, 540, wall);
+    c.rect(460, 532, 540, 540, wall);
+    c.rect(60, 60, 68, 540, wall);
+    c.rect(532, 60, 540, 540, wall);
+    c.rect(326, 60, 334, 300, wall);
+    c.rect(326, 360, 334, 540, wall);
+    c.rect(60, 326, 150, 334, wall);
+    c.rect(210, 326, 326, 334, wall);
+    c.rect(334, 246, 420, 254, wall);
+    c.rect(480, 246, 540, 254, wall);
+    let glass = 0x8fb8de;
+    c.rect(130, 61, 250, 67, glass);
+    c.rect(380, 61, 490, 67, glass);
+    c.rect(61, 400, 67, 480, glass);
+    c.rect(533, 330, 539, 450, glass);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_pictures_match_their_attachments() {
+        let store = seed_store();
+        let msg = store
+            .threads
+            .iter()
+            .flat_map(|t| &t.messages)
+            .find(|m| m.id == "msg-104")
+            .unwrap();
+        assert_eq!(msg.attachments.len(), 4);
+        assert!(
+            attachment_bytes("msg-104", 0).is_none(),
+            "the PDF has no bytes"
+        );
+        for (part_index, att) in msg.attachments.iter().enumerate().skip(1) {
+            let (mime, bytes) = attachment_bytes("msg-104", part_index).unwrap();
+            assert_eq!(mime, att.mime_type);
+            assert_eq!(bytes.len() as u64, att.size_bytes, "{}", att.filename);
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(bytes.ends_with(&[0xae, 0x42, 0x60, 0x82]), "IEND's CRC");
+        }
+        assert!(attachment_bytes("msg-101", 0).is_none());
+    }
+
+    #[test]
+    fn checksums_match_known_values() {
+        assert_eq!(crc32(b"IEND"), 0xae42_6082);
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        assert_eq!(stored_png_len(1, 1), Canvas::new(1, 1, 0).png().len());
+        assert_eq!(
+            stored_png_len(300, 300),
+            Canvas::new(300, 300, 0).png().len()
+        );
+    }
 }
