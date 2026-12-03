@@ -108,5 +108,14 @@ Changes from upstream:
   it again when the width it was given is not the one it was last measured
   against; every measurement starts from the full runs. Wrapping text
   (`line_clamp`) keeps upstream's measurement reuse.
+- `src/platform/linux/wayland/client.rs`: touchpad scroll phases. Upstream
+  reported every touchpad (`wl_pointer` axis source `Finger`) scroll frame as
+  `TouchPhase::Moved` and ignored `axis_stop`, so an app could not tell when
+  the fingers lifted (Mail's pull-to-refresh stayed pulled, and a row swipe
+  could not be released). The first frame of a touchpad scroll is now
+  `Started`, the rest `Moved`, and `axis_stop` sends a `ScrollWheelEvent` with
+  no movement and `TouchPhase::Ended`, as touchscreen drags do (without a
+  fling). Wheels, wheel tilt and other continuous sources still send `Moved`
+  only. X11 touchpads still scroll in lines, without phases.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

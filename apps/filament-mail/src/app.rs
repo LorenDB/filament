@@ -16,8 +16,10 @@ mod panes;
 mod plain_select;
 mod print;
 mod quotes;
+mod selection;
 mod shortcuts;
 mod source;
+mod swipe;
 
 use mobile::{
     MOBILE_BREAKPOINT_WIDTH, MOBILE_TOP_BAR_HEIGHT, SafeInsets, UiTransition,
@@ -260,6 +262,14 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Previous message in conversation",
         command: Command::PreviousMessage,
+    },
+    PaletteCommand {
+        label: "Select all conversations",
+        command: Command::SelectAll,
+    },
+    PaletteCommand {
+        label: "Select / deselect conversation",
+        command: Command::ToggleSelection,
     },
 ];
 
@@ -971,9 +981,14 @@ pub struct MailApp {
     /// The highlighted recipient suggestion, and whether Esc put the list away.
     suggest_index: usize,
     suggest_hidden: bool,
-    /// Conversations chosen with Ctrl or Shift click (two or more act together).
+    /// Conversations chosen with Ctrl or Shift click (two or more act together), or
+    /// in selection mode (any number).
     multi_selected: Vec<String>,
     multi_anchor: Option<String>,
+    /// Selection mode (rows show checkboxes, a tap toggles one), and where it began.
+    selection_mode: Option<selection::SelectionMode>,
+    /// The conversation row being swiped.
+    swipe: swipe::RowSwipe,
     /// "Move to" dialog, for these conversations.
     move_dialog: Option<Vec<String>>,
     move_scroll: ScrollHandle,
@@ -1484,6 +1499,8 @@ impl MailApp {
             suggest_hidden: false,
             multi_selected: Vec::new(),
             multi_anchor: None,
+            selection_mode: None,
+            swipe: swipe::RowSwipe::default(),
             move_dialog: None,
             move_scroll: ScrollHandle::new(),
             move_filter: TextBuffer::new(),
@@ -2633,10 +2650,7 @@ impl MailApp {
     /// folder, account, filter or search, or it left the folder), the reader closes;
     /// nothing is opened in its place. Its quick-reply draft is kept for later.
     fn ensure_valid_selection(&mut self, cx: &mut Context<Self>) {
-        if !self.multi_selected.is_empty() {
-            let threads = &self.store.threads;
-            self.multi_selected.retain(|id| threads.iter().any(|t| t.id == *id));
-        }
+        self.prune_selection();
         let listed = self.selected_thread_id.as_deref().is_none_or(|current| {
             self.visible_thread_indices()
                 .iter()
@@ -6150,6 +6164,17 @@ impl MailApp {
     /// Runs what a shortcut or palette entry names.
     fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
+            // While conversations are chosen, these act on all of them.
+            Command::NextThread
+            | Command::PreviousThread
+            | Command::Archive
+            | Command::Delete
+            | Command::ToggleFlag
+            | Command::ToggleUnread
+                if self.selection_bar_visible() =>
+            {
+                self.run_selection_command(command, cx)
+            }
             Command::CommandPalette => self.toggle_palette(cx),
             Command::Settings => {
                 if self.settings_open {
@@ -6213,6 +6238,10 @@ impl MailApp {
             | Command::ScrollBottom
             | Command::NextMessage
             | Command::PreviousMessage => self.run_keyboard_command(command, cx),
+            Command::SelectAll
+            | Command::ToggleSelection
+            | Command::ExtendSelectionDown
+            | Command::ExtendSelectionUp => self.run_selection_command(command, cx),
             Command::Quit => {
                 if self.request_quit(cx) {
                     cx.quit();
@@ -6675,7 +6704,7 @@ impl MailApp {
                 self.request_close_compose(cx);
                 cx.stop_propagation();
                 return;
-            } else if self.multi_selected.len() > 1 && self.active_input == ActiveInput::None {
+            } else if self.selection_bar_visible() && self.active_input == ActiveInput::None {
                 self.clear_multi(cx);
                 cx.stop_propagation();
                 return;
@@ -8440,9 +8469,9 @@ impl MailApp {
                         let thread_idx = visible_indices[vis_idx];
                         let thread = &this.store.threads[thread_idx];
                         let thread_id = thread.id.clone();
-                        let in_multi = this.multi_selected.len() > 1
+                        let in_multi = this.selection_bar_visible()
                             && this.multi_selected.contains(&thread.id);
-                        let is_selected = if this.multi_selected.len() > 1 {
+                        let is_selected = if this.selection_bar_visible() {
                             in_multi
                         } else {
                             selected_id.as_deref() == Some(thread.id.as_str())
@@ -8479,6 +8508,7 @@ impl MailApp {
                         });
                         let msg_count = thread.messages.len();
                         let sender_name = thread.latest_sender_short().to_string();
+                        let initial = selection::sender_initial(&sender_name);
 
                         let is_menu_target = menu_thread_id.as_deref() == Some(thread.id.as_str());
                         let row_bg = if is_selected {
@@ -8669,7 +8699,7 @@ impl MailApp {
                             );
                         }
 
-                        rows.push(
+                        rows.push(this.swipe_row(
                             div()
                                 .id(SharedString::from(format!("row-{}", thread.id)))
                                 .h(px(row_h))
@@ -8684,7 +8714,10 @@ impl MailApp {
                                 .when(!is_selected, |row| {
                                     row.hover(|s| s.bg(theme_copy.hover))
                                 })
-                                .context_menu(ContextTarget::Thread(thread_id.clone()), cx)
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    this.thread_row_right_click(thread_id.clone(), cx),
+                                )
                                 .when(!this.mobile_layout, |row| {
                                     row.on_drag(
                                         ThreadDrag { ids: drag_ids },
@@ -8711,8 +8744,16 @@ impl MailApp {
                                         gpui::transparent_black()
                                     },
                                 ))
+                                .child(this.render_row_select_box(
+                                    &thread.id, initial, unread, mobile, &theme_copy, cx,
+                                ))
                                 .child(col),
-                        )
+                            &thread.id,
+                            width,
+                            row_h,
+                            &theme_copy,
+                            cx,
+                        ))
                     }
                     rows
                 }),
@@ -8758,7 +8799,11 @@ impl MailApp {
                 .h_full()
                 .border_r_1()
                 .border_color(theme.line)
-                .child(search_bar)
+                .child(if self.selection_bar_visible() {
+                    self.render_selection_bar(theme, cx)
+                } else {
+                    search_bar.into_any_element()
+                })
                 .children(self.render_error_banner(ErrorScope::List, theme, cx))
                 .children(self.render_sync_status(theme, false, cx));
         }
@@ -11340,6 +11385,16 @@ impl MailApp {
                         btns.into_any_element(),
                     )
                 })
+                .child(setting_row(
+                    "Swipe left",
+                    "What sliding a conversation in the list to the left does. Archived mail is deleted instead.",
+                    self.render_swipe_setting(swipe::SwipeDir::Left, theme, cx),
+                ))
+                .child(setting_row(
+                    "Swipe right",
+                    "What sliding a conversation in the list to the right does.",
+                    self.render_swipe_setting(swipe::SwipeDir::Right, theme, cx),
+                ))
                 .children((!self.config.trusted_image_senders.is_empty()).then(|| {
                     setting_row(
                         "Senders whose images always load",

@@ -250,7 +250,8 @@ impl MailApp {
         }
         let any_active = self.mobile_drawer_anim.is_active()
             || self.pull_refresh_anim.is_active()
-            || self.mobile_reader_anim.is_active();
+            || self.mobile_reader_anim.is_active()
+            || self.swipe.anim.is_active();
         if !any_active {
             return;
         }
@@ -263,7 +264,8 @@ impl MailApp {
                     let a = app.mobile_drawer_anim.step(now);
                     let b = app.pull_refresh_anim.step(now);
                     let c = app.mobile_reader_anim.step(now);
-                    let still_active = a || b || c;
+                    let d = app.step_swipe_anim(now, cx);
+                    let still_active = a || b || c || d;
                     if !still_active {
                         app.ui_anim_running = false;
                     }
@@ -308,11 +310,25 @@ impl MailApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bar = self.render_mobile_bar_content(theme, visible_count, cx);
-        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+        let viewport_w = f32::from(window.viewport_size().width);
+        let client_drawn = matches!(window.window_decorations(), Decorations::Client { .. });
+        let bar = if self.selection_bar_visible()
+            && self.selected_thread_id.is_none()
+            && !self.show_onboarding
+        {
+            // Room left beside the window controls.
+            let controls = match (client_drawn, viewport_w >= MOBILE_ALL_WINDOW_CONTROLS_WIDTH) {
+                (false, _) => 0.0,
+                (true, false) => MOBILE_WINDOW_CONTROL_WIDTH,
+                (true, true) => 3.0 * MOBILE_WINDOW_CONTROL_WIDTH,
+            };
+            self.render_mobile_selection_bar(theme, viewport_w - controls, cx)
+        } else {
+            self.render_mobile_bar_content(theme, visible_count, cx)
+        };
+        if !client_drawn {
             return bar;
         }
-        let viewport_w = f32::from(window.viewport_size().width);
         div()
             .id("mobile-titlebar")
             .h(px(MOBILE_TOP_BAR_HEIGHT))

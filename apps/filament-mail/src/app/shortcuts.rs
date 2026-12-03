@@ -68,10 +68,17 @@ pub(super) enum Command {
     ScrollBottom,
     NextMessage,
     PreviousMessage,
+    /// Choose every listed conversation (selection mode).
+    SelectAll,
+    /// Choose or un-choose the conversation at the cursor, starting selection mode.
+    ToggleSelection,
+    /// Choose the next conversation too, like a Shift-click on it.
+    ExtendSelectionDown,
+    ExtendSelectionUp,
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 43] = [
+    pub(super) const ALL: [Self; 47] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -115,6 +122,10 @@ impl Command {
         Self::ScrollBottom,
         Self::NextMessage,
         Self::PreviousMessage,
+        Self::SelectAll,
+        Self::ToggleSelection,
+        Self::ExtendSelectionDown,
+        Self::ExtendSelectionUp,
     ];
 
     /// Key under `[shortcuts]` in config.toml.
@@ -163,6 +174,10 @@ impl Command {
             Self::ScrollBottom => "scroll_bottom",
             Self::NextMessage => "next_message",
             Self::PreviousMessage => "previous_message",
+            Self::SelectAll => "select_all",
+            Self::ToggleSelection => "toggle_selection",
+            Self::ExtendSelectionDown => "extend_selection_down",
+            Self::ExtendSelectionUp => "extend_selection_up",
         }
     }
 
@@ -212,6 +227,10 @@ impl Command {
             Self::ScrollBottom => "Scroll to the bottom of the conversation",
             Self::NextMessage => "Next message in the conversation",
             Self::PreviousMessage => "Previous message in the conversation",
+            Self::SelectAll => "Select all conversations",
+            Self::ToggleSelection => "Select / deselect conversation",
+            Self::ExtendSelectionDown => "Extend the selection down",
+            Self::ExtendSelectionUp => "Extend the selection up",
         }
     }
 
@@ -278,6 +297,10 @@ impl Command {
             Self::ScrollBottom => &["end"],
             Self::NextMessage => &["n", "alt-down"],
             Self::PreviousMessage => &["p", "alt-up"],
+            Self::SelectAll => &["ctrl-a"],
+            Self::ToggleSelection => &["x"],
+            Self::ExtendSelectionDown => &["shift-down"],
+            Self::ExtendSelectionUp => &["shift-up"],
         }
     }
 
@@ -701,6 +724,51 @@ mod tests {
         assert_eq!(list(&ks("e", None, ctrl())), Some(Command::Archive));
         assert_eq!(list(&plain("pagedown")), Some(Command::ScrollPageDown));
         assert_eq!(list(&ks("down", None, alt)), Some(Command::NextMessage));
+    }
+
+    #[test]
+    fn the_selection_keys_are_bound() {
+        let (map, problems) = Keymap::from_config(&AppConfig::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        let list = |key: &Keystroke| map.lookup(key, Scope::List, false);
+        assert_eq!(list(&plain("x")), Some(Command::ToggleSelection));
+        assert_eq!(list(&ks("a", None, ctrl())), Some(Command::SelectAll));
+        assert_eq!(list(&ks("down", None, shift())), Some(Command::ExtendSelectionDown));
+        assert_eq!(list(&ks("up", None, shift())), Some(Command::ExtendSelectionUp));
+        assert_eq!(list(&plain("down")), Some(Command::NextThread));
+        assert_eq!(list(&plain("up")), Some(Command::PreviousThread));
+        assert_eq!(map.lookup(&plain("x"), Scope::List, true), None);
+        let ids: Vec<_> = Command::ALL.iter().rev().take(4).map(|c| c.id()).collect();
+        assert_eq!(
+            ids,
+            ["extend_selection_up", "extend_selection_down", "toggle_selection", "select_all"]
+        );
+    }
+
+    /// Every default key reaches its own command: no other command in its scope,
+    /// nor a Global one (those are looked up first), takes it, symbols included.
+    #[test]
+    fn default_keys_do_not_collide_within_a_scope() {
+        let (map, _) = Keymap::from_config(&AppConfig::default());
+        for cmd in Command::ALL {
+            for b in map.bindings(cmd) {
+                let key = ks(
+                    &b.key,
+                    is_symbol(&b.key).then_some(b.key.as_str()),
+                    Modifiers {
+                        control: b.ctrl,
+                        alt: b.alt,
+                        shift: b.shift,
+                        platform: b.platform,
+                        ..Default::default()
+                    },
+                );
+                let found = map
+                    .lookup(&key, Scope::Global, false)
+                    .or_else(|| map.lookup(&key, Scope::List, false));
+                assert_eq!(found, Some(cmd), "{} runs {found:?}", b.unparse());
+            }
+        }
     }
 
     #[test]

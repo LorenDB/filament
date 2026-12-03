@@ -199,6 +199,13 @@ pub struct AppConfig {
     /// seconds after it has stayed open that long, -1 never (only by hand).
     #[serde(default)]
     pub mark_read_delay: i32,
+    /// What swiping a conversation in the list to the left does: `archive`,
+    /// `delete`, `read` (mark read or unread), `flag` or `none`.
+    #[serde(default = "default_swipe_left")]
+    pub swipe_left: String,
+    /// What swiping a conversation to the right does; the same choices.
+    #[serde(default = "default_swipe_right")]
+    pub swipe_right: String,
     /// Sender addresses whose remote images load without asking.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_image_senders: Vec<String>,
@@ -234,6 +241,14 @@ fn default_undo_send() -> u32 {
     5
 }
 
+fn default_swipe_left() -> String {
+    "archive".to_string()
+}
+
+fn default_swipe_right() -> String {
+    "read".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -253,6 +268,8 @@ impl Default for AppConfig {
             start_at_login: false,
             undo_send_seconds: default_undo_send(),
             mark_read_delay: 0,
+            swipe_left: default_swipe_left(),
+            swipe_right: default_swipe_right(),
             trusted_image_senders: Vec::new(),
             accounts: Vec::new(),
             read_only_reason: None,
@@ -404,6 +421,7 @@ mod tests {
         let cfg = super::AppConfig::load_from(&path).unwrap();
         assert_eq!(cfg.initial_sync_limit, 50);
         assert_eq!(cfg.undo_send_seconds, 5);
+        assert_eq!((cfg.swipe_left.as_str(), cfg.swipe_right.as_str()), ("archive", "read"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

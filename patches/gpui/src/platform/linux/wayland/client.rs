@@ -232,6 +232,12 @@ pub(crate) struct WaylandClientState {
     vertical_modifier: f32,
     horizontal_modifier: f32,
     scroll_event_received: bool,
+    /// Filament patch: a touchpad scroll (axis source `Finger`) is under way,
+    /// so its next frame is `TouchPhase::Moved`, not `Started`.
+    finger_scrolling: bool,
+    /// Filament patch: this frame carries `wl_pointer.axis_stop` (the fingers
+    /// lifted), reported as `TouchPhase::Ended`.
+    axis_stopped: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -752,6 +758,8 @@ impl WaylandClient {
             },
             capslock: Capslock { on: false },
             scroll_event_received: false,
+            finger_scrolling: false,
+            axis_stopped: false,
             axis_source: AxisSource::Wheel,
             mouse_location: None,
             continuous_scroll_delta: None,
@@ -1716,6 +1724,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
                 state.button_pressed = None;
+                state.finger_scrolling = false;
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
@@ -1950,32 +1959,61 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
+            // Filament patch: the end of a touchpad scroll (the fingers lifted).
+            wl_pointer::Event::AxisStop { .. } => {
+                state.axis_stopped = true;
+                state.scroll_event_received = true;
+            }
             wl_pointer::Event::Frame => {
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::ScrollWheel(ScrollWheelEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                            });
-                            drop(state);
-                            window.handle_input(input);
+                    let stopped = std::mem::take(&mut state.axis_stopped);
+                    let Some(window) = state.mouse_focused_window.clone() else {
+                        if stopped {
+                            state.finger_scrolling = false;
                         }
-                    } else if let Some(discrete) = discrete
-                        && let Some(window) = state.mouse_focused_window.clone()
-                    {
-                        let input = PlatformInput::ScrollWheel(ScrollWheelEvent {
-                            position: state.mouse_location.unwrap(),
+                        return;
+                    };
+                    let position = state.mouse_location.unwrap();
+                    let modifiers = state.modifiers;
+                    let mut inputs = Vec::new();
+                    if let Some(continuous) = continuous {
+                        // Filament patch: a touchpad scroll reports its phases, as
+                        // touchscreen drags do: `Started` on its first frame,
+                        // `Moved` after, and `Ended` (no movement) on axis_stop.
+                        let touch_phase = if state.axis_source != AxisSource::Finger {
+                            TouchPhase::Moved
+                        } else if std::mem::replace(&mut state.finger_scrolling, true) {
+                            TouchPhase::Moved
+                        } else {
+                            TouchPhase::Started
+                        };
+                        inputs.push(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(continuous),
+                            modifiers,
+                            touch_phase,
+                        }));
+                    } else if let Some(discrete) = discrete {
+                        inputs.push(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                            position,
                             delta: ScrollDelta::Lines(discrete),
-                            modifiers: state.modifiers,
+                            modifiers,
                             touch_phase: TouchPhase::Moved,
-                        });
-                        drop(state);
+                        }));
+                    }
+                    if stopped && std::mem::take(&mut state.finger_scrolling) {
+                        inputs.push(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                            modifiers,
+                            touch_phase: TouchPhase::Ended,
+                        }));
+                    }
+                    drop(state);
+                    for input in inputs {
                         window.handle_input(input);
                     }
                 }

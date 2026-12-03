@@ -62,6 +62,8 @@ const PRINTING: bool = cfg!(target_os = "linux");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContextAction {
     OpenThread,
+    /// Start selection mode with the conversation chosen.
+    Select,
     Reply,
     ReplyAll,
     /// Open the reply box in the full composer, or return an expanded reply to the box.
@@ -418,7 +420,15 @@ impl MailApp {
         cx.notify();
         let selectable = menu.items.get(idx).is_some_and(MenuItem::is_selectable);
         if let (true, Some(Some(action))) = (selectable, menu.actions.get(idx).copied()) {
+            // Acting on the chosen conversations ends selection mode (Move once a
+            // folder is chosen).
+            let ends_selection = self.selection_mode_on()
+                && action != ContextAction::MoveTo
+                && matches!(&menu.target, ContextTarget::Thread(id) if self.multi_selected.contains(id));
             self.run_context_action(action, menu.target, cx);
+            if ends_selection {
+                self.end_selection(cx);
+            }
         }
     }
 
@@ -512,6 +522,9 @@ impl MailApp {
                     return m.finish();
                 }
                 m.item("Open", None, A::OpenThread);
+                if !(self.selection_mode_on() && self.multi_selected.contains(id)) {
+                    m.item("Select", None, A::Select);
+                }
                 m.separator();
                 m.item("Reply", self.hint(Cmd::Reply), A::Reply);
                 m.item("Reply all", self.hint(Cmd::ReplyAll), A::ReplyAll);
@@ -792,7 +805,7 @@ impl MailApp {
     /// Runs a thread action against `thread_id` without opening it (so archiving or
     /// flagging an unread thread from the list does not mark it read), then restores the
     /// conversation that was open before.
-    fn with_thread_target(
+    pub(super) fn with_thread_target(
         &mut self,
         thread_id: &str,
         cx: &mut Context<Self>,
@@ -849,6 +862,11 @@ impl MailApp {
                     A::ReplyAll => self.open_reply_all_compose(cx),
                     A::Forward => self.open_forward_compose(cx),
                     _ => {}
+                }
+            }
+            A::Select => {
+                if let Some(id) = thread_target {
+                    self.enter_selection(id, cx);
                 }
             }
             A::ExpandReply => self.toggle_reply_composer(cx),

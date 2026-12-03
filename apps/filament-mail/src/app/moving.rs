@@ -72,7 +72,7 @@ const MOVE_ROLES: [FolderRole; 4] = [
 impl MailApp {
     /// The conversations an action applies to: the chosen set, else the open one.
     pub(super) fn bulk_ids(&self) -> Vec<String> {
-        if self.multi_selected.len() > 1 {
+        if self.selection_bar_visible() {
             self.multi_selected.clone()
         } else {
             self.selected_thread_id.iter().cloned().collect()
@@ -80,6 +80,7 @@ impl MailApp {
     }
 
     pub(super) fn clear_multi(&mut self, cx: &mut Context<Self>) {
+        self.selection_mode = None;
         if !self.multi_selected.is_empty() {
             self.multi_selected.clear();
             self.multi_anchor = None;
@@ -88,10 +89,12 @@ impl MailApp {
     }
 
     /// A click on a conversation row: Ctrl adds or removes it, Shift extends from the
-    /// last one clicked, a plain click opens it alone.
+    /// last one clicked, a plain click opens it alone (in selection mode, chooses it).
     pub(super) fn click_thread_row(&mut self, id: String, ev: &ClickEvent, cx: &mut Context<Self>) {
         let mods = ev.modifiers();
-        if mods.secondary() || mods.control {
+        if self.selection_mode_on() && !mods.shift {
+            self.toggle_selection(id, cx);
+        } else if mods.secondary() || mods.control {
             if self.multi_selected.is_empty()
                 && let Some(open) = self.selected_thread_id.clone()
                 && open != id
@@ -123,6 +126,7 @@ impl MailApp {
             cx.notify();
         } else {
             self.multi_selected.clear();
+            self.selection_mode = None;
             self.multi_anchor = Some(id.clone());
             self.select_thread(id, cx);
         }
