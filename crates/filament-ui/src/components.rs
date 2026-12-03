@@ -35,6 +35,8 @@ pub enum StatusKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
     Info,
+    /// Needs the person, but nothing is broken.
+    Warning,
     Error,
 }
 
@@ -535,10 +537,12 @@ fn notice(
 ) -> Div {
     let mark_color = match kind {
         NoticeKind::Info => theme.ink,
+        NoticeKind::Warning => theme.warn,
         NoticeKind::Error => theme.danger,
     };
     let border_color = match kind {
         NoticeKind::Info => theme.line,
+        NoticeKind::Warning => theme.warn.opacity(0.6),
         NoticeKind::Error => theme.danger.opacity(0.6),
     };
 

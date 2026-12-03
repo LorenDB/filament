@@ -993,9 +993,11 @@ impl MailApp {
                 AccountStatus::NeedsAuth(_) => theme.warn,
                 AccountStatus::Error(_) => theme.danger,
             };
-            let (badge_text, badge_color) = match &acc.status {
-                AccountStatus::NeedsAuth(_) => (Some("auth".to_string()), theme.warn),
-                AccountStatus::Error(_) => (Some("error".to_string()), theme.danger),
+            let problem_badge = account_problems::badge_word(&acc.status, acc.provider.oauth_only());
+            let badge_acc_id = acc.id.clone();
+            let (badge_text, badge_color) = match problem_badge {
+                Some((word, true)) => (Some(word.to_string()), theme.warn),
+                Some((word, false)) => (Some(word.to_string()), theme.danger),
                 _ if unread > 0 => (Some(unread.to_string()), theme.mute),
                 _ => (None, theme.mute),
             };
@@ -1071,8 +1073,24 @@ impl MailApp {
                     .when_some(badge_text, |row, text| {
                         row.child(
                             div()
+                                .id(SharedString::from(format!("drawer-acc-badge-{}", acc.id)))
                                 .text_color(badge_color)
                                 .text_size(theme.sz(11.5))
+                                .when(problem_badge.is_some(), |badge| {
+                                    // The word is a full-height tap target that opens
+                                    // the account's problem in the banner.
+                                    badge
+                                        .h_full()
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_mobile_drawer(false, cx);
+                                            this.show_account_problem(&badge_acc_id, cx);
+                                        }))
+                                })
                                 .child(text),
                         )
                     }),

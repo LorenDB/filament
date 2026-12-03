@@ -1,4 +1,5 @@
 mod account_edit;
+mod account_problems;
 mod composer;
 mod context_menu;
 mod drafts;
@@ -61,7 +62,7 @@ use mail_core::{
     FilterMode, FolderRole, FolderSelection, ImapCommand, ImapWorker, InboxWatcher, MailDb,
     MailStore, MailboxInfo, Message, PaneState, ProviderKind, ReplyCompose, SendDraft, WindowState,
     WorkerEvent,
-    human_size_bytes, imap_smtp, mock, oauth, secrets,
+    account_problem, human_size_bytes, imap_smtp, mock, oauth, secrets,
 };
 use md_core::{SpellChecker, email_html};
 use std::cell::{Cell, RefCell};
@@ -954,6 +955,8 @@ pub struct MailApp {
     move_scroll: ScrollHandle,
     /// Conversations moving to a folder on the server, hidden until it finishes.
     moving_threads: HashSet<String>,
+    /// Accounts that need the person: the banner's state (`app/account_problems.rs`).
+    problems: account_problems::ProblemUi,
     /// The composer's footer asks "Discard this message?".
     compose_discard_prompt: bool,
     /// A conversation in Trash waiting for "Delete permanently?" to be confirmed,
@@ -1454,6 +1457,7 @@ impl MailApp {
             move_dialog: None,
             move_scroll: ScrollHandle::new(),
             moving_threads: HashSet::new(),
+            problems: Default::default(),
             compose_discard_prompt: false,
             compose_error: None,
             pending_permanent_delete: None,
@@ -2823,6 +2827,11 @@ impl MailApp {
             } => {
                 let label = label_of(self, &account_id);
                 self.moving_threads.clear();
+                // A rejected sign-in is the account banner's to explain.
+                if self.note_account_error(&account_id, &detail) {
+                    cx.notify();
+                    return;
+                }
                 self.set_error(format!("Server update failed ({label}) · {action}: {detail}"));
             }
             WorkerEvent::Warning { account_id, detail } => {
@@ -2982,6 +2991,18 @@ impl MailApp {
         // would bring those conversations back.
         self.flush_held_moves();
         self.sync_running = true;
+        // Timers and watchers don't knock again with a password the server refused;
+        // a sync the user asked for does (that is what Retry is).
+        let waiting_for_sign_in: Vec<String> = if visible {
+            Vec::new()
+        } else {
+            self.store
+                .accounts
+                .iter()
+                .filter(|a| matches!(a.status, AccountStatus::NeedsAuth(_)))
+                .map(|a| a.id.clone())
+                .collect()
+        };
         let accounts: Vec<AccountConfig> = match &scope {
             SyncScope::All => self.config.accounts.clone(),
             SyncScope::Inbox(id) => self
@@ -2992,6 +3013,10 @@ impl MailApp {
                 .cloned()
                 .collect(),
         };
+        let accounts: Vec<AccountConfig> = accounts
+            .into_iter()
+            .filter(|a| !waiting_for_sign_in.contains(&a.id))
+            .collect();
         let inbox_name = match &scope {
             SyncScope::Inbox(id) => self
                 .store
@@ -3022,10 +3047,12 @@ impl MailApp {
                         continue;
                     }
                     Err(oauth::SessionSecretError::Failed(msg)) => {
+                        let problem =
+                            account_problem::classify_text(&msg, cfg.provider.oauth_only());
                         if first_err.is_none() {
-                            first_err = Some(format!("{}: {msg}", cfg.label));
+                            first_err = Some(problem.summary(&cfg.label));
                         }
-                        statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
+                        statuses.push((cfg.id.clone(), problem.status()));
                         continue;
                     }
                 };
@@ -3047,11 +3074,13 @@ impl MailApp {
                         statuses.push((cfg.id.clone(), AccountStatus::Connected));
                     }
                     Err(err) => {
-                        let msg = format!("{err:#}");
+                        // A rejected password becomes `NeedsAuth`, so nothing
+                        // retries it in a loop until the person signs in again.
+                        let problem = account_problem::classify(&err, cfg.provider.oauth_only());
                         if first_err.is_none() {
-                            first_err = Some(format!("{}: {msg}", cfg.label));
+                            first_err = Some(problem.summary(&cfg.label));
                         }
-                        statuses.push((cfg.id.clone(), AccountStatus::Error(msg)));
+                        statuses.push((cfg.id.clone(), problem.status()));
                     }
                 }
             }
@@ -4954,6 +4983,17 @@ impl MailApp {
         let sent = match result {
             Ok(sent) => sent,
             Err(err) => {
+                // A refused sign-in reads the same here as in the account banner.
+                let problem = account_problem::classify_text(&err, cfg.provider.oauth_only());
+                let err = if matches!(
+                    problem.kind,
+                    account_problem::ProblemKind::Unknown | account_problem::ProblemKind::Unreachable
+                ) {
+                    err
+                } else {
+                    self.note_account_error(&cfg.id, &err);
+                    format!("{} {}", problem.title(&label), problem.explanation())
+                };
                 let (scope, noun) = match &origin {
                     SendOrigin::Compose(_) => (ErrorScope::List, "Message"),
                     SendOrigin::QuickReply { .. } => (ErrorScope::Reader, "Reply"),
@@ -7739,12 +7779,14 @@ impl MailApp {
                     fl_status_square(StatusKind::Error, theme).into_any_element()
                 }
             };
-            let (badge_text, badge_color) = match &acc.status {
-                AccountStatus::NeedsAuth(_) => ("auth".to_string(), theme.warn),
-                AccountStatus::Error(_) => ("error".to_string(), theme.danger),
+            let problem_badge = account_problems::badge_word(&acc.status, acc.provider.oauth_only());
+            let (badge_text, badge_color) = match problem_badge {
+                Some((word, true)) => (word.to_string(), theme.warn),
+                Some((word, false)) => (word.to_string(), theme.danger),
                 _ if unread > 0 => (format!("{unread}"), theme.mute),
                 _ => (String::new(), theme.mute),
             };
+            let badge_acc_id = acc.id.clone();
 
             account_list = account_list.child(
                 div()
@@ -7807,8 +7849,22 @@ impl MailApp {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("acc-badge-{}", acc.id)))
                             .text_color(badge_color)
                             .text_size(theme.sz(12.0))
+                            .when(problem_badge.is_some(), |badge| {
+                                // The word opens the account's problem in the banner.
+                                badge
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .border_1()
+                                    .border_color(badge_color.opacity(0.6))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.show_account_problem(&badge_acc_id, cx);
+                                    }))
+                            })
                             .child(badge_text),
                     ),
             );
@@ -12052,6 +12108,7 @@ impl Render for MailApp {
                     .flex()
                     .flex_col()
                     .child(top_bar)
+                    .children(self.render_account_problem_banner(&theme, layout.mobile, viewport_w, cx))
                     .children(self.render_error_banner(ErrorScope::App, &theme, cx))
                     .child(body_area)
                     .when(layout.mobile && self.mobile_drawer_visible() && !self.show_onboarding, |d| {

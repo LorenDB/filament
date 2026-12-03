@@ -25,7 +25,9 @@ pub fn seed_store() -> MailStore {
             email: "jordan@outlook.example".to_string(),
             provider: ProviderKind::Outlook,
             status: AccountStatus::NeedsAuth(
-                "Sign in again to reconnect this account.".to_string(),
+                "OAuth2 token request failed: AADSTS700082: The refresh token has expired due to \
+                 inactivity. Add the account again and approve access in the browser."
+                    .to_string(),
             ),
         },
     ];

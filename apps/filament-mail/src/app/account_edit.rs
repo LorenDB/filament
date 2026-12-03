@@ -76,6 +76,16 @@ impl MailApp {
         cfg.smtp_port = smtp_port;
         cfg.display_name = (!display_name.is_empty()).then_some(display_name);
 
+        // An OAuth account whose token is gone or refused needs the browser
+        // sign-in, not a check of the token it no longer has.
+        if cfg.provider.oauth_only() && self.account_needs_sign_in(&cfg.id) {
+            self.add_account_open = false;
+            self.add_editing = None;
+            self.active_input = ActiveInput::None;
+            self.start_oauth_reauth(cfg, cx);
+            return;
+        }
+
         self.add_connecting = true;
         self.add_error = None;
         self.set_status(format!("Checking {}…", cfg.email));

@@ -58,9 +58,21 @@ fn run(cfg: &AccountConfig, stop: &AtomicBool, sink: &EventSink) {
         .unwrap_or_else(|_| Err(anyhow::anyhow!("IDLE failed")));
         match outcome {
             Ok(()) => failures = 0,
-            Err(_) => {
-                // The app's own syncs report errors to the user; the watcher
-                // just backs off and tries again.
+            Err(err) => {
+                // A rejected login won't get better by waiting: say so once and
+                // stop, so the app can ask for a new sign-in instead of the
+                // server seeing the same refused password every few minutes.
+                if crate::account_problem::classify(&err, cfg.provider.oauth_only()).needs_sign_in()
+                {
+                    sink(WorkerEvent::Failed {
+                        account_id: cfg.id.clone(),
+                        action: "watch the inbox".to_string(),
+                        detail: format!("{err:#}"),
+                    });
+                    return;
+                }
+                // The app's own syncs report other errors to the user; the
+                // watcher just backs off and tries again.
                 failures = failures.saturating_add(1);
                 sleep_unless_stopped(backoff(failures), stop);
             }
