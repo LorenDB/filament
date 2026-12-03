@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use crate::find::{FindOptions, find_matches_with};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DocStats {
     pub lines: usize,
@@ -36,49 +38,11 @@ pub fn line_col_at(text: &str, byte_offset: usize) -> (usize, usize) {
 
 /// Finds all non-overlapping byte ranges of `query` in `text`.
 pub fn find_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    if case_sensitive {
-        text.match_indices(query)
-            .map(|(i, m)| i..(i + m.len()))
-            .collect()
-    } else {
-        let needle = query.to_lowercase();
-        let hay = text.to_lowercase();
-        // Fast path when byte lengths match (all ASCII / same-length UTF-8 lowercase).
-        if hay.len() == text.len() {
-            return hay
-                .match_indices(&needle)
-                .map(|(i, m)| i..(i + m.len()))
-                .collect();
-        }
-        // Fallback: char-indexed mapping for Unicode case-folding length changes.
-        let orig_offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-        let lower_chars: Vec<char> = hay.chars().collect();
-        let needle_chars: Vec<char> = needle.chars().collect();
-        let mut out = Vec::new();
-        if needle_chars.is_empty() || needle_chars.len() > lower_chars.len() {
-            return out;
-        }
-        let mut i = 0;
-        while i + needle_chars.len() <= lower_chars.len() {
-            if lower_chars[i..i + needle_chars.len()] == needle_chars[..] {
-                let b_start = orig_offsets.get(i).copied().unwrap_or(text.len());
-                let b_end = orig_offsets
-                    .get(i + needle_chars.len())
-                    .copied()
-                    .unwrap_or(text.len());
-                if b_start < b_end {
-                    out.push(b_start..b_end);
-                }
-                i += needle_chars.len();
-            } else {
-                i += 1;
-            }
-        }
-        out
-    }
+    let opts = FindOptions {
+        case_sensitive,
+        ..FindOptions::default()
+    };
+    find_matches_with(text, query, opts).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod editing;
 pub mod files;
+pub mod find;
 pub mod frontmatter;
 pub mod html;
 pub mod hugo;
@@ -14,6 +15,9 @@ pub use config::EditorConfig;
 pub use editing::{
     LinePrefix, TextEdit, indent_selection, smart_enter, toggle_checkbox, toggle_heading,
     toggle_line_prefix,
+};
+pub use find::{
+    FindError, FindOptions, Replaced, escape_regex, find_matches_with, replace_all, replace_one,
 };
 pub use frontmatter::{
     FrontmatterBlock, FrontmatterField, FrontmatterFormat, FrontmatterValue,

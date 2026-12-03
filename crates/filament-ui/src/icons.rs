@@ -35,6 +35,7 @@ pub enum Icon {
     Sidebar,
     /// Three dots: an overflow menu.
     More,
+    ChevronUp,
     ChevronDown,
     ChevronRight,
     Folder,
@@ -374,6 +375,9 @@ pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut 
             paint_rect(window, 2.2, 7.0, 2.2, 2.2);
             paint_rect(window, 6.9, 7.0, 2.2, 2.2);
             paint_rect(window, 11.6, 7.0, 2.2, 2.2);
+        }
+        Icon::ChevronUp => {
+            paint_stroke(window, &[(3.5, 10.0), (8.0, 5.5), (12.5, 10.0)], false);
         }
         Icon::ChevronDown => {
             paint_stroke(window, &[(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)], false);

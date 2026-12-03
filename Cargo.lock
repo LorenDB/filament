@@ -4370,6 +4370,7 @@ dependencies = [
 name = "md-core"
 version = "0.2.0"
 dependencies = [
+ "regex",
  "serde",
  "spellbook",
  "toml 0.8.23",

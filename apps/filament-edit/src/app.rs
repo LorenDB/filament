@@ -25,9 +25,10 @@ use gpui::{
     canvas, div, prelude::*, px, size,
 };
 use md_core::{
-    EditorConfig, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
-    default_hugo_frontmatter, detect_hugo_site, files::write_atomic, find_matches, line_col_at,
-    serialize_frontmatter, spell::save_personal_word,
+    EditorConfig, FindOptions, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
+    default_hugo_frontmatter, detect_hugo_site, escape_regex, files::write_atomic,
+    find_matches_with, line_col_at, replace_all, replace_one, serialize_frontmatter,
+    spell::save_personal_word,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -58,8 +59,17 @@ pub fn initial_window_bounds(config: &EditorConfig, cx: &gpui::App) -> WindowBou
 enum ActiveInput {
     Editor,
     Find,
+    Replace,
     Palette,
     FrontmatterField(usize),
+}
+
+/// The search options the find bar toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindToggle {
+    Case,
+    WholeWord,
+    Regex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +89,7 @@ enum PaletteAction {
     ToggleFrontmatterCollapse,
     ToggleFocusMode,
     ToggleFind,
+    ToggleReplace,
     ToggleTheme,
     ZoomIn,
     ZoomOut,
@@ -163,6 +174,11 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Find in document",
         shortcut: "Ctrl+F",
         action: PaletteAction::ToggleFind,
+    },
+    PaletteEntry {
+        label: "Find and replace",
+        shortcut: "Ctrl+H",
+        action: PaletteAction::ToggleReplace,
     },
     PaletteEntry {
         label: "Toggle sidebar",
@@ -540,8 +556,18 @@ pub struct EditApp {
     find_open: bool,
     find_input: TextBuffer,
     find_case_sensitive: bool,
+    find_whole_word: bool,
+    find_regex: bool,
+    /// Whether the replacement row is shown under the find row.
+    replace_open: bool,
+    replace_input: TextBuffer,
     find_matches: Vec<Range<usize>>,
     find_index: usize,
+    /// Why the query cannot be searched for (a bad regular expression).
+    find_error: Option<String>,
+    /// What the last Replace all did, shown where the match count is until
+    /// the search changes.
+    find_status: Option<String>,
 
     palette_open: bool,
     palette_input: TextBuffer,
@@ -624,8 +650,14 @@ impl EditApp {
             find_open: false,
             find_input: TextBuffer::new(),
             find_case_sensitive: false,
+            find_whole_word: false,
+            find_regex: false,
+            replace_open: false,
+            replace_input: TextBuffer::new(),
             find_matches: Vec::new(),
             find_index: 0,
+            find_error: None,
+            find_status: None,
             palette_open: false,
             palette_input: TextBuffer::new(),
             palette_selected: 0,
@@ -925,12 +957,139 @@ impl EditApp {
     /// Re-runs the search. The current match becomes the first one at or
     /// after the editor's selection, so it stays where the reader is.
     fn recompute_find_matches(&mut self) {
-        self.find_matches = find_matches(
+        match find_matches_with(
             self.doc.editor.buffer.as_str(),
             self.find_input.as_str(),
-            self.find_case_sensitive,
-        );
+            self.find_options(),
+        ) {
+            Ok(matches) => {
+                self.find_matches = matches;
+                self.find_error = None;
+            }
+            Err(err) => {
+                self.find_matches.clear();
+                self.find_error = Some(err.to_string());
+            }
+        }
         self.find_index = self.match_from_caret();
+    }
+
+    fn find_options(&self) -> FindOptions {
+        FindOptions {
+            case_sensitive: self.find_case_sensitive,
+            whole_word: self.find_whole_word,
+            regex: self.find_regex,
+        }
+    }
+
+    /// Opens the find bar (with the replacement row when `replace`) and
+    /// focuses its field. A selection on one line becomes the query.
+    fn open_find(&mut self, replace: bool, cx: &mut Context<Self>) {
+        let focus_replace = replace && self.find_open && self.replace_open;
+        self.find_open = true;
+        self.replace_open |= replace;
+        self.active_input = if focus_replace {
+            ActiveInput::Replace
+        } else {
+            ActiveInput::Find
+        };
+        if let Some(sel) = self.doc.editor.buffer.selected_text()
+            && !sel.contains('\n')
+            && sel.len() <= 80
+        {
+            let query = if self.find_regex {
+                escape_regex(sel)
+            } else {
+                sel.to_owned()
+            };
+            self.find_input.set_text(query);
+            self.find_status = None;
+        }
+        if focus_replace {
+            self.replace_input.select_all();
+        } else {
+            self.find_input.select_all();
+        }
+        self.recompute_find_matches();
+        cx.notify();
+    }
+
+    /// Flips the case, whole-word or regex option and searches again.
+    fn toggle_find_option(&mut self, option: FindToggle, cx: &mut Context<Self>) {
+        let flag = match option {
+            FindToggle::Case => &mut self.find_case_sensitive,
+            FindToggle::WholeWord => &mut self.find_whole_word,
+            FindToggle::Regex => &mut self.find_regex,
+        };
+        *flag = !*flag;
+        self.find_query_changed();
+        cx.notify();
+    }
+
+    /// Replaces the current match with the replacement and moves on to the
+    /// next one.
+    fn replace_current(&mut self, cx: &mut Context<Self>) {
+        if self.find_error.is_some() {
+            return;
+        }
+        let Some(range) = self.find_matches.get(self.find_index).cloned() else {
+            return;
+        };
+        let text = self.doc.editor.buffer.as_str();
+        let Ok((new_text, inserted)) = replace_one(
+            text,
+            self.find_input.as_str(),
+            range.clone(),
+            self.replace_input.as_str(),
+            self.find_options(),
+        ) else {
+            return;
+        };
+        let inserted_text = &new_text[inserted];
+        let end = range.start + inserted_text.len();
+        self.doc
+            .editor
+            .buffer
+            .replace_range_undoable(range, inserted_text, end, end);
+        self.find_status = None;
+        self.after_editor_edit(cx);
+        self.jump_to_current_match();
+        cx.notify();
+    }
+
+    /// Replaces every match in one undo step.
+    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
+        if self.find_error.is_some() || self.find_matches.is_empty() {
+            return;
+        }
+        let buffer = &self.doc.editor.buffer;
+        let Ok(done) = replace_all(
+            buffer.as_str(),
+            self.find_input.as_str(),
+            self.replace_input.as_str(),
+            self.find_options(),
+        ) else {
+            return;
+        };
+        let (Some((first_old, first_new)), Some((last_old, last_new))) =
+            (done.spans.first(), done.spans.last())
+        else {
+            return;
+        };
+        // Only the stretch from the first match to the last changes, so the
+        // text around it, and the caret in it, stay put.
+        let old_range = first_old.start..last_old.end;
+        let new_text = done.text[first_new.start..last_new.end].to_owned();
+        let cursor = done.map_offset(buffer.cursor());
+        let anchor = done.map_offset(buffer.anchor());
+        self.doc
+            .editor
+            .buffer
+            .replace_range_undoable(old_range, &new_text, cursor, anchor);
+        self.after_editor_edit(cx);
+        self.find_status = Some(format!("Replaced {}", done.count));
+        self.doc.editor.reveal_cursor();
+        cx.notify();
     }
 
     /// The first match starting at or after the start of the editor's
@@ -950,6 +1109,7 @@ impl EditApp {
     /// Searches for the edited query (or case setting) and selects the
     /// current match, scrolling the editor to it.
     fn find_query_changed(&mut self) {
+        self.find_status = None;
         self.recompute_find_matches();
         self.jump_to_current_match();
     }
@@ -2184,19 +2344,8 @@ impl EditApp {
                     cx,
                 );
             }
-            PaletteAction::ToggleFind => {
-                self.find_open = true;
-                self.active_input = ActiveInput::Find;
-                if let Some(sel) = self.doc.editor.buffer.selected_text()
-                    && !sel.contains('\n')
-                    && sel.len() <= 80
-                {
-                    self.find_input.set_text(sel);
-                }
-                self.find_input.select_all();
-                self.recompute_find_matches();
-                cx.notify();
-            }
+            PaletteAction::ToggleFind => self.open_find(false, cx),
+            PaletteAction::ToggleReplace => self.open_find(true, cx),
             PaletteAction::ToggleTheme => self.toggle_theme(cx),
             PaletteAction::ZoomIn => self.adjust_zoom(ZOOM_STEP_PERCENT as i16, cx),
             PaletteAction::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
@@ -2473,6 +2622,10 @@ impl EditApp {
                     }
                     return;
                 }
+                "h" if !shift => {
+                    self.run_palette_action(PaletteAction::ToggleReplace, cx);
+                    return;
+                }
                 "\\" => {
                     self.run_palette_action(PaletteAction::ToggleSidebar, cx);
                     return;
@@ -2519,18 +2672,62 @@ impl EditApp {
             return;
         }
 
-        // Find input
-        if self.find_open && self.active_input == ActiveInput::Find {
-            if key == "enter" {
+        // Next and previous match, and the search options, from the editor
+        // as well as the find fields.
+        if self.find_open && !ctrl {
+            let toggle = match key {
+                "c" if ks.modifiers.alt => Some(FindToggle::Case),
+                "w" if ks.modifiers.alt => Some(FindToggle::WholeWord),
+                "r" if ks.modifiers.alt => Some(FindToggle::Regex),
+                _ => None,
+            };
+            if let Some(toggle) = toggle {
                 cx.stop_propagation();
-                self.step_find(if shift { -1 } else { 1 }, cx);
+                self.toggle_find_option(toggle, cx);
                 return;
             }
-            let before = self.find_input.as_str().to_owned();
-            if self.find_input.handle_keystroke(ks, false, false, cx) != InputKeyOutcome::Ignored {
+        }
+        if key == "f3" && !ctrl {
+            cx.stop_propagation();
+            if !self.find_open {
+                self.open_find(false, cx);
+            }
+            self.step_find(if shift { -1 } else { 1 }, cx);
+            return;
+        }
+
+        // Find and replacement inputs
+        if self.find_open && matches!(self.active_input, ActiveInput::Find | ActiveInput::Replace) {
+            let in_find = self.active_input == ActiveInput::Find;
+            if key == "enter" {
+                cx.stop_propagation();
+                match (in_find, ctrl) {
+                    (true, _) => self.step_find(if shift { -1 } else { 1 }, cx),
+                    (false, true) => self.replace_all_matches(cx),
+                    (false, false) => self.replace_current(cx),
+                }
+                return;
+            }
+            if key == "tab" && !ctrl && self.replace_open {
+                cx.stop_propagation();
+                self.active_input = if in_find {
+                    ActiveInput::Replace
+                } else {
+                    ActiveInput::Find
+                };
+                cx.notify();
+                return;
+            }
+            let buffer = if in_find {
+                &mut self.find_input
+            } else {
+                &mut self.replace_input
+            };
+            let before = buffer.as_str().to_owned();
+            if buffer.handle_keystroke(ks, false, false, cx) != InputKeyOutcome::Ignored {
                 cx.stop_propagation();
                 // Moving the caret in the field leaves the selection alone.
-                if self.find_input.as_str() != before {
+                if in_find && self.find_input.as_str() != before {
                     self.find_query_changed();
                 }
                 cx.notify();
@@ -2679,6 +2876,7 @@ impl EditApp {
         match input {
             ActiveInput::Editor => self.after_editor_edit(cx),
             ActiveInput::Find => self.find_query_changed(),
+            ActiveInput::Replace => cx.notify(),
             ActiveInput::Palette => self.palette_selected = 0,
             ActiveInput::FrontmatterField(idx) => self.commit_fm_field(idx, cx),
         }
@@ -2837,6 +3035,7 @@ impl EditApp {
         match input {
             ActiveInput::Editor => Some(&self.doc.editor.buffer),
             ActiveInput::Find => Some(&self.find_input),
+            ActiveInput::Replace => Some(&self.replace_input),
             ActiveInput::Palette => Some(&self.palette_input),
             ActiveInput::FrontmatterField(i) => self.fm_buffers.get(i).map(|(_, b)| b),
         }
@@ -2846,6 +3045,7 @@ impl EditApp {
         match input {
             ActiveInput::Editor => Some(&mut self.doc.editor.buffer),
             ActiveInput::Find => Some(&mut self.find_input),
+            ActiveInput::Replace => Some(&mut self.replace_input),
             ActiveInput::Palette => Some(&mut self.palette_input),
             ActiveInput::FrontmatterField(i) => self.fm_buffers.get_mut(i).map(|(_, b)| b),
         }
@@ -3660,95 +3860,207 @@ impl EditApp {
         list
     }
 
-    fn render_find_bar(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
-        let count_label = if self.find_input.is_empty() {
-            String::new()
-        } else if self.find_matches.is_empty() {
-            "0 matches".to_string()
-        } else {
-            format!("{} / {}", self.find_index + 1, self.find_matches.len())
-        };
-
+    /// A toggle in the find bar: lit while the option is on.
+    fn find_toggle(
+        id: &'static str,
+        label: impl IntoElement,
+        (tip, kbd): (&'static str, &'static str),
+        option: FindToggle,
+        on: bool,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .w(theme.sp(32.0))
+            .h(theme.sp(32.0))
+            .border_1()
+            .border_color(if on { theme.sig } else { theme.line })
+            .bg(if on { theme.selected } else { theme.surf })
+            .text_size(theme.sz(12.5))
+            .font_family(FONT_MONO)
+            .text_color(if on { theme.ink } else { theme.mute })
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .tooltip(fl_tooltip(tip, Some(kbd.into()), theme))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_find_option(option, cx)))
+            .child(label)
+            .into_any_element()
+    }
+
+    /// The box around the find or replacement field.
+    fn find_field(
+        &self,
+        input: ActiveInput,
+        placeholder: &'static str,
+        invalid: bool,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (buffer, focused) = match input {
+            ActiveInput::Replace => (&self.replace_input, self.active_input == input),
+            _ => (&self.find_input, self.active_input == input),
+        };
+        div()
+            .flex_1()
+            .min_w(px(80.0))
+            .max_w(px(340.0))
+            .h(theme.sp(32.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .bg(theme.bg)
+            .border_1()
+            .border_color(if invalid {
+                theme.danger
+            } else if focused {
+                theme.sig
+            } else {
+                theme.line
+            })
+            .cursor(CursorStyle::IBeam)
+            .map(|d| self.field_mouse_handlers(d, input, cx))
+            .child(div().flex_1().min_w_0().child(buffer.render_content(
+                placeholder,
+                focused,
+                false,
+                false,
+                13.0,
+                18.0,
+                theme,
+            )))
+    }
+
+    fn render_find_bar(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        let has_query = !self.find_input.is_empty();
+        let (status, status_color) = if let Some(err) = &self.find_error {
+            (err.clone(), theme.danger)
+        } else if let Some(done) = &self.find_status {
+            (done.clone(), theme.ink)
+        } else if !has_query {
+            (String::new(), theme.mute)
+        } else if self.find_matches.is_empty() {
+            ("No results".to_string(), theme.mute)
+        } else {
+            (
+                format!("{} of {}", self.find_index + 1, self.find_matches.len()),
+                theme.mute,
+            )
+        };
+        let can_step = !self.find_matches.is_empty();
+        let can_replace = can_step && self.find_error.is_none();
+
+        let find_row = div()
             .w_full()
-            .px(px(16.0))
-            .py(px(8.0))
-            .bg(theme.surf)
-            .border_b_1()
-            .border_color(theme.line)
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .child(fl_icon(Icon::Search, 14.0, theme.mute))
+            .gap(px(6.0))
             .child(
-                div()
-                    .flex_1()
-                    .max_w(px(340.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .bg(theme.bg)
-                    .border_1()
-                    .border_color(if self.active_input == ActiveInput::Find {
-                        theme.sig
+                fl_icon_button(
+                    "find-replace-toggle",
+                    if self.replace_open {
+                        Icon::ChevronDown
                     } else {
-                        theme.line
-                    })
-                    .cursor(CursorStyle::IBeam)
-                    .map(|d| self.field_mouse_handlers(d, ActiveInput::Find, cx))
-                    .child(self.find_input.render_content(
-                        "Find in document…",
-                        self.active_input == ActiveInput::Find,
-                        false,
-                        false,
-                        13.0,
-                        18.0,
-                        theme,
-                    )),
+                        Icon::ChevronRight
+                    },
+                    if self.replace_open {
+                        "Hide replace"
+                    } else {
+                        "Show replace"
+                    },
+                    Some("Ctrl+H".into()),
+                    ButtonVariant::Ghost,
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.replace_open = !this.replace_open;
+                    cx.notify();
+                })),
             )
+            .child(self.find_field(
+                ActiveInput::Find,
+                "Find in document…",
+                self.find_error.is_some(),
+                theme,
+                cx,
+            ))
+            .child(Self::find_toggle(
+                "find-case",
+                "Aa",
+                ("Match case", "Alt+C"),
+                FindToggle::Case,
+                self.find_case_sensitive,
+                theme,
+                cx,
+            ))
+            .child(Self::find_toggle(
+                "find-word",
+                div().underline().child("ab"),
+                ("Match whole word", "Alt+W"),
+                FindToggle::WholeWord,
+                self.find_whole_word,
+                theme,
+                cx,
+            ))
+            .child(Self::find_toggle(
+                "find-regex",
+                ".*",
+                ("Use regular expression", "Alt+R"),
+                FindToggle::Regex,
+                self.find_regex,
+                theme,
+                cx,
+            ))
             .child(
                 div()
+                    .min_w(px(72.0))
+                    .max_w(px(260.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(theme.sz(12.0))
                     .font_family(FONT_MONO)
-                    .text_color(theme.mute)
-                    .min_w(px(64.0))
-                    .child(count_label),
+                    .text_color(status_color)
+                    .child(status),
             )
             .child(
-                div()
-                    .id("find-case")
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .border_1()
-                    .border_color(if self.find_case_sensitive {
-                        theme.sig
-                    } else {
-                        theme.line
-                    })
-                    .bg(if self.find_case_sensitive {
-                        theme.selected
-                    } else {
-                        theme.surf
-                    })
-                    .text_size(theme.sz(11.5))
-                    .font_family(FONT_MONO)
-                    .text_color(if self.find_case_sensitive {
-                        theme.ink
-                    } else {
-                        theme.mute
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.find_case_sensitive = !this.find_case_sensitive;
-                        this.find_query_changed();
-                        cx.notify();
-                    }))
-                    .child("Aa"),
+                fl_icon_button(
+                    "find-prev",
+                    Icon::ChevronUp,
+                    "Previous match",
+                    Some("Shift+Enter".into()),
+                    ButtonVariant::Ghost,
+                    None,
+                    theme,
+                )
+                .when(!can_step, |d| d.opacity(0.4))
+                .on_click(cx.listener(|this, _, _, cx| this.step_find(-1, cx))),
             )
             .child(
-                fl_icon_button_untipped(
+                fl_icon_button(
+                    "find-next",
+                    Icon::ChevronDown,
+                    "Next match",
+                    Some("Enter".into()),
+                    ButtonVariant::Ghost,
+                    None,
+                    theme,
+                )
+                .when(!can_step, |d| d.opacity(0.4))
+                .on_click(cx.listener(|this, _, _, cx| this.step_find(1, cx))),
+            )
+            .child(
+                fl_icon_button(
                     "find-close",
                     Icon::Close,
+                    "Close",
+                    Some("Esc".into()),
                     ButtonVariant::Ghost,
                     None,
                     theme,
@@ -3758,7 +4070,62 @@ impl EditApp {
                     this.active_input = ActiveInput::Editor;
                     cx.notify();
                 })),
+            );
+
+        let replace_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            // Lines the field up under the find field, past the chevron.
+            .pl(theme.sp(38.0))
+            .child(self.find_field(ActiveInput::Replace, "Replace with…", false, theme, cx))
+            .child(
+                fl_button(
+                    "replace-one",
+                    "Replace",
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .when(!can_replace, |d| d.opacity(0.4))
+                .tooltip(fl_tooltip(
+                    "Replace this match",
+                    Some("Enter".into()),
+                    theme,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.replace_current(cx))),
             )
+            .child(
+                fl_button(
+                    "replace-all",
+                    "Replace all",
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .when(!can_replace, |d| d.opacity(0.4))
+                .tooltip(fl_tooltip(
+                    "Replace every match",
+                    Some("Ctrl+Enter".into()),
+                    theme,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.replace_all_matches(cx))),
+            );
+
+        div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(theme.surf)
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(find_row)
+            .when(self.replace_open, |d| d.child(replace_row))
             .into_any_element()
     }
 
@@ -4547,6 +4914,7 @@ impl EntityInputHandler for EditApp {
                 self.find_query_changed();
                 cx.notify();
             }
+            ActiveInput::Replace => cx.notify(),
             ActiveInput::Palette => {
                 self.palette_selected = 0;
                 cx.notify();
@@ -4583,6 +4951,7 @@ impl EntityInputHandler for EditApp {
                 self.recompute_find_matches();
                 cx.notify();
             }
+            ActiveInput::Replace => cx.notify(),
             ActiveInput::Palette => {
                 self.palette_selected = 0;
                 cx.notify();
@@ -4829,6 +5198,29 @@ mod tests {
             .iter()
             .position(|i| i.label.as_ref() == label)
             .unwrap_or_else(|| panic!("no {label} row"))
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step() {
+        let mut buf = TextBuffer::from_text("cat and cat and cat");
+        let done = replace_all(buf.as_str(), "cat", "dog", FindOptions::default()).unwrap();
+        let (first_old, first_new) = done.spans.first().unwrap();
+        let (last_old, last_new) = done.spans.last().unwrap();
+        let cursor = done.map_offset(buf.cursor());
+        let anchor = done.map_offset(buf.anchor());
+        buf.replace_range_undoable(
+            first_old.start..last_old.end,
+            &done.text[first_new.start..last_new.end],
+            cursor,
+            anchor,
+        );
+        assert_eq!(buf.as_str(), "dog and dog and dog");
+        assert_eq!(done.count, 3);
+        assert!(buf.undo());
+        assert_eq!(buf.as_str(), "cat and cat and cat");
+        assert!(!buf.can_undo());
+        assert!(buf.redo());
+        assert_eq!(buf.as_str(), "dog and dog and dog");
     }
 
     #[test]
