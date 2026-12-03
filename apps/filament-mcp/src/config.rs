@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 pub struct McpConfig {
     /// `system`, `light` or `dark`, for the settings window.
     pub theme: String,
+    /// Keep a log of the tool calls agents make, for the settings window.
+    /// Turning it off keeps what is already logged.
+    pub activity_log: bool,
     pub mail: MailSettings,
     pub edit: EditSettings,
 }
@@ -41,6 +44,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
+            activity_log: true,
             mail: MailSettings::default(),
             edit: EditSettings::default(),
         }
@@ -118,6 +122,7 @@ mod tests {
         assert!(defaults.mail.enabled && defaults.mail.fetch_from_server);
         assert!(defaults.edit.enabled && defaults.edit.recent_files);
         assert!(defaults.edit.folders.is_empty());
+        assert!(defaults.activity_log);
 
         let mut cfg = McpConfig::default();
         cfg.mail.enabled = false;
@@ -143,6 +148,12 @@ mod tests {
         let partial = McpConfig::load_from(&path).unwrap();
         assert!(!partial.mail.enabled && partial.mail.fetch_from_server);
         assert!(partial.edit.enabled);
+        assert!(
+            partial.activity_log,
+            "files from before the log still parse"
+        );
+        std::fs::write(&path, "activity_log = false\n").unwrap();
+        assert!(!McpConfig::load_from(&path).unwrap().activity_log);
 
         std::fs::write(&path, "[mail\n").unwrap();
         let err = format!("{:#}", McpConfig::load_from(&path).unwrap_err());

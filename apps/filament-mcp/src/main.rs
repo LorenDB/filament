@@ -5,6 +5,7 @@
 //! runs that app's MCP server on stdio, for an MCP client to start. The
 //! servers honor the window's settings while they run.
 
+mod activity;
 mod apps;
 mod config;
 mod edit;
@@ -49,6 +50,8 @@ Options for `serve mail` (all read-only):
   --offline           Never contact a mail server, whatever the settings say
 
 Settings: $XDG_CONFIG_HOME/filamentmcp/config.toml
+Activity log: $XDG_STATE_HOME/filamentmcp/activity.jsonl (what was asked, never
+              what came back; the settings window shows it)
 
 Register a server with Claude Code:
   claude mcp add --scope user filament-mail -- /path/to/filament-mcp serve mail
@@ -103,7 +106,11 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
             (_, other) => anyhow::bail!("`serve {name}` has no option {other:?}; see --help"),
         }
     }
-    server::run_stdio(server::Server::new(app, options, McpConfig::path()))
+    let mut server = server::Server::new(app, options, McpConfig::path());
+    if let Some(log) = activity::default_path() {
+        server = server.with_activity_log(log);
+    }
+    server::run_stdio(server)
 }
 
 fn open_window() {

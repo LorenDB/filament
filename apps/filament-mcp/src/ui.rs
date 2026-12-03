@@ -4,10 +4,13 @@
 //! Every change is saved at once. Running servers read the file before each
 //! request, so agents see a change on their next call.
 
+mod activity;
+
 use crate::apps::{AppKind, Options};
 use crate::config::McpConfig;
 use crate::locate;
 use crate::server::Health;
+use activity::ActivityState;
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, FONT_MONO, FONT_SANS, FieldSlot,
     FilamentTheme, Icon, StatusKind, ThemeMode, ThemePreference, canonical_key, fl_button,
@@ -146,6 +149,8 @@ pub struct McpApp {
     notice_task: Option<Task<()>>,
     page_scroll: ScrollHandle,
     launch: Launch,
+    /// The Activity page, and whether it is the one showing.
+    activity: ActivityState,
 }
 
 impl McpApp {
@@ -176,8 +181,10 @@ impl McpApp {
             notice_task: None,
             page_scroll: ScrollHandle::new(),
             launch: Launch::detect(),
+            activity: ActivityState::new(activity::log_paths()),
         };
         app.refresh_status(cx);
+        app.start_activity_poll(cx);
         app
     }
 
@@ -317,7 +324,8 @@ impl McpApp {
     }
 
     fn select(&mut self, app: AppKind, cx: &mut Context<Self>) {
-        if self.selected != app {
+        if self.selected != app || self.activity.open {
+            self.activity.open = false;
             self.selected = app;
             self.page_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
             cx.notify();
@@ -325,10 +333,17 @@ impl McpApp {
     }
 
     fn select_step(&mut self, step: isize, cx: &mut Context<Self>) {
+        // The Activity page follows the apps.
         let all = AppKind::ALL;
-        let at = all.iter().position(|a| *a == self.selected).unwrap_or(0) as isize;
-        let next = (at + step).clamp(0, all.len() as isize - 1) as usize;
-        self.select(all[next], cx);
+        let at = match self.activity.open {
+            true => all.len(),
+            false => all.iter().position(|a| *a == self.selected).unwrap_or(0),
+        } as isize;
+        let next = (at + step).clamp(0, all.len() as isize) as usize;
+        match all.get(next) {
+            Some(app) => self.select(*app, cx),
+            None => self.show_activity(cx),
+        }
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -395,7 +410,8 @@ impl McpApp {
                 self.select_step(1, cx);
                 true
             }
-            (false, false, "space") => {
+            (false, false, "escape") if self.cancel_clear_activity(cx) => true,
+            (false, false, "space") if !self.activity.open => {
                 self.toggle_app(self.selected, cx);
                 true
             }
@@ -540,7 +556,7 @@ impl McpApp {
         let mut list = div().flex().flex_col().gap(px(2.0));
         for app in AppKind::ALL {
             let on = self.config_error.is_none() && app.enabled(&self.config);
-            let selected = app == self.selected;
+            let selected = app == self.selected && !self.activity.open;
             let problem = on && self.status.get(&app).is_some_and(|s| !s.health.ok);
             list = list.child(
                 div()
@@ -615,7 +631,8 @@ impl McpApp {
                     .border_b_1()
                     .border_color(theme.line)
                     .child(section_label("APPS", theme).px(px(14.0)).pt(px(14.0)))
-                    .child(list),
+                    .child(list)
+                    .child(self.render_activity_rail(theme, cx)),
             )
             // The Braille field shows through this empty stretch.
             .child(
@@ -657,6 +674,9 @@ impl McpApp {
     }
 
     fn render_page(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        if self.activity.open {
+            return self.render_activity_page(theme, cx);
+        }
         let app = self.selected;
         let on = self.config_error.is_none() && app.enabled(&self.config);
         let status = self.status.get(&app);

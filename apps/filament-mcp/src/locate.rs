@@ -137,6 +137,8 @@ pub fn newest(
 
 pub const MAIL_APP_ID: &str = "dev.lorendb.FilamentMail";
 pub const EDIT_APP_ID: &str = "dev.lorendb.FilamentEdit";
+/// Filament MCP itself, whose Flatpak keeps the activity log of its servers.
+pub const MCP_APP_ID: &str = "dev.lorendb.FilamentMCP";
 
 /// The Filament Mail install whose cache changed last.
 pub fn mail_install(env: &Env) -> Option<AppDirs> {

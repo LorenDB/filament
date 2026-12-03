@@ -7,6 +7,7 @@
 //! its tools from the next request on; a client that has initialized also
 //! gets `notifications/tools/list_changed`, so it notices without asking.
 
+use crate::activity::{self, Entry};
 use crate::apps::{AppKind, Options};
 use crate::config::McpConfig;
 use crate::tools::{Args, ToolResult};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Protocol revisions this server speaks, newest first. It uses nothing that
 /// differs between them.
@@ -59,9 +60,11 @@ enum State {
 }
 
 /// Identifies one version of the settings file.
-type Stamp = Option<(SystemTime, u64, u64)>;
+pub type Stamp = Option<(SystemTime, u64, u64)>;
 
-fn stamp(path: &std::path::Path) -> Stamp {
+/// The identity of the file at `path` (modification time, size, inode), or
+/// `None` when there is none. Changes when the file is written or replaced.
+pub fn stamp(path: &std::path::Path) -> Stamp {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len(), meta.ino()))
@@ -78,6 +81,12 @@ pub struct Server {
     /// The client sent `notifications/initialized`, so it may be sent
     /// notifications.
     initialized: bool,
+    /// Where tool calls are logged; `None` keeps no log.
+    activity_path: Option<PathBuf>,
+    /// The settings' switch for the log. On while they cannot be read.
+    log_enabled: bool,
+    /// The client's name and version, from `initialize`.
+    client: (String, String),
 }
 
 impl Server {
@@ -90,9 +99,19 @@ impl Server {
             state: State::Off,
             tools: Vec::new(),
             initialized: false,
+            activity_path: None,
+            log_enabled: true,
+            client: Default::default(),
         };
         server.reload();
         server
+    }
+
+    /// Logs every tool call to the activity log at `path` while the
+    /// settings keep it on.
+    pub fn with_activity_log(mut self, path: PathBuf) -> Self {
+        self.activity_path = Some(path);
+        self
     }
 
     /// Reads the settings again if the file changed since the last read.
@@ -106,7 +125,9 @@ impl Server {
 
     fn reload(&mut self) -> bool {
         self.stamp = stamp(&self.settings_path);
-        self.state = match McpConfig::load_from(&self.settings_path) {
+        let loaded = McpConfig::load_from(&self.settings_path);
+        self.log_enabled = loaded.as_ref().map_or(true, |c| c.activity_log);
+        self.state = match loaded {
             Ok(config) if self.app.enabled(&config) => {
                 State::On(self.app.provider(&config, &self.options))
             }
@@ -158,7 +179,12 @@ impl Server {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.tools })),
-            "tools/call" => self.call(&params),
+            "tools/call" => {
+                let started = Instant::now();
+                let result = self.call(&params);
+                self.record(&params, &result, started.elapsed());
+                result
+            }
             other => Err((-32601, format!("method not found: {other}"))),
         };
         Some(match result {
@@ -167,7 +193,14 @@ impl Server {
         })
     }
 
-    fn initialize(&self, params: &Value) -> Value {
+    fn initialize(&mut self, params: &Value) -> Value {
+        let info = |key: &str| {
+            params["clientInfo"][key]
+                .as_str()
+                .map(activity::client_field)
+                .unwrap_or_default()
+        };
+        self.client = (info("name"), info("version"));
         let version = params
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -206,6 +239,54 @@ impl Server {
                  tools then appear here."
             ),
         }
+    }
+
+    /// Adds a tool call to the activity log: what was asked and how it went,
+    /// never what came back.
+    fn record(&self, params: &Value, result: &Result<Value, RpcError>, took: Duration) {
+        let Some(path) = self.activity_path.as_deref().filter(|_| self.log_enabled) else {
+            return;
+        };
+        let mut entry = Entry {
+            t: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+            app: self.app.id().to_string(),
+            tool: params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|n| activity::one_line(n, 80))
+                .unwrap_or_default(),
+            client: self.client.0.clone(),
+            client_version: self.client.1.clone(),
+            args: params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .map(activity::summarize_args)
+                .unwrap_or_default(),
+            ms: took.as_millis() as u64,
+            ..Entry::default()
+        };
+        if entry.tool.is_empty() {
+            entry.tool = "(no tool name)".to_string();
+        }
+        match result {
+            Ok(result) => {
+                let text = result["content"][0]["text"].as_str().unwrap_or("");
+                entry.ok = result["isError"] != true;
+                if entry.ok {
+                    entry.chars = text.chars().count() as u64;
+                    entry.count = activity::result_count(text);
+                } else {
+                    entry.error = activity::error_line(text);
+                }
+            }
+            Err((_, message)) => {
+                entry.ok = false;
+                entry.error = activity::error_line(message);
+            }
+        }
+        activity::append(path, &entry);
     }
 
     fn call(&self, params: &Value) -> Result<Value, RpcError> {
@@ -432,5 +513,134 @@ mod tests {
         );
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("could not be read"), "{text}");
+    }
+
+    fn logged(f: &Fixture) -> Vec<Value> {
+        std::fs::read_to_string(f.dir.join("state/activity.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("every line is JSON"))
+            .collect()
+    }
+
+    fn call_tool(server: &mut Server, name: &str, args: Value) -> Value {
+        request(
+            server,
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        )
+    }
+
+    /// A fixture whose server logs into its own scratch folder.
+    fn logging_fixture() -> Fixture {
+        let mut f = fixture();
+        let path = f.dir.join("state/activity.jsonl");
+        f.server.activity_path = Some(path);
+        f
+    }
+
+    #[test]
+    fn a_tool_call_logs_one_line_without_the_result() {
+        let mut f = logging_fixture();
+        request(
+            &mut f.server,
+            "initialize",
+            json!({"clientInfo": {"name": "Test Agent", "version": "1.2"}}),
+        );
+        request(&mut f.server, "tools/list", json!({}));
+        assert!(logged(&f).is_empty(), "only tool calls are logged");
+
+        let reply = call_tool(
+            &mut f.server,
+            "search_messages",
+            json!({"query": "line one\nline two", "limit": 3}),
+        );
+        let result_text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let lines = logged(&f);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line["app"], "mail");
+        assert_eq!(line["tool"], "search_messages");
+        assert_eq!(line["client"], "Test Agent");
+        assert_eq!(line["client_version"], "1.2");
+        assert_eq!(line["args"], "query=line one line two, limit=3");
+        assert_eq!(line["ok"], true);
+        assert_eq!(line["count"], 0);
+        assert_eq!(line["chars"], result_text.chars().count());
+        assert!(line["t"].as_i64().unwrap() > 1_700_000_000);
+        assert!(line["ms"].is_u64());
+        let raw = std::fs::read_to_string(f.dir.join("state/activity.jsonl")).unwrap();
+        assert!(
+            !raw.contains("limit_reached") && !raw.contains("\"messages\""),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn errors_and_the_off_state_are_logged() {
+        let mut f = logging_fixture();
+        call_tool(
+            &mut f.server,
+            "get_message",
+            json!({"row_id": "acc:INBOX:1"}),
+        );
+        call_tool(&mut f.server, "send_mail", json!({}));
+        request(&mut f.server, "tools/call", json!({"arguments": {}}));
+        let lines = logged(&f);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["ok"], false);
+        assert!(!lines[0]["error"].as_str().unwrap().is_empty());
+        assert_eq!(lines[0]["chars"], 0);
+        assert_eq!(lines[1]["error"], "unknown tool: send_mail");
+        assert_eq!(lines[2]["tool"], "(no tool name)");
+        assert_eq!(lines[2]["ok"], false);
+
+        let mut config = McpConfig::default();
+        config.mail.enabled = false;
+        config.save_to(&f.settings).unwrap();
+        assert!(f.server.refresh());
+        call_tool(&mut f.server, "list_accounts", json!({}));
+        let lines = logged(&f);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[3]["ok"], false);
+        assert!(lines[3]["error"].as_str().unwrap().contains("turned off"));
+
+        // Settings that cannot be read leave the log on.
+        std::fs::write(&f.settings, "[mail\n").unwrap();
+        f.server.refresh();
+        assert!(!f.server.is_on());
+        call_tool(&mut f.server, "list_accounts", json!({}));
+        assert_eq!(logged(&f).len(), 5);
+    }
+
+    #[test]
+    fn the_switch_stops_the_log_and_keeps_what_is_there() {
+        let mut f = logging_fixture();
+        call_tool(&mut f.server, "list_accounts", json!({}));
+        assert_eq!(logged(&f).len(), 1);
+
+        let mut config = McpConfig {
+            activity_log: false,
+            ..McpConfig::default()
+        };
+        config.save_to(&f.settings).unwrap();
+        f.server.refresh();
+        call_tool(&mut f.server, "list_accounts", json!({}));
+        call_tool(&mut f.server, "nonsense", json!({}));
+        assert_eq!(logged(&f).len(), 1, "nothing new, nothing deleted");
+
+        config.activity_log = true;
+        config.save_to(&f.settings).unwrap();
+        f.server.refresh();
+        call_tool(&mut f.server, "list_accounts", json!({}));
+        assert_eq!(logged(&f).len(), 2);
+    }
+
+    #[test]
+    fn a_server_without_a_log_path_writes_nothing() {
+        let mut f = fixture();
+        call_tool(&mut f.server, "list_accounts", json!({}));
+        assert!(logged(&f).is_empty());
+        assert!(!f.dir.join("state").exists());
     }
 }
