@@ -1,6 +1,6 @@
 use crate::document::{
-    DiskOutcome, DiskRead, DiskState, DocId, Document, cycle, neighbor_after_close, read_disk,
-    read_markdown_file,
+    DiskOutcome, DiskRead, DiskState, DocId, Document, SaveStatus, cycle, neighbor_after_close,
+    read_disk, read_markdown_file,
 };
 use crate::watcher::FsWatcher;
 use crate::workspace::{
@@ -8,13 +8,13 @@ use crate::workspace::{
 };
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, DRAG_TICK,
-    DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT,
-    MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit, StatusKind, TextBuffer,
-    ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent,
-    csd_edge_insets, fl_button, fl_button_with_icon, fl_chip, fl_icon, fl_icon_button,
-    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square, fl_tooltip,
-    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay, menu_first_selectable,
-    menu_step,
+    DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome,
+    MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit,
+    StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key,
+    clamp_zoom_percent, csd_edge_insets, fl_button, fl_button_with_icon, fl_chip, fl_icon,
+    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_square_button,
+    fl_status_square, fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
+    menu_first_selectable, menu_step,
 };
 use futures::StreamExt;
 use gpui::{
@@ -35,11 +35,59 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod links;
 mod session;
 
 pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 440.0);
+/// Height of a row in the sidebar's open-documents list: tall enough for a
+/// finger on its close button.
+const OPEN_DOC_ROW_HEIGHT: f32 = 32.0;
 /// The current local time as Hugo writes it: RFC 3339 to the second with the
 /// UTC offset, e.g. `2026-12-02T09:30:00-05:00`.
+/// The theme choice after `pref` when the title-bar button is pressed.
+fn next_theme_preference(pref: ThemePreference) -> ThemePreference {
+    match pref {
+        ThemePreference::System => ThemePreference::Light,
+        ThemePreference::Light => ThemePreference::Dark,
+        ThemePreference::Dark => ThemePreference::System,
+    }
+}
+
+/// "System (Dark)" or "Light": the theme choice, with what System is now.
+fn theme_label(pref: ThemePreference, mode: ThemeMode) -> String {
+    match pref {
+        ThemePreference::System => format!("System ({})", mode.label()),
+        _ => pref.label().to_string(),
+    }
+}
+
+/// A small monitor outline: the title-bar glyph for following the system theme.
+fn system_theme_glyph(theme: &FilamentTheme) -> AnyElement {
+    let size = theme.sf(ICON_SIZE);
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(1.0))
+        .child(
+            div()
+                .w(px(size * 0.9))
+                .h(px(size * 0.62))
+                .border_1()
+                .border_color(theme.mute),
+        )
+        .child(div().w(px(size * 0.4)).h(px(1.5)).bg(theme.mute))
+        .into_any_element()
+}
+
+fn theme_notice(pref: ThemePreference, mode: ThemeMode) -> String {
+    format!("Theme: {}", theme_label(pref, mode))
+}
+
 fn hugo_now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -91,6 +139,7 @@ enum PaletteAction {
     ToggleFind,
     ToggleReplace,
     ToggleTheme,
+    SetTheme(ThemePreference),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -107,6 +156,7 @@ enum PaletteAction {
     Checklist,
     Quote,
     ToggleTask,
+    OpenLink,
     ToggleSpellCheck,
     SpellingSuggestions,
     NextMisspelling,
@@ -201,9 +251,24 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::ToggleFocusMode,
     },
     PaletteEntry {
-        label: "Toggle Dark / Light theme",
+        label: "Cycle theme (System, Light, Dark)",
         shortcut: "Ctrl+Shift+T",
         action: PaletteAction::ToggleTheme,
+    },
+    PaletteEntry {
+        label: "Theme: follow the system",
+        shortcut: "",
+        action: PaletteAction::SetTheme(ThemePreference::System),
+    },
+    PaletteEntry {
+        label: "Theme: Light",
+        shortcut: "",
+        action: PaletteAction::SetTheme(ThemePreference::Light),
+    },
+    PaletteEntry {
+        label: "Theme: Dark",
+        shortcut: "",
+        action: PaletteAction::SetTheme(ThemePreference::Dark),
     },
     PaletteEntry {
         label: "Increase text size",
@@ -284,6 +349,11 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Toggle task checkbox",
         shortcut: "Ctrl+Enter",
         action: PaletteAction::ToggleTask,
+    },
+    PaletteEntry {
+        label: "Open link at caret",
+        shortcut: "Ctrl+Enter",
+        action: PaletteAction::OpenLink,
     },
     PaletteEntry {
         label: "Toggle spell check",
@@ -373,6 +443,10 @@ enum MenuAction {
     Paste,
     Delete,
     SelectAll,
+    /// Open the link with this target.
+    OpenLink(String),
+    /// Copy the target of the link.
+    CopyLink(String),
 }
 
 impl ContextMenu {
@@ -396,6 +470,28 @@ impl ContextMenu {
         if !self.items.is_empty() {
             self.push(MenuItem::separator(), None);
         }
+    }
+
+    /// "Open link" and "Copy link" for a link with `target`, first in the
+    /// menu.
+    fn with_link(mut self, target: &str) -> Self {
+        let mut head = ContextMenu::new(self.doc, self.at);
+        head.push(
+            MenuItem::new("Open link"),
+            Some(MenuAction::OpenLink(target.to_string())),
+        );
+        head.push(
+            MenuItem::new("Copy link"),
+            Some(MenuAction::CopyLink(target.to_string())),
+        );
+        head.items.append(&mut self.items);
+        head.actions.append(&mut self.actions);
+        if head.items.len() > 2 {
+            head.items.insert(2, MenuItem::separator());
+            head.actions.insert(2, None);
+        }
+        head.word = self.word.take();
+        head
     }
 
     /// Rows for a misspelled word: each suggestion (or a disabled "No
@@ -515,6 +611,13 @@ pub struct EditApp {
     config: EditorConfig,
     theme_pref: ThemePreference,
     theme_mode: ThemeMode,
+    /// What the desktop's light/dark setting says now; `theme_pref` System
+    /// follows it.
+    system_appearance: WindowAppearance,
+    /// The title last given to the window, to set it only when it changes.
+    window_title: String,
+    /// Whether Ctrl is held over a link, which shows the pointing hand.
+    link_cursor: bool,
     zoom_percent: u16,
 
     /// The document in the editor. Other open documents wait in
@@ -628,6 +731,9 @@ impl EditApp {
             config,
             theme_pref,
             theme_mode,
+            system_appearance: WindowAppearance::Dark,
+            window_title: String::new(),
+            link_cursor: false,
             zoom_percent,
             doc_order: vec![first_doc.id],
             doc: first_doc,
@@ -680,12 +786,14 @@ impl EditApp {
     }
 
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_pref.resolve(window.appearance());
+        self.system_appearance = window.appearance();
+        self.theme_mode = self.theme_pref.resolve(self.system_appearance);
         self.sync_field_theme(cx);
         window.focus(&self.focus_handle);
         cx.observe_window_appearance(window, |this, window, cx| {
+            this.system_appearance = window.appearance();
             if this.theme_pref == ThemePreference::System {
-                this.theme_mode = this.theme_pref.resolve(window.appearance());
+                this.theme_mode = this.theme_pref.resolve(this.system_appearance);
                 this.sync_field_theme(cx);
                 cx.notify();
             }
@@ -1973,15 +2081,17 @@ impl EditApp {
         .detach();
     }
 
+    /// Steps System, Light, Dark, and back to System.
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.toggle();
-        self.theme_pref = match self.theme_mode {
-            ThemeMode::Dark => ThemePreference::Dark,
-            ThemeMode::Light => ThemePreference::Light,
-        };
+        self.set_theme_preference(next_theme_preference(self.theme_pref), cx);
+    }
+
+    fn set_theme_preference(&mut self, pref: ThemePreference, cx: &mut Context<Self>) {
+        self.theme_pref = pref;
+        self.theme_mode = pref.resolve(self.system_appearance);
         self.sync_field_theme(cx);
         self.persist_config();
-        self.set_notice(format!("Theme: {}", self.theme_mode.label()), cx);
+        self.set_notice(theme_notice(pref, self.theme_mode), cx);
     }
 
     fn adjust_zoom(&mut self, delta: i16, cx: &mut Context<Self>) {
@@ -2121,6 +2231,11 @@ impl EditApp {
         let Some(action) = menu.action(idx).filter(|_| menu.doc == self.doc.id) else {
             return;
         };
+        match &action {
+            MenuAction::OpenLink(target) => return self.open_link(target, cx),
+            MenuAction::CopyLink(target) => return self.copy_link(target, cx),
+            _ => {}
+        }
         let buffer = &mut self.doc.editor.buffer;
         let edited = match action {
             MenuAction::ReplaceWord(replacement) => {
@@ -2168,6 +2283,7 @@ impl EditApp {
                 self.set_notice(notice, cx);
                 return;
             }
+            MenuAction::OpenLink(_) | MenuAction::CopyLink(_) => return,
             MenuAction::Undo => buffer.undo(),
             MenuAction::Redo => buffer.redo(),
             MenuAction::Cut => buffer.cut_selection(false, cx),
@@ -2207,9 +2323,12 @@ impl EditApp {
         if !editor.is_on_selection(event.position) {
             editor.buffer.place_cursor(idx, false);
         }
-        let menu = self
+        let mut menu = self
             .spelling_menu(idx)
             .unwrap_or_else(|| ContextMenu::new(self.doc.id, idx));
+        if let Some(link) = self.link_at_point(event.position) {
+            menu = menu.with_link(&link.target);
+        }
         self.context_menu = Some(menu.with_editing(&self.doc.editor.buffer));
         cx.notify();
     }
@@ -2347,6 +2466,7 @@ impl EditApp {
             PaletteAction::ToggleFind => self.open_find(false, cx),
             PaletteAction::ToggleReplace => self.open_find(true, cx),
             PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::SetTheme(pref) => self.set_theme_preference(pref, cx),
             PaletteAction::ZoomIn => self.adjust_zoom(ZOOM_STEP_PERCENT as i16, cx),
             PaletteAction::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             PaletteAction::ZoomReset => self.reset_zoom(cx),
@@ -2366,6 +2486,11 @@ impl EditApp {
             PaletteAction::SpellingSuggestions => self.spelling_suggestions_at_caret(cx),
             PaletteAction::NextMisspelling => self.jump_to_misspelling(true, cx),
             PaletteAction::PreviousMisspelling => self.jump_to_misspelling(false, cx),
+            PaletteAction::OpenLink => {
+                if !self.open_link_at_caret(cx) {
+                    self.set_notice("No link at the caret", cx);
+                }
+            }
             PaletteAction::ToggleTask => {
                 if self.doc.editor.toggle_task_at_cursor() {
                     self.after_editor_edit(cx);
@@ -2655,7 +2780,13 @@ impl EditApp {
                     return;
                 }
                 "enter" if self.active_input == ActiveInput::Editor => {
-                    self.run_palette_action(PaletteAction::ToggleTask, cx);
+                    // Toggles the task on the line; off a task, opens the link
+                    // under the caret.
+                    if self.doc.editor.toggle_task_at_cursor() {
+                        self.after_editor_edit(cx);
+                    } else {
+                        self.open_link_at_caret(cx);
+                    }
                     return;
                 }
                 "." if self.active_input == ActiveInput::Editor => {
@@ -2784,6 +2915,13 @@ impl EditApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Ctrl+click opens a link instead of placing the caret.
+        if event.modifiers.control
+            && event.click_count == 1
+            && self.ctrl_click_link(event.position, window, cx)
+        {
+            return;
+        }
         window.focus(&self.focus_handle);
         self.active_input = ActiveInput::Editor;
         self.doc.editor.press(event);
@@ -3074,6 +3212,7 @@ impl EditApp {
         let is_csd = matches!(window.window_decorations(), Decorations::Client { .. });
         let is_maximized = window.is_maximized();
         let dirty = self.is_dirty();
+        let status = self.doc.save_status();
 
         let title = self.doc.file_name();
         // The containing folder, since several open files may share a name.
@@ -3138,9 +3277,9 @@ impl EditApp {
                 fl_button_with_icon(
                     "btn-save",
                     Icon::Compose,
-                    if dirty { "Save" } else { "Saved" },
+                    status.button_label(),
                     None,
-                    if dirty {
+                    if status.needs_attention() {
                         ButtonVariant::Signal
                     } else {
                         ButtonVariant::Ghost
@@ -3234,19 +3373,29 @@ impl EditApp {
                 })),
             )
             .child(
-                fl_icon_button(
+                fl_square_button(
                     "btn-theme",
-                    if self.theme_mode == ThemeMode::Dark {
-                        Icon::Sun
-                    } else {
-                        Icon::Moon
+                    match self.theme_pref {
+                        ThemePreference::System => system_theme_glyph(theme),
+                        ThemePreference::Light => {
+                            fl_icon(Icon::Sun, theme.sf(ICON_SIZE), theme.mute)
+                        }
+                        ThemePreference::Dark => {
+                            fl_icon(Icon::Moon, theme.sf(ICON_SIZE), theme.mute)
+                        }
                     },
-                    "Toggle theme",
-                    Some("Ctrl+Shift+T".into()),
                     ButtonVariant::Ghost,
-                    None,
                     theme,
                 )
+                .tooltip(fl_tooltip(
+                    format!(
+                        "Theme: {}. Click for {}",
+                        theme_label(self.theme_pref, self.theme_mode),
+                        next_theme_preference(self.theme_pref).label()
+                    ),
+                    Some("Ctrl+Shift+T".into()),
+                    theme,
+                ))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
             )
             .child(
@@ -3491,23 +3640,26 @@ impl EditApp {
             .child(text.into())
     }
 
-    /// A small close (×) control that shows while its row is hovered.
+    /// A close (×) control for a sidebar row, `hit` pixels square. It is
+    /// drawn at `rest_opacity` (0 to show only while its row is hovered) and
+    /// fully while the row is hovered.
     fn row_close_button(
         id: impl Into<gpui::ElementId>,
         group: SharedString,
-        always_visible: bool,
+        hit: f32,
+        rest_opacity: f32,
         theme: &FilamentTheme,
     ) -> gpui::Stateful<Div> {
         div()
             .id(id)
-            .w(px(18.0))
-            .h(px(18.0))
+            .w(px(hit))
+            .h(px(hit))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(!always_visible, |d| d.opacity(0.0))
+            .opacity(rest_opacity)
             .group_hover(group, |s| s.opacity(1.0))
             .hover(|s| s.bg(theme.hover))
             .child(fl_icon(Icon::Close, 10.0, theme.mute))
@@ -3534,13 +3686,17 @@ impl EditApp {
                     .group(group.clone())
                     .w_full()
                     .pl(px(12.0))
-                    .pr(px(6.0))
-                    .py(px(3.0))
+                    .pr(px(2.0))
+                    .h(px(OPEN_DOC_ROW_HEIGHT))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(7.0))
                     .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| this.close_doc(id, cx)),
+                    )
                     .when(is_active, |d| {
                         d.bg(theme.selected).border_l_2().border_color(theme.sig)
                     })
@@ -3593,12 +3749,18 @@ impl EditApp {
                             }),
                     )
                     .child(
-                        Self::row_close_button(("open-doc-close", idx), group, is_active, theme)
-                            .tooltip(fl_tooltip("Close document", Some("Ctrl+W".into()), theme))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_doc(id, cx);
-                            })),
+                        Self::row_close_button(
+                            ("open-doc-close", idx),
+                            group,
+                            OPEN_DOC_ROW_HEIGHT,
+                            if is_active { 1.0 } else { 0.6 },
+                            theme,
+                        )
+                        .tooltip(fl_tooltip("Close document", Some("Ctrl+W".into()), theme))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_doc(id, cx);
+                        })),
                     ),
             );
         }
@@ -3678,7 +3840,8 @@ impl EditApp {
                             Self::row_close_button(
                                 ("folder-remove", root_idx),
                                 group,
-                                false,
+                                18.0,
+                                0.0,
                                 theme,
                             )
                             .tooltip(fl_tooltip("Remove folder from sidebar", None, theme))
@@ -4135,19 +4298,19 @@ impl EditApp {
             self.doc.editor.buffer.cursor(),
         );
         let st = self.doc.editor.stats;
-        let dirty = self.is_dirty();
+        let status = self.doc.save_status();
 
         let left_text = if let Some(msg) = self.active_notice() {
             msg.to_string()
-        } else if let Some(ref p) = self.doc.path {
-            match self.doc.disk {
-                DiskState::Deleted => format!("{} · deleted on disk", p.display()),
-                DiskState::Changed(_) => format!("{} · changed on disk", p.display()),
-                DiskState::NotCreated => format!("{} · new file", p.display()),
-                DiskState::InSync => p.display().to_string(),
-            }
         } else {
-            "Scratchpad · unsaved".to_string()
+            let place = match self.doc.path {
+                Some(ref p) => p.display().to_string(),
+                None => "Scratchpad".to_string(),
+            };
+            match status.phrase() {
+                Some(phrase) => format!("{place} · {phrase}"),
+                None => place,
+            }
         };
 
         let right_text = format!(
@@ -4188,10 +4351,10 @@ impl EditApp {
                     .gap(px(8.0))
                     .min_w_0()
                     .child(fl_status_square(
-                        if dirty {
-                            StatusKind::Warning
-                        } else {
-                            StatusKind::Active
+                        match status {
+                            SaveStatus::Saved => StatusKind::Active,
+                            SaveStatus::NotSaved => StatusKind::Idle,
+                            _ => StatusKind::Warning,
                         },
                         theme,
                     ))
@@ -4993,6 +5156,11 @@ impl EntityInputHandler for EditApp {
 impl Render for EditApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = FilamentTheme::from_mode(self.theme_mode).with_scale(self.zoom_scale());
+        let title = self.doc.window_title();
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
         let decorations = window.window_decorations();
         let is_csd = matches!(decorations, Decorations::Client { .. });
         let is_maximized = window.is_maximized();
@@ -5044,7 +5212,12 @@ impl Render for EditApp {
 
         let editor_scroll_body = div()
             .id("editor-scroll")
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.link_cursor {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_editor_mouse_down))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -5128,6 +5301,7 @@ impl Render for EditApp {
             .font_family(FONT_SANS)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 for path in paths.paths() {
                     if path.is_dir() {
@@ -5275,5 +5449,97 @@ mod tests {
         assert!(none.items[0].disabled);
         assert_eq!(none.action(0), None);
         assert_eq!(menu_first_selectable(&none.items), Some(2));
+    }
+
+    #[test]
+    fn link_rows_come_before_everything_else() {
+        let buf = TextBuffer::from_text("[a](b)");
+        let menu = ContextMenu::new(7, 0)
+            .with_spelling(0..3, "teh".into(), vec!["the".into()])
+            .with_link("b")
+            .with_editing(&buf);
+        assert_eq!(menu.items[0].label.as_ref(), "Open link");
+        assert_eq!(menu.action(0), Some(MenuAction::OpenLink("b".into())));
+        assert_eq!(menu.action(1), Some(MenuAction::CopyLink("b".into())));
+        assert!(menu.items[2].separator);
+        assert_eq!(menu.action(3), Some(MenuAction::ReplaceWord("the".into())));
+        assert_eq!(menu.word, Some((0..3, "teh".to_string())));
+
+        let plain = ContextMenu::new(7, 0).with_link("b").with_editing(&buf);
+        assert_eq!(plain.items[0].label.as_ref(), "Open link");
+        assert!(plain.items[2].separator);
+        assert!(!plain.items[3].separator);
+    }
+
+    #[test]
+    fn the_theme_button_steps_through_all_three_choices() {
+        let mut pref = ThemePreference::System;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            pref = next_theme_preference(pref);
+            seen.push(pref);
+        }
+        assert_eq!(
+            seen,
+            [
+                ThemePreference::Light,
+                ThemePreference::Dark,
+                ThemePreference::System
+            ]
+        );
+        assert_eq!(
+            theme_notice(ThemePreference::System, ThemeMode::Dark),
+            "Theme: System (Dark)"
+        );
+        assert_eq!(
+            theme_notice(ThemePreference::Light, ThemeMode::Light),
+            "Theme: Light"
+        );
+    }
+
+    #[test]
+    fn theme_choice_round_trips_through_the_config() {
+        let dir = std::env::temp_dir().join(format!("edit-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for pref in ThemePreference::ALL {
+            let mut config = EditorConfig::default();
+            config.theme = pref.as_config_str().to_string();
+            config.save_to(&path).unwrap();
+            let again = EditorConfig::load_from(&path);
+            assert_eq!(ThemePreference::from_config_str(&again.theme), pref);
+        }
+        // Values from older versions and hand edits still mean something.
+        for (old, want) in [
+            ("dark", ThemePreference::Dark),
+            ("Light", ThemePreference::Light),
+            ("system", ThemePreference::System),
+            ("auto", ThemePreference::System),
+            ("", ThemePreference::System),
+        ] {
+            assert_eq!(ThemePreference::from_config_str(old), want, "{old:?}");
+        }
+        // With no `theme` at all, the system's.
+        std::fs::write(&path, "zoom_percent = 110\n").unwrap();
+        let none = EditorConfig::load_from(&path);
+        assert_eq!(
+            ThemePreference::from_config_str(&none.theme),
+            ThemePreference::System
+        );
+        // A config that does not parse is left alone, whatever the theme.
+        std::fs::write(&path, "theme = \"dark\nzoom_percent =\n").unwrap();
+        let broken = EditorConfig::load_from(&path);
+        assert!(broken.load_error().is_some());
+        assert!(broken.save_to(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // The system choice follows the desktop; the others do not.
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemePreference::Dark.resolve(WindowAppearance::Light),
+            ThemeMode::Dark
+        );
     }
 }

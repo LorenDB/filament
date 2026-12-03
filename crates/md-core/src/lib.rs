@@ -5,6 +5,7 @@ pub mod find;
 pub mod frontmatter;
 pub mod html;
 pub mod hugo;
+pub mod links;
 pub mod recovery;
 pub mod session;
 pub mod spell;
@@ -25,6 +26,7 @@ pub use frontmatter::{
 };
 pub use html::{document_html, email_html};
 pub use hugo::{HugoSite, detect_hugo_site};
+pub use links::{Link, LinkTarget, anchor_offset, classify_target, file_uri, link_at};
 pub use spell::{SpellChecker, prose_words};
 pub use stats::{DocStats, compute_stats, find_matches, line_col_at};
 pub use syntax::{

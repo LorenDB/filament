@@ -21,6 +21,52 @@ pub enum DiskState {
     Changed(String),
 }
 
+/// What the person can say about a document's relation to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveStatus {
+    /// The file holds exactly what the editor does.
+    Saved,
+    /// There are edits the file does not have.
+    Unsaved,
+    /// There is no file yet (a new document, or a path not written to), and
+    /// nothing typed since.
+    NotSaved,
+    /// Someone else changed the file while this had unsaved edits.
+    ChangedOnDisk,
+    /// The file was removed or moved away.
+    DeletedOnDisk,
+}
+
+impl SaveStatus {
+    /// The title-bar button: its text says the state, or the action when
+    /// there is something to save.
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Saved => "Saved",
+            Self::Unsaved => "Save",
+            Self::NotSaved => "Not saved yet",
+            Self::ChangedOnDisk => "Changed on disk",
+            Self::DeletedOnDisk => "Deleted on disk",
+        }
+    }
+
+    /// A phrase for the status bar, after the file's path.
+    pub fn phrase(self) -> Option<&'static str> {
+        match self {
+            Self::Saved => None,
+            Self::Unsaved => Some("unsaved changes"),
+            Self::NotSaved => Some("not saved yet"),
+            Self::ChangedOnDisk => Some("changed on disk"),
+            Self::DeletedOnDisk => Some("deleted on disk"),
+        }
+    }
+
+    /// Whether to draw attention to it.
+    pub fn needs_attention(self) -> bool {
+        !matches!(self, Self::Saved | Self::NotSaved)
+    }
+}
+
 pub struct Document {
     pub id: DocId,
     pub path: Option<PathBuf>,
@@ -136,6 +182,31 @@ impl Document {
             None if self.untitled_index <= 1 => "Untitled.md".to_string(),
             None => format!("Untitled-{}.md", self.untitled_index),
         }
+    }
+
+    /// Where the document stands against its file, for the title bar and
+    /// status bar.
+    pub fn save_status(&self) -> SaveStatus {
+        match &self.disk {
+            DiskState::Changed(_) => SaveStatus::ChangedOnDisk,
+            DiskState::Deleted => SaveStatus::DeletedOnDisk,
+            DiskState::NotCreated | DiskState::InSync if self.is_dirty() => SaveStatus::Unsaved,
+            DiskState::NotCreated => SaveStatus::NotSaved,
+            DiskState::InSync if self.path.is_none() => SaveStatus::NotSaved,
+            DiskState::InSync => SaveStatus::Saved,
+        }
+    }
+
+    /// The window title: "name • — Filament Edit", with the dot while there
+    /// is something to save.
+    pub fn window_title(&self) -> String {
+        let name = match &self.path {
+            Some(_) => self.file_name(),
+            None if self.untitled_index <= 1 => "Untitled".to_string(),
+            None => format!("Untitled {}", self.untitled_index),
+        };
+        let marker = if self.needs_save() { " •" } else { "" };
+        format!("{name}{marker} — Filament Edit")
     }
 
     /// The file name with its folder ("hello/index.md"), for messages that
@@ -444,5 +515,68 @@ mod tests {
         assert_eq!(cycle(&order, 30, 1), Some(10));
         assert_eq!(cycle(&order, 10, -1), Some(30));
         assert_eq!(cycle(&[10], 10, 1), None);
+    }
+
+    #[test]
+    fn save_status_tells_the_truth() {
+        let mut d = doc("one\n");
+        assert_eq!(d.save_status(), SaveStatus::Saved);
+        type_text(&mut d, "two\n");
+        assert_eq!(d.save_status(), SaveStatus::Unsaved);
+        // Changed under unsaved edits.
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("other\n".into())),
+            DiskOutcome::Conflict
+        );
+        assert_eq!(d.save_status(), SaveStatus::ChangedOnDisk);
+        assert!(d.save_status().needs_attention());
+
+        let mut gone = doc("one\n");
+        gone.apply_disk_read(DiskRead::Missing);
+        assert_eq!(gone.save_status(), SaveStatus::DeletedOnDisk);
+
+        // Nothing is on disk for a new document, typed in or not.
+        let mut new = Document::untitled(2, 1, "");
+        assert_eq!(new.save_status(), SaveStatus::NotSaved);
+        assert!(!new.save_status().needs_attention());
+        type_text(&mut new, "hello");
+        assert_eq!(new.save_status(), SaveStatus::Unsaved);
+        let sample = Document::untitled(3, 2, "# Sample\n");
+        assert_eq!(sample.save_status(), SaveStatus::NotSaved);
+        let mut fresh = Document::not_created(4, PathBuf::from("/notes/new.md"));
+        assert_eq!(fresh.save_status(), SaveStatus::NotSaved);
+        type_text(&mut fresh, "x");
+        assert_eq!(fresh.save_status(), SaveStatus::Unsaved);
+
+        // Recovered text is unsaved; so is a reload that was undone.
+        let rec = Document::recovered(
+            5,
+            Some(PathBuf::from("/notes/r.md")),
+            0,
+            "new text".into(),
+            "old".into(),
+            false,
+            Some(DiskRead::Text("old".into())),
+        );
+        assert_eq!(rec.save_status(), SaveStatus::Unsaved);
+    }
+
+    #[test]
+    fn window_title_names_the_file() {
+        let mut d = doc("one\n");
+        assert_eq!(d.window_title(), "a.md — Filament Edit");
+        type_text(&mut d, "two");
+        assert_eq!(d.window_title(), "a.md • — Filament Edit");
+        assert_eq!(
+            Document::untitled(2, 1, "").window_title(),
+            "Untitled — Filament Edit"
+        );
+        assert_eq!(
+            Document::untitled(2, 3, "").window_title(),
+            "Untitled 3 — Filament Edit"
+        );
+        let mut gone = doc("x");
+        gone.apply_disk_read(DiskRead::Missing);
+        assert_eq!(gone.window_title(), "a.md • — Filament Edit");
     }
 }
