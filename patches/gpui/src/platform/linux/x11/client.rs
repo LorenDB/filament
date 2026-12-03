@@ -801,10 +801,11 @@ impl X11Client {
         self.0.borrow_mut().touch.dispatching = false;
     }
 
-    /// Filament patch: wakes up when the current touch would become a long press.
-    fn schedule_long_press(&self) {
+    /// Filament patch: wakes up when the current touch, held in place, should
+    /// show what it presses and then become a long press.
+    fn schedule_touch_timer(&self) {
         let state = self.0.borrow();
-        let Some(deadline) = state.touch.gestures.long_press_deadline() else {
+        let Some(deadline) = state.touch.gestures.next_deadline() else {
             return;
         };
         let generation = state.touch.generation;
@@ -816,20 +817,28 @@ impl X11Client {
                     return TimeoutAction::Drop;
                 }
                 let now = Instant::now();
-                match state.touch.gestures.long_press_deadline() {
+                match state.touch.gestures.next_deadline() {
                     None => return TimeoutAction::Drop,
                     Some(deadline) if now < deadline => {
                         return TimeoutAction::ToInstant(deadline);
                     }
                     Some(_) => {}
                 }
-                let inputs = state.touch.gestures.long_press(now);
+                let inputs = state.touch.gestures.on_timer(now);
                 let window = state.touch.window;
                 drop(state);
                 if let Some(window) = window.and_then(|window| client.get_window(window)) {
                     client.dispatch_touch(&window, inputs);
                 }
-                TimeoutAction::Drop
+                // Press feedback is followed by the long press.
+                let state = client.0.borrow();
+                if state.touch.generation != generation {
+                    return TimeoutAction::Drop;
+                }
+                match state.touch.gestures.next_deadline() {
+                    Some(deadline) => TimeoutAction::ToInstant(deadline),
+                    None => TimeoutAction::Drop,
+                }
             })
             .ok();
     }
@@ -1382,7 +1391,7 @@ impl X11Client {
                     state.touch.window = Some(event.event);
                     state.touch.generation += 1;
                     drop(state);
-                    self.schedule_long_press();
+                    self.schedule_touch_timer();
                 }
             }
             Event::XinputTouchUpdate(event) => {

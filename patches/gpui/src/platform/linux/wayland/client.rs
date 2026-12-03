@@ -442,11 +442,12 @@ impl WaylandClientStatePtr {
         client.borrow_mut().touch.dispatching = false;
     }
 
-    /// Filament patch: wakes up when the current touch would become a long press.
-    fn schedule_long_press(&self) {
+    /// Filament patch: wakes up when the current touch, held in place, should
+    /// show what it presses and then become a long press.
+    fn schedule_touch_timer(&self) {
         let client = self.get_client();
         let state = client.borrow();
-        let Some(deadline) = state.touch.gestures.long_press_deadline() else {
+        let Some(deadline) = state.touch.gestures.next_deadline() else {
             return;
         };
         let generation = state.touch.generation;
@@ -459,20 +460,28 @@ impl WaylandClientStatePtr {
                     return TimeoutAction::Drop;
                 }
                 let now = Instant::now();
-                match state.touch.gestures.long_press_deadline() {
+                match state.touch.gestures.next_deadline() {
                     None => return TimeoutAction::Drop,
                     Some(deadline) if now < deadline => {
                         return TimeoutAction::ToInstant(deadline);
                     }
                     Some(_) => {}
                 }
-                let inputs = state.touch.gestures.long_press(now);
+                let inputs = state.touch.gestures.on_timer(now);
                 let window = state.touch.window.clone();
                 drop(state);
                 if let Some(window) = window {
                     this.dispatch_touch(&window, inputs);
                 }
-                TimeoutAction::Drop
+                // Press feedback is followed by the long press.
+                let state = client.borrow();
+                if state.touch.generation != generation {
+                    return TimeoutAction::Drop;
+                }
+                match state.touch.gestures.next_deadline() {
+                    Some(deadline) => TimeoutAction::ToInstant(deadline),
+                    None => TimeoutAction::Drop,
+                }
             })
             .ok();
     }
@@ -2064,7 +2073,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 state.touch.window = Some(window);
                 state.touch.generation += 1;
                 drop(state);
-                this.schedule_long_press();
+                this.schedule_touch_timer();
             }
             wl_touch::Event::Motion { time, id, x, y } => {
                 let Some(window) = state.touch.window.clone() else {

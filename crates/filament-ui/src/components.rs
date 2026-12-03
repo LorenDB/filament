@@ -211,6 +211,24 @@ fn button_variant_colors(
     }
 }
 
+/// Fill of a button of `variant` while it is pressed: a step past its hover fill.
+fn button_pressed_bg(variant: ButtonVariant, theme: &FilamentTheme) -> Hsla {
+    match variant {
+        ButtonVariant::Secondary | ButtonVariant::Ghost => theme.pressed,
+        ButtonVariant::Primary => theme.ink.opacity(0.74),
+        ButtonVariant::Signal => theme.sig.opacity(0.78),
+        ButtonVariant::Danger => theme.danger_fill.opacity(0.78),
+    }
+}
+
+/// A pressed fill for a custom hover fill: the same colour, a step stronger.
+fn pressed_from_hover(hover: Hsla) -> Hsla {
+    Hsla {
+        a: (hover.a * 1.8).min(1.0),
+        ..hover
+    }
+}
+
 /// Widest a tooltip's text runs before it wraps.
 const TOOLTIP_MAX_W: f32 = 420.0;
 
@@ -375,6 +393,10 @@ pub fn fl_icon_button_untipped_hover(
     let rest = rest_color.unwrap_or(fg);
     let h_bg = hover_bg.unwrap_or(default_hover_bg);
     let h_border = hover_border.unwrap_or(default_hover_border);
+    let pressed_bg = match hover_bg {
+        Some(custom) => pressed_from_hover(custom),
+        None => button_pressed_bg(variant, theme),
+    };
     let icon_sz = theme.sf(ICON_SIZE);
 
     div()
@@ -384,14 +406,15 @@ pub fn fl_icon_button_untipped_hover(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .w(theme.sp(32.0))
-        .h(theme.sp(32.0))
+        .w(theme.target(32.0))
+        .h(theme.target(32.0))
         .bg(bg)
         .text_color(rest)
         .border_1()
         .border_color(border)
         .cursor_pointer()
         .hover(move |s| s.bg(h_bg).border_color(h_border))
+        .active(move |s| s.bg(pressed_bg))
         .child(
             canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -415,8 +438,8 @@ pub fn fl_icon_button_untipped_hover(
         )
 }
 
-/// 32px square button around any glyph (an icon, or a spinner while busy), without
-/// a tooltip.
+/// 32px square button (a touch target in a touch layout) around any glyph (an
+/// icon, or a spinner while busy), without a tooltip.
 pub fn fl_square_button(
     id: impl Into<gpui::ElementId>,
     glyph: impl IntoElement,
@@ -424,6 +447,7 @@ pub fn fl_square_button(
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
     let (bg, fg, border, hover_bg, hover_border) = button_variant_colors(variant, theme);
+    let pressed_bg = button_pressed_bg(variant, theme);
     div()
         .id(id)
         .flex()
@@ -431,14 +455,15 @@ pub fn fl_square_button(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .w(theme.sp(32.0))
-        .h(theme.sp(32.0))
+        .w(theme.target(32.0))
+        .h(theme.target(32.0))
         .bg(bg)
         .text_color(fg)
         .border_1()
         .border_color(border)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(pressed_bg))
         .child(glyph)
 }
 
@@ -453,6 +478,7 @@ pub fn fl_button_with_leading(
     theme: &FilamentTheme,
 ) -> Stateful<Div> {
     let (bg, fg, border, hover_bg, hover_border) = button_variant_colors(variant, theme);
+    let pressed_bg = button_pressed_bg(variant, theme);
 
     let mut btn = div()
         .id(id)
@@ -461,7 +487,7 @@ pub fn fl_button_with_leading(
         .items_center()
         .justify_center()
         .gap(px(SPACE_8))
-        .h(theme.sp(32.0))
+        .h(theme.target(32.0))
         .px(px(SPACE_12))
         .bg(bg)
         .text_color(fg)
@@ -473,6 +499,7 @@ pub fn fl_button_with_leading(
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(pressed_bg))
         .children(leading)
         .child(label.into());
 
@@ -512,7 +539,15 @@ pub fn fl_notice(
     action: Option<AnyElement>,
     theme: &FilamentTheme,
 ) -> Div {
-    notice(kind, title.into(), detail.into(), action, false, theme)
+    notice(
+        kind,
+        title.into(),
+        detail.into(),
+        action,
+        None,
+        false,
+        theme,
+    )
 }
 
 /// `fl_notice` with its action under the text, for a space too narrow to put
@@ -524,7 +559,38 @@ pub fn fl_notice_stacked(
     action: AnyElement,
     theme: &FilamentTheme,
 ) -> Div {
-    notice(kind, title.into(), detail.into(), Some(action), true, theme)
+    notice(
+        kind,
+        title.into(),
+        detail.into(),
+        Some(action),
+        None,
+        true,
+        theme,
+    )
+}
+
+/// `fl_notice` (`stacked`: `fl_notice_stacked`) with a dismiss button that stays
+/// at the end of the title's row however narrow the notice gets, instead of
+/// wrapping with the actions. An empty `detail` leaves the notice one line tall.
+pub fn fl_notice_dismissible(
+    kind: NoticeKind,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    dismiss: AnyElement,
+    stacked: bool,
+    theme: &FilamentTheme,
+) -> Div {
+    notice(
+        kind,
+        title.into(),
+        detail.into(),
+        action,
+        Some(dismiss),
+        stacked,
+        theme,
+    )
 }
 
 fn notice(
@@ -532,6 +598,7 @@ fn notice(
     title: SharedString,
     detail: SharedString,
     action: Option<AnyElement>,
+    dismiss: Option<AnyElement>,
     stacked: bool,
     theme: &FilamentTheme,
 ) -> Div {
@@ -565,34 +632,64 @@ fn notice(
         .items_center()
         .gap(px(SPACE_12))
         .min_w_0();
-    row = row.child(
-        if stacked {
-            text.w_full()
-        } else {
-            text.flex_1()
-        }
-        .child(div().w(px(MARK)).h(px(MARK)).bg(mark_color).flex_shrink_0())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_4))
-                .min_w_0()
-                .child(
-                    div()
-                        .text_color(theme.ink)
-                        .text_size(theme.sz(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(
+    let text = if stacked {
+        text.w_full()
+    } else {
+        text.flex_1()
+    }
+    .child(div().w(px(MARK)).h(px(MARK)).bg(mark_color).flex_shrink_0())
+    .child(
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_4))
+            .min_w_0()
+            .child(
+                div()
+                    .text_color(theme.ink)
+                    .text_size(theme.sz(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .when(!detail.is_empty(), |col| {
+                col.child(
                     div()
                         .text_color(theme.mute)
                         .text_size(theme.sz(13.0))
                         .child(detail),
+                )
+            }),
+    );
+    row = match (stacked, dismiss) {
+        // Stacked, the dismiss button shares the title's row, tucked into the
+        // corner padding, and the text wraps before it.
+        (true, Some(dismiss)) => row.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(SPACE_4))
+                .child(text.flex_1())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .mt(px(-SPACE_8))
+                        .mr(px(-SPACE_8))
+                        .child(dismiss),
                 ),
         ),
-    );
+        (false, Some(dismiss)) => {
+            let row = row.child(text);
+            let row = match action {
+                Some(el) => row.child(el),
+                None => row,
+            };
+            return row.child(div().flex_shrink_0().child(dismiss));
+        }
+        (_, None) => row.child(text),
+    };
 
     if let Some(el) = action {
         row = row.child(el);

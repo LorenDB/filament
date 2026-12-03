@@ -13,9 +13,12 @@
 //!   [`TouchGestures::hand_off`]).
 //! - Long press: a right click, which opens context menus.
 //!
-//! Touches leave no hover highlight behind: each gesture's events end by
-//! moving GPUI's idea of the pointer offscreen. Only the first finger down is
-//! followed; other fingers are ignored until it lifts.
+//! A finger that rests on the screen for a moment (`PRESS_FEEDBACK`) without
+//! moving brings the pointer to it, so whatever it presses shows its hover style
+//! as press feedback until the touch ends; a drag that starts at once never
+//! lights anything up. Touches leave no hover highlight behind: each gesture's
+//! events end by moving GPUI's idea of the pointer offscreen. Only the first
+//! finger down is followed; other fingers are ignored until it lifts.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -30,6 +33,10 @@ const OFFSCREEN: Point<Pixels> = point(px(-1_000_000.0), px(-1_000_000.0));
 /// How far a finger may wander and still tap or long-press.
 const TOUCH_SLOP: f32 = 10.0;
 const LONG_PRESS: Duration = Duration::from_millis(450);
+/// How long a finger rests, without moving past the slop, before what is under it
+/// shows as pressed. Like Android's tap timeout, the wait keeps a drag from
+/// flashing the row it starts on.
+const PRESS_FEEDBACK: Duration = Duration::from_millis(80);
 /// The longest gap between one tap lifting and the next touching down for
 /// them to count as a double tap, and how far apart they may land.
 const MULTI_TAP_INTERVAL: Duration = Duration::from_millis(300);
@@ -64,6 +71,8 @@ struct Touch {
     /// How many taps in a row this touch makes if it is a tap.
     tap_count: usize,
     state: TouchState,
+    /// The pointer was brought under the finger as press feedback.
+    press_shown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +168,7 @@ impl TouchGestures {
             modifiers,
             tap_count,
             state: TouchState::Pressed,
+            press_shown: false,
         });
         self.samples.clear();
         self.record(time, position);
@@ -297,6 +307,52 @@ impl TouchGestures {
             TouchState::Pressed | TouchState::LongPressed => {}
         }
         push_clear_hover(&mut inputs, touch.modifiers);
+        inputs
+    }
+
+    /// When the current touch shows what it presses, if it stays put and has not
+    /// yet.
+    pub fn press_feedback_deadline(&self) -> Option<Instant> {
+        self.touch
+            .as_ref()
+            .filter(|touch| touch.state == TouchState::Pressed && !touch.press_shown)
+            .map(|touch| touch.down_at + PRESS_FEEDBACK)
+    }
+
+    /// Moves the pointer under a finger that has rested past its deadline, so the
+    /// element there shows its hover style until the gesture ends.
+    pub fn press_feedback(&mut self, now: Instant) -> Vec<PlatformInput> {
+        if self
+            .press_feedback_deadline()
+            .is_none_or(|deadline| now < deadline)
+        {
+            return Vec::new();
+        }
+        let Some(touch) = self.touch.as_mut() else {
+            return Vec::new();
+        };
+        touch.press_shown = true;
+        vec![PlatformInput::MouseMove(MouseMoveEvent {
+            position: touch.down_position,
+            pressed_button: None,
+            modifiers: touch.modifiers,
+        })]
+    }
+
+    /// When the backend should next call [`TouchGestures::on_timer`] for the
+    /// current touch: for its press feedback, then for its long press.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [self.press_feedback_deadline(), self.long_press_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Does what is due at `now` for a touch held in place: press feedback,
+    /// then the long press.
+    pub fn on_timer(&mut self, now: Instant) -> Vec<PlatformInput> {
+        let mut inputs = self.press_feedback(now);
+        inputs.extend(self.long_press(now));
         inputs
     }
 
@@ -672,6 +728,40 @@ mod tests {
         assert!(nothing(g.motion(1, at(90.0, 90.0), 600)));
         let up = g.up(1, 700, t0 + Duration::from_millis(700));
         assert!(clicks(&up).is_empty() && scrolls(&up).is_empty());
+    }
+
+    #[test]
+    fn a_resting_finger_shows_what_it_presses_and_a_quick_drag_does_not() {
+        let t0 = Instant::now();
+        let mut g = TouchGestures::new();
+        assert!(g.down(1, at(40.0, 50.0), 0, Modifiers::default(), t0));
+        assert_eq!(g.next_deadline(), Some(t0 + PRESS_FEEDBACK));
+        assert!(g.on_timer(t0 + PRESS_FEEDBACK / 2).is_empty());
+        let feedback = g.on_timer(t0 + PRESS_FEEDBACK);
+        assert!(matches!(
+            feedback.as_slice(),
+            [PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, .. })]
+                if *position == at(40.0, 50.0)
+        ));
+        // Once: the next wake-up is the long press.
+        assert_eq!(g.next_deadline(), Some(t0 + LONG_PRESS));
+        assert!(g.press_feedback(t0 + LONG_PRESS).is_empty());
+        // Lifting still clicks there and moves the pointer away.
+        let up = g.up(1, 120, t0 + Duration::from_millis(120));
+        assert_eq!(clicks(&up), vec![(MouseButton::Left, at(40.0, 50.0), 1)]);
+        assert!(ends_offscreen(&up));
+        assert_eq!(g.next_deadline(), None);
+
+        // A drag that starts before the deadline never shows a press.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(g.down(2, at(40.0, 50.0), 2000, Modifiers::default(), t1));
+        assert!(matches!(
+            g.motion(2, at(80.0, 50.0), 2030),
+            TouchMotion::DragStarted { .. }
+        ));
+        g.begin_pan();
+        assert_eq!(g.press_feedback_deadline(), None);
+        assert!(g.on_timer(t1 + LONG_PRESS).is_empty());
     }
 
     #[test]

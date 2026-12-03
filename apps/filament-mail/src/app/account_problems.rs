@@ -8,7 +8,7 @@
 //! covers it, and the app retries on its own.
 
 use super::*;
-use filament_ui::FONT_MONO;
+use filament_ui::{FONT_MONO, fl_notice_dismissible};
 use gpui::{Div, Stateful};
 use mail_core::account_problem::{self, AccountProblem, ProblemAction};
 
@@ -249,11 +249,14 @@ impl MailApp {
     }
 
     /// The banner under the top bar for the first account that needs the person.
+    /// In a short window (a phone on its side) it is one line, title and
+    /// buttons, with the explanation under Details.
     pub(super) fn render_account_problem_banner(
         &self,
         theme: &FilamentTheme,
         mobile: bool,
         viewport_w: f32,
+        viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // A phone's composer has the window to itself; the banner waits for the list.
@@ -338,10 +341,12 @@ impl MailApp {
                 cx.notify();
             })),
         ));
-        {
+        // The dismiss button stays at the end of the title's row, however the
+        // buttons wrap.
+        let dismiss = {
             let id = account_id.clone();
             let detail = problem.detail.clone();
-            let dismiss = fl_icon_button(
+            fl_icon_button(
                 "btn-problem-dismiss",
                 Icon::Close,
                 "Dismiss",
@@ -352,28 +357,36 @@ impl MailApp {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dismiss_account_problem(&id, detail.clone(), cx);
-            }));
-            actions = actions.child(if mobile {
-                dismiss.w(theme.sp(44.0)).h(theme.sp(44.0))
-            } else {
-                dismiss.w(theme.sp(28.0)).h(theme.sp(28.0))
-            });
-        }
+            }))
+            .into_any_element()
+        };
 
         let title = problem.title(label);
         let factor = theme.scale.clamp(0.9, 1.25);
-        let notice = if !mobile && viewport_w >= 900.0 * factor {
-            fl_notice(kind, title, explanation, Some(actions.into_any_element()), theme)
+        // A phone on its side has no height to spare: one line, the
+        // explanation under Details.
+        let short = viewport_h < panes::SHORT_LAYOUT_HEIGHT;
+        let (shown_explanation, stacked) = if short {
+            (String::new(), false)
         } else {
-            fl_notice_stacked(kind, title, explanation, actions.into_any_element(), theme)
+            (explanation.clone(), mobile || viewport_w < 900.0 * factor)
         };
+        let notice = fl_notice_dismissible(
+            kind,
+            title,
+            shown_explanation,
+            Some(actions.into_any_element()),
+            dismiss,
+            stacked,
+            theme,
+        );
 
         let mut col = div()
             .id("account-problem-banner")
             .w_full()
             .flex_shrink_0()
             .px(px(if mobile { 10.0 } else { 14.0 }))
-            .py(px(8.0))
+            .py(px(if short { 4.0 } else { 8.0 }))
             .bg(theme.bg)
             .border_b_1()
             .border_color(theme.line)
@@ -394,6 +407,14 @@ impl MailApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .when(short, |d| {
+                        d.child(
+                            div()
+                                .text_color(theme.ink)
+                                .text_size(theme.sz(13.0))
+                                .child(explanation.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .text_color(theme.mute)

@@ -187,6 +187,7 @@ pub fn fl_window_controls(
                 .justify_center()
                 .text_color(theme.mute)
                 .hover(|s| s.bg(theme.hover).text_color(theme.ink))
+                .active(|s| s.bg(theme.pressed))
                 .cursor_pointer()
                 .on_click(|_, window, _| window.minimize_window())
                 .child(div().w(px(10.0)).h(px(1.5)).bg(theme.mute)),
@@ -200,6 +201,7 @@ pub fn fl_window_controls(
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.pressed))
                 .cursor_pointer()
                 .on_click(|_, window, _| window.zoom_window())
                 .child(fl_window_maximize_glyph(is_maximized, theme.mute)),
@@ -213,6 +215,7 @@ pub fn fl_window_controls(
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(theme.danger_fill))
+                .active(|s| s.bg(theme.danger_fill.opacity(0.8)))
                 .cursor_pointer()
                 .on_click(on_close)
                 .child(fl_icon(Icon::Close, 13.0, theme.mute)),

@@ -433,7 +433,10 @@ impl MailApp {
                     .text_color(theme.ink)
                     .text_size(theme.sz(14.0))
                     .bg(if selected { theme.selected } else { gpui::transparent_black() })
-                    .when(!selected, |row| row.hover(|s| s.bg(theme.hover)))
+                    .when(!selected, |row| {
+                        row.hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.pressed))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.move_threads(ids.clone(), target.clone(), cx)
                     }))

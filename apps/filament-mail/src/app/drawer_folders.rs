@@ -74,7 +74,8 @@ impl MailApp {
                     ButtonVariant::Ghost,
                     theme,
                 )
-                .h(px(36.0))
+                .h(px(44.0))
+                .my(px(-4.0))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_mobile_drawer(false, cx);
                     this.open_new_folder_dialog(cx);
@@ -101,6 +102,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover_bg = theme.hover;
+        let pressed_bg = theme.pressed;
         let mb = &row.mailbox;
         let active = matches!(
             &self.folder_selection,
@@ -159,7 +161,10 @@ impl MailApp {
             .justify_between()
             .gap(px(8.0))
             .cursor_pointer()
-            .when(!active, |r| r.hover(move |s| s.bg(hover_bg)))
+            .when(!active, |r| {
+                r.hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(pressed_bg))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_mobile_drawer(false, cx);
                 this.selected_thread_id = None;

@@ -291,11 +291,33 @@ impl MailApp {
                 },
                 theme,
             ))
-            .child(div().flex_1().min_w_0().child(status.text));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(status.text)
+                    // A finger can't hover for the tooltip: the reason shows under it.
+                    .when_some(
+                        status
+                            .detail
+                            .clone()
+                            .filter(|_| theme.touch && status.retryable),
+                        |d, detail| {
+                            d.child(
+                                div()
+                                    .text_size(theme.sz(11.0))
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(detail),
+                            )
+                        },
+                    ),
+            );
         if status.retryable {
             row = row
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.pressed))
                 .when_some(status.detail, |row, detail| {
                     row.tooltip(fl_tooltip(detail, None, theme))
                 })

@@ -278,7 +278,7 @@ impl MailApp {
                             ButtonVariant::Signal,
                             theme,
                         )
-                        .h(px(40.0))
+                        .h(px(44.0))
                         .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx))),
                     )
                     .child(

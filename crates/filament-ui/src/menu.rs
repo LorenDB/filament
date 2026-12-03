@@ -1,9 +1,10 @@
 //! Filament `Menu`: a `surf` panel with a `line` edge holding 36px action rows (44px
-//! for touch, with [`fl_menu_with_row_height`]).
+//! for touch, with [`fl_menu_with_row_height`] or a touch theme).
 //!
 //! The highlighted row (pointer or keyboard) gets `surf2` plus a 1px `ink` inset, per the
-//! Menu spec. `danger` rows are `sig`, the only colour in the menu; `disabled` rows stay
-//! visible in `mute` but are inert; separators are 1px `line` rules.
+//! Menu spec, and a pressed row a step more. `danger` rows are `sig`, the only colour in
+//! the menu; `disabled` rows stay visible in `mute` but are inert; separators are 1px
+//! `line` rules. A touch theme ([`FilamentTheme::touch`]) leaves out keyboard shortcuts.
 //!
 //! The component is stateless: the owner keeps the item list and the highlighted index,
 //! feeds keyboard input through [`menu_step`] / [`menu_first_selectable`] /
@@ -125,7 +126,8 @@ pub fn fl_menu(
 }
 
 /// [`fl_menu`] with rows `row_height` tall (before zoom) instead of 36px: a touch
-/// layout uses [`MENU_TOUCH_ROW_HEIGHT`], so every row is a comfortable target.
+/// layout uses [`MENU_TOUCH_ROW_HEIGHT`], so every row is a comfortable target (a
+/// touch theme never has rows shorter than that).
 pub fn fl_menu_with_row_height(
     id: impl Into<ElementId>,
     items: &[MenuItem],
@@ -137,6 +139,11 @@ pub fn fl_menu_with_row_height(
 ) -> Stateful<Div> {
     let on_select = Rc::new(on_select);
     let on_highlight = Rc::new(on_highlight);
+    let row_height = if theme.touch {
+        row_height.max(MENU_TOUCH_ROW_HEIGHT)
+    } else {
+        row_height
+    };
 
     let mut panel = div()
         .id(id)
@@ -172,6 +179,11 @@ pub fn fl_menu_with_row_height(
             theme.ink
         };
 
+        let pressed_bg = if item.danger {
+            theme.danger.opacity(0.2)
+        } else {
+            theme.pressed
+        };
         let mut row = div()
             .id(("menu-item", idx))
             .h(theme.sp(row_height))
@@ -195,7 +207,8 @@ pub fn fl_menu_with_row_height(
             })
             .child(item.label.clone());
 
-        if let Some(kbd) = &item.kbd {
+        // Fingers have no keyboard to press them with.
+        if let Some(kbd) = item.kbd.as_ref().filter(|_| !theme.touch) {
             row = row.child(
                 div()
                     .px(px(6.0))
@@ -214,6 +227,7 @@ pub fn fl_menu_with_row_height(
             let highlight = on_highlight.clone();
             row = row
                 .cursor_pointer()
+                .active(move |s| s.bg(pressed_bg))
                 .on_hover(move |hovered, window, cx| {
                     if *hovered {
                         highlight(&Some(idx), window, cx);

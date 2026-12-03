@@ -57,6 +57,15 @@ Changes from upstream:
   clicks); a drag is pixel scrolling (`TouchPhase::Started`, `Moved`, then
   `Ended` on lift) with a fling that is advanced once per frame, before drawing
   (Wayland frame callback, X11 refresh timer); a 450 ms press is a right click.
+  A finger that rests 80 ms without moving past the slop brings the pointer
+  under it (a `MouseMove`), so the element it presses shows its hover style as
+  press feedback; the same timer that fires the long press fires this first, and
+  a drag that starts sooner never shows it. (GPUI's `.active()` style cannot do
+  this: a tap's mouse down and up are only sent together, on lift.) For the
+  same reason `src/elements/div.rs` listens for the mouse up that ends an
+  element's `.active()` state even while it is not pressed; upstream adds that
+  listener only in the frame after the mouse down, so a tap left the element
+  looking pressed until the next tap.
   After every gesture the pointer moves offscreen so no hover sticks. Only the
   first finger is followed. On Wayland a drag that starts on a
   `WindowControlArea::Drag` area is handed to the compositor (`xdg_toplevel.move`

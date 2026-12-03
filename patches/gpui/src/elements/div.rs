@@ -2319,14 +2319,19 @@ impl Interactivity {
                 .clicked_state
                 .get_or_insert_with(Default::default)
                 .clone();
-            if active_state.borrow().is_clicked() {
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture {
+            // Listen for the mouse up even while not pressed: a touchscreen's tap
+            // sends its mouse down and up together, with no frame between them to
+            // add this listener in, and the element would stay pressed.
+            window.on_mouse_event({
+                let active_state = active_state.clone();
+                move |_: &MouseUpEvent, phase, window, _cx| {
+                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
                         window.refresh();
                     }
-                });
-            } else {
+                }
+            });
+            if !active_state.borrow().is_clicked() {
                 let active_group_hitbox = self
                     .group_active_style
                     .as_ref()

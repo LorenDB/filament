@@ -37,6 +37,22 @@ enum BarAction {
     More,
 }
 
+/// How many of the phone selection bar's `actions` buttons (More last) fit in a
+/// bar `width` wide beside Cancel, "All" and the count `label`, which comes
+/// first: the others wait in More, the last ones first. More always stays.
+pub(super) fn phone_bar_buttons(width: f32, label: &str, actions: usize) -> usize {
+    // Padding, Cancel, the label's left pad, "All" and the gaps between them.
+    const FIXED: f32 = 8.0 + PHONE_BAR_BUTTON + 4.0 + 46.0 + 3.0 * 2.0;
+    // 14px semibold, a little generously, so the count is never cut.
+    let label_w = label.chars().count() as f32 * 8.2 + 4.0;
+    let room = (width - FIXED - label_w).max(0.0);
+    let fit = ((room + 2.0) / (PHONE_BAR_BUTTON + 2.0)).floor() as usize;
+    fit.clamp(1, actions.max(1))
+}
+
+/// Side of the phone selection bar's buttons: a fingertip.
+const PHONE_BAR_BUTTON: f32 = 44.0;
+
 /// Adds `id` to `ids`, or takes it out.
 pub(super) fn toggle_id(ids: &mut Vec<String>, id: &str) {
     if let Some(at) = ids.iter().position(|i| i == id) {
@@ -513,6 +529,10 @@ impl MailApp {
             .into_any_element()
     }
 
+    fn selection_count_text(&self) -> String {
+        format!("{} selected", self.multi_selected.len())
+    }
+
     fn selection_count_label(&self, theme: &FilamentTheme) -> Div {
         div()
             .flex_1()
@@ -523,7 +543,7 @@ impl MailApp {
             .text_color(theme.ink)
             .text_size(theme.sz(14.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(format!("{} selected", self.multi_selected.len()))
+            .child(self.selection_count_text())
     }
 
     /// The selection bar over the list, in place of the search box (desktop and
@@ -533,7 +553,7 @@ impl MailApp {
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let side = f32::from(theme.sp(30.0));
+        let side = f32::from(theme.target(32.0));
         let mut actions = div()
             .flex()
             .flex_row()
@@ -595,15 +615,17 @@ impl MailApp {
     }
 
     /// The phone top bar while choosing: Cancel, the count, Select all and the
-    /// actions. In a narrow bar, Flag and Move are left to More.
+    /// actions. The count comes first: actions that leave it no room are left to
+    /// More, Move and Flag first.
     pub(super) fn render_mobile_selection_bar(
         &self,
         theme: &FilamentTheme,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const SIDE: f32 = 40.0;
-        let roomy = width >= 470.0;
+        const SIDE: f32 = PHONE_BAR_BUTTON;
+        let all_actions = self.bar_actions();
+        let shown = phone_bar_buttons(width, &self.selection_count_text(), all_actions.len());
         let mut actions = div()
             .flex_shrink_0()
             .flex()
@@ -611,10 +633,8 @@ impl MailApp {
             .items_center()
             .gap(px(2.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for action in self.bar_actions() {
-            if !roomy && matches!(action, BarAction::Flag | BarAction::Move) {
-                continue;
-            }
+        let (more, rest) = all_actions.split_last().expect("the bar always has More");
+        for &action in rest.iter().take(shown - 1).chain([more]) {
             actions = actions.child(self.bar_button(action, SIDE, false, theme, cx));
         }
         div()
@@ -669,6 +689,28 @@ mod tests {
         assert_eq!(ids, ["b"]);
         toggle_id(&mut ids, "b");
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn the_phone_bar_keeps_room_for_the_count() {
+        // 400px less one window control: Archive, Delete and More.
+        assert_eq!(phone_bar_buttons(356.0, "2 selected", 6), 3);
+        assert_eq!(phone_bar_buttons(320.0, "2 selected", 6), 2);
+        // Wide enough for everything.
+        assert_eq!(phone_bar_buttons(600.0, "2 selected", 6), 6);
+        assert_eq!(phone_bar_buttons(600.0, "2 selected", 5), 5);
+        // However narrow, More stays.
+        assert_eq!(phone_bar_buttons(200.0, "1234 selected", 6), 1);
+        // What is shown always leaves the label its width.
+        for width in [320.0, 360.0, 400.0, 480.0] {
+            let label = "10 selected";
+            let n = phone_bar_buttons(width, label, 6) as f32;
+            let used = 8.0 + 44.0 + 4.0 + 46.0 + 6.0 + n * 46.0 - 2.0;
+            assert!(
+                width - used >= label.len() as f32 * 8.0 || n == 1.0,
+                "{width}"
+            );
+        }
     }
 
     #[test]

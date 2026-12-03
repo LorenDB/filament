@@ -489,8 +489,8 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .w(px(40.0))
-                    .h(px(40.0))
+                    .w(px(44.0))
+                    .h(px(44.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.close_selected_thread(cx))),
                 )
@@ -509,8 +509,8 @@ impl MailApp {
                                 None,
                                 theme,
                             )
-                            .w(px(40.0))
-                            .h(px(40.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.archive_selected(cx);
                                 this.close_selected_thread(cx);
@@ -528,8 +528,8 @@ impl MailApp {
                                 flagged.then_some(theme.warn),
                                 theme,
                             )
-                            .w(px(40.0))
-                            .h(px(40.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_selected(cx))),
                         )
                         .child(
@@ -544,8 +544,8 @@ impl MailApp {
                                 None,
                                 theme,
                             )
-                            .w(px(40.0))
-                            .h(px(40.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx)),
                             ),
@@ -561,8 +561,8 @@ impl MailApp {
                                 None,
                                 theme,
                             )
-                            .w(px(40.0))
-                            .h(px(40.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_selected(cx);
                                 if !is_trash {
@@ -579,8 +579,8 @@ impl MailApp {
                                     None,
                                     theme,
                                 )
-                                .w(px(40.0))
-                                .h(px(40.0))
+                                .w(px(44.0))
+                                .h(px(44.0))
                                 .when(more_open, |b| b.bg(theme.selected))
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                     let at = below_top_bar(window, ev.position().x);
@@ -615,8 +615,8 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .w(px(40.0))
-                    .h(px(40.0))
+                    .w(px(44.0))
+                    .h(px(44.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mobile_search_open = false;
@@ -717,8 +717,8 @@ impl MailApp {
                             None,
                             theme,
                         )
-                        .w(px(40.0))
-                        .h(px(40.0))
+                        .w(px(44.0))
+                        .h(px(44.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_mobile_drawer(true, cx);
@@ -779,8 +779,8 @@ impl MailApp {
                             None,
                             theme,
                         )
-                        .w(px(38.0))
-                        .h(px(38.0))
+                        .w(px(44.0))
+                        .h(px(44.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.mobile_search_open = true;
                             this.active_input = ActiveInput::Search;
@@ -789,8 +789,8 @@ impl MailApp {
                     )
                     .child(
                         fl_square_button("mobile-btn-sync", sync_leading, ButtonVariant::Ghost, theme)
-                            .w(px(38.0))
-                            .h(px(38.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx))),
                     )
                     .child(
@@ -801,8 +801,8 @@ impl MailApp {
                             None,
                             theme,
                         )
-                        .w(px(38.0))
-                        .h(px(38.0))
+                        .w(px(44.0))
+                        .h(px(44.0))
                         .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                     ),
             )
@@ -816,10 +816,9 @@ impl MailApp {
     ) -> AnyElement {
         let mut bar = div()
             .id("mobile-filter-bar")
-            .h(theme.sp(38.0))
+            .h(theme.target(38.0))
             .w_full()
             .px(px(8.0))
-            .py(px(4.0))
             .bg(theme.bg)
             .border_b_1()
             .border_color(theme.line.opacity(0.45))
@@ -829,29 +828,43 @@ impl MailApp {
 
         for mode in FilterMode::ALL {
             let active = self.filter_mode == mode;
+            let group = SharedString::from(format!("mobile-seg-{}", mode.label()));
             bar = bar.child(
                 div()
-                    .id(SharedString::from(format!("mobile-seg-{}", mode.label())))
+                    .id(group.clone())
+                    .group(group.clone())
                     .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .bg(if active {
-                        theme.surf2
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if active { theme.ink } else { theme.mute })
-                    .text_size(theme.sz(13.0))
-                    .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter_mode = mode;
                         this.ensure_valid_selection(cx);
                         cx.notify();
                     }))
-                    .child(mode.label()),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{group}-pill")))
+                            .w_full()
+                            .h(theme.sp(30.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if active {
+                                theme.surf2
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .when(!active, |pill| {
+                                pill.group_hover(group.clone(), |s| s.bg(theme.hover))
+                                    .group_active(group.clone(), |s| s.bg(theme.pressed))
+                            })
+                            .text_color(if active { theme.ink } else { theme.mute })
+                            .text_size(theme.sz(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(mode.label()),
+                    ),
             );
         }
 
@@ -897,8 +910,9 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .w(px(24.0))
-                    .h(px(24.0))
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .my(px(-10.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dismiss_error(ErrorScope::List, cx);
                         this.dismiss_error(ErrorScope::App, cx);
@@ -931,6 +945,7 @@ impl MailApp {
             .items_center()
             .gap(px(8.0))
             .cursor_pointer()
+            .active(|s| s.bg(theme.sig.opacity(0.78)))
             .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx)))
             .child(fl_icon(Icon::Compose, theme.sf(16.0), theme.on_sig))
             .child(
@@ -950,6 +965,7 @@ impl MailApp {
     ) -> AnyElement {
         let drawer_w = (viewport_w - 56.0).clamp(240.0, 308.0);
         let hover_bg = theme.hover;
+        let pressed_bg = theme.pressed;
 
         let mut folder_list = div().flex().flex_col();
         for role in self.rail_roles() {
@@ -975,7 +991,10 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
+                    .when(!active, |row| {
+                        row.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_mobile_drawer(false, cx);
                         this.selected_thread_id = None;
@@ -1033,7 +1052,10 @@ impl MailApp {
                 .items_center()
                 .gap(px(13.0))
                 .cursor_pointer()
-                .when(!all_active, |row| row.hover(move |s| s.bg(hover_bg)))
+                .when(!all_active, |row| {
+                    row.hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_mobile_drawer(false, cx);
                     this.selected_thread_id = None;
@@ -1102,7 +1124,10 @@ impl MailApp {
                     .justify_between()
                     .gap(px(8.0))
                     .cursor_pointer()
-                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
+                    .when(!active, |row| {
+                        row.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_mobile_drawer(false, cx);
                         this.selected_thread_id = None;
@@ -1225,7 +1250,8 @@ impl MailApp {
                             ButtonVariant::Ghost,
                             theme,
                         )
-                        .h(px(28.0))
+                        .h(px(44.0))
+                        .my(px(-8.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_mobile_drawer(false, cx);
                             this.open_add_account(cx);
@@ -1313,8 +1339,8 @@ impl MailApp {
                                     None,
                                     theme,
                                 )
-                                .w(px(36.0))
-                                .h(px(36.0))
+                                .w(px(44.0))
+                                .h(px(44.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_mobile_drawer(false, cx);
                                 })),

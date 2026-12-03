@@ -208,7 +208,7 @@ impl MailApp {
         };
         // On a phone: room for the field at 360px, and buttons a finger can hit.
         let phone = self.mobile_layout;
-        let button_h = theme.sp(if phone { 40.0 } else { 26.0 });
+        let button_h = theme.target(if phone { 44.0 } else { 32.0 });
         Some(
             div()
                 .id("find-bar")
@@ -271,7 +271,7 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .when(phone, |b| b.w(px(40.0)).h(px(40.0)))
+                    .when(phone, |b| b.w(px(44.0)).h(px(44.0)))
                     .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
                 )
                 .into_any_element(),

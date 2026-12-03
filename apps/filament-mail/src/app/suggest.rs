@@ -125,7 +125,8 @@ impl MailApp {
                 div()
                     .id(SharedString::from(format!("suggest-{input:?}-{i}")))
                     .px(px(12.0))
-                    .py(px(6.0))
+                    // A row a finger can pick on a phone.
+                    .py(px(if theme.touch { 13.0 } else { 6.0 }))
                     .flex()
                     .flex_row()
                     .items_baseline()

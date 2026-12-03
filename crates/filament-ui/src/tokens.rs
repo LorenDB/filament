@@ -11,6 +11,9 @@ pub const CONTROL_SM: f32 = 28.0;
 pub const CONTROL_MD: f32 = 36.0;
 pub const CONTROL_INPUT: f32 = 40.0;
 pub const CONTROL_LG: f32 = 44.0;
+/// The smallest a control is in a touch layout ([`FilamentTheme::touch`]): a
+/// fingertip's width. Its drawing may be smaller inside that box.
+pub const TOUCH_TARGET: f32 = CONTROL_LG;
 pub const MARK: f32 = 8.0;
 pub const BRACKET_LEN: f32 = 10.0;
 
@@ -104,6 +107,11 @@ impl ThemePreference {
 pub struct FilamentTheme {
     pub mode: ThemeMode,
     pub scale: f32,
+    /// A layout used with fingers (a phone, or any Android screen): controls sized
+    /// with [`FilamentTheme::target`] grow to [`TOUCH_TARGET`], and menus leave out
+    /// keyboard shortcuts. Off by default; an app turns it on with
+    /// [`FilamentTheme::with_touch`].
+    pub touch: bool,
     pub bg: Hsla,
     pub surf: Hsla,
     /// Soft elevated fill for chips, badges, active menus, and secondary surfaces.
@@ -113,6 +121,9 @@ pub struct FilamentTheme {
     /// Pointer-hover fill for rows, buttons and window controls: neutral and fainter
     /// than `selected`. `mute` and `ink` text stay at or above 4.5:1 on it.
     pub hover: Hsla,
+    /// Fill of a row, button or menu item while it is pressed: a step past
+    /// `hover`, still neutral, with text at or above 4.5:1 on it.
+    pub pressed: Hsla,
     pub selection_bg: Hsla,
     /// Resting edge of controls, panels, dialogs and structural dividers.
     pub line: Hsla,
@@ -150,6 +161,18 @@ impl FilamentTheme {
         self
     }
 
+    /// Turns the touch layout on or off (see [`FilamentTheme::touch`]).
+    pub fn with_touch(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
+    }
+
+    /// The scaled size of a control that is `size` px in a pointer layout: at
+    /// least [`TOUCH_TARGET`] in a touch layout, so a finger can hit it.
+    pub fn target(&self, size: f32) -> Pixels {
+        self.sp(touch_target(size, self.touch))
+    }
+
     pub fn sf(&self, size: f32) -> f32 {
         size * self.scale
     }
@@ -173,11 +196,13 @@ impl FilamentTheme {
         Self {
             mode: ThemeMode::Dark,
             scale: 1.0,
+            touch: false,
             bg: rgb(0x0a0a0b).into(),
             surf: rgb(0x111214).into(),
             surf2: rgb(0x1c1e22).into(),
             selected: rgba(0xff5b3728).into(),
             hover: rgba(0xffffff0b).into(),
+            pressed: rgba(0xffffff14).into(),
             selection_bg: rgba(0xff5b3744).into(),
             line: rgb(0x24262a).into(),
             line2: rgb(0x62666e).into(),
@@ -207,11 +232,13 @@ impl FilamentTheme {
         Self {
             mode: ThemeMode::Light,
             scale: 1.0,
+            touch: false,
             bg: rgb(0xf3f2ee).into(),
             surf: rgb(0xfbfaf7).into(),
             surf2: rgb(0xebe9e2).into(),
             selected: rgba(0xc232111a).into(),
             hover: rgba(0x1111110e).into(),
+            pressed: rgba(0x11111116).into(),
             selection_bg: rgba(0xc2321133).into(),
             line: rgb(0xd6d4cc).into(),
             line2: rgb(0x85827a).into(),
@@ -235,6 +262,12 @@ impl FilamentTheme {
             scrim: rgba(0x11111152).into(),
         }
     }
+}
+
+/// A control's size before zoom: `size`, or [`TOUCH_TARGET`] if that is larger
+/// and the layout is for touch.
+pub fn touch_target(size: f32, touch: bool) -> f32 {
+    if touch { size.max(TOUCH_TARGET) } else { size }
 }
 
 pub fn over(fg: Hsla, bg: Hsla) -> Hsla {
@@ -280,6 +313,8 @@ mod tests {
                 ("surf2", theme.surf2),
                 ("hover_on_bg", over(theme.hover, theme.bg)),
                 ("hover_on_surf", over(theme.hover, theme.surf)),
+                ("pressed_on_bg", over(theme.pressed, theme.bg)),
+                ("pressed_on_surf", over(theme.pressed, theme.surf)),
                 ("selected_on_bg", over(theme.selected, theme.bg)),
                 ("selected_on_surf", over(theme.selected, theme.surf)),
             ];
@@ -325,6 +360,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pressed_stands_out_above_hover() {
+        for theme in [FilamentTheme::dark(), FilamentTheme::light()] {
+            for ground in [theme.bg, theme.surf] {
+                let hover_fill = over(theme.hover, ground);
+                let pressed_fill = over(theme.pressed, ground);
+                assert!(
+                    contrast(pressed_fill, ground) > contrast(hover_fill, ground) * 1.04,
+                    "pressed should read as a step past hover in {:?}",
+                    theme.mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn touch_layouts_grow_small_controls_to_a_fingertip() {
+        assert_eq!(touch_target(32.0, false), 32.0);
+        assert_eq!(touch_target(22.0, false), 22.0);
+        assert_eq!(touch_target(32.0, true), TOUCH_TARGET);
+        assert_eq!(touch_target(56.0, true), 56.0);
+
+        let desk = FilamentTheme::dark().with_scale(1.25);
+        assert_eq!(desk.target(32.0), px(40.0));
+        let touch = desk.with_touch(true);
+        assert!(touch.touch);
+        assert_eq!(touch.target(32.0), px(55.0));
+        assert_eq!(
+            FilamentTheme::light().with_touch(true).target(24.0),
+            px(44.0)
+        );
+        // Off unless asked for, so other apps keep their sizes.
+        assert!(!FilamentTheme::from_mode(ThemeMode::Light).touch);
     }
 
     #[test]

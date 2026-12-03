@@ -656,6 +656,7 @@ impl MailApp {
             .when(choosable, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.pressed))
                     .child(fl_icon(Icon::ChevronDown, 14.0, theme.mute))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -752,13 +753,14 @@ impl MailApp {
         div()
             .id(id)
             .px(px(if self.mobile_layout { 10.0 } else { 8.0 }))
-            .h(theme.sp(if self.mobile_layout { 40.0 } else { 26.0 }))
+            .h(theme.target(32.0))
             .flex()
             .items_center()
             .text_color(theme.mute)
             .text_size(theme.sz(13.0))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover).text_color(theme.ink))
+            .active(|s| s.bg(theme.pressed))
             .tooltip(fl_tooltip(format!("Add {label} recipients"), None, theme))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -894,7 +896,7 @@ impl MailApp {
         div()
             .id(id)
             .px(px(10.0))
-            .h(theme.sp(if self.mobile_layout { 36.0 } else { 26.0 }))
+            .h(theme.target(32.0))
             .flex()
             .items_center()
             .text_size(theme.sz(12.5))
@@ -903,6 +905,7 @@ impl MailApp {
                 d.text_color(theme.mute)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover).text_color(theme.ink))
+                    .active(|s| s.bg(theme.pressed))
             })
             .tooltip(fl_tooltip(tip, None, theme))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -948,15 +951,15 @@ impl MailApp {
         };
         div()
             .id(SharedString::from(format!("fmt-{format:?}")))
-            .min_w(theme.sp(if self.mobile_layout { 40.0 } else { 30.0 }))
-            .h(theme.sp(if self.mobile_layout { 40.0 } else { 28.0 }))
+            .min_w(theme.target(32.0))
+            .h(theme.target(32.0))
             .px(px(6.0))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
-            .active(|s| s.bg(theme.selected))
+            .active(|s| s.bg(theme.pressed))
             .tooltip(fl_tooltip(
                 format.label(),
                 format.hint().map(SharedString::from),

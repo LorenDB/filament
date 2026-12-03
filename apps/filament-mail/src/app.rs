@@ -440,6 +440,8 @@ enum ErrorScope {
 struct PaneError {
     scope: ErrorScope,
     text: String,
+    /// Shown whole: a tap on a long message lifts its three-line clamp.
+    expanded: bool,
 }
 
 /// What clicking Undo does.
@@ -1551,6 +1553,7 @@ impl MailApp {
                 .map(|text| PaneError {
                     scope: ErrorScope::App,
                     text,
+                    expanded: false,
                 })
                 .into_iter()
                 .collect(),
@@ -5687,7 +5690,11 @@ impl MailApp {
             scope
         };
         self.errors.retain(|e| e.scope != scope);
-        self.errors.push(PaneError { scope, text });
+        self.errors.push(PaneError {
+            scope,
+            text,
+            expanded: false,
+        });
     }
 
     fn error_in(&self, scope: ErrorScope) -> Option<&str> {
@@ -5700,6 +5707,19 @@ impl MailApp {
     fn dismiss_error(&mut self, scope: ErrorScope, cx: &mut Context<Self>) {
         self.errors.retain(|e| e.scope != scope);
         cx.notify();
+    }
+
+    /// Shows all of a clamped error, or clamps it again: a finger can't hover
+    /// for the tooltip that holds the rest.
+    fn toggle_error_expanded(&mut self, scope: ErrorScope, cx: &mut Context<Self>) {
+        if let Some(error) = self.errors.iter_mut().find(|e| e.scope == scope) {
+            error.expanded = !error.expanded;
+            cx.notify();
+        }
+    }
+
+    fn error_expanded(&self, scope: ErrorScope) -> bool {
+        self.errors.iter().any(|e| e.scope == scope && e.expanded)
     }
 
     /// Sends a held server move; a flag change was already sent.
@@ -5842,6 +5862,7 @@ impl MailApp {
         if self.add_account_open && self.add_error.is_some() {
             return None;
         }
+        let expanded = self.error_expanded(ErrorScope::Dialog);
         Some(
             div()
                 .id("dialog-error")
@@ -5867,8 +5888,14 @@ impl MailApp {
                         .flex_row()
                         .items_start()
                         .gap(px(12.0))
-                        // Clamped to three lines; hovering shows all of it.
-                        .tooltip(fl_tooltip(text.clone(), None, theme))
+                        // Clamped to three lines; hovering shows all of it, and a
+                        // tap unclamps it.
+                        .when(!expanded, |d| {
+                            d.tooltip(fl_tooltip(text.clone(), None, theme))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_error_expanded(ErrorScope::Dialog, cx)
+                        }))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -5884,8 +5911,7 @@ impl MailApp {
                                 .text_color(theme.ink)
                                 .text_size(theme.sz(13.0))
                                 .line_height(theme.sz(18.0))
-                                .line_clamp(3)
-                                .text_ellipsis()
+                                .when(!expanded, |d| d.line_clamp(3).text_ellipsis())
                                 .child(text),
                         )
                         .child(
@@ -5896,7 +5922,7 @@ impl MailApp {
                                 ButtonVariant::Ghost,
                                 theme,
                             )
-                            .h(px(26.0))
+                            .h(theme.target(32.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dismiss_error(ErrorScope::Dialog, cx)
                             })),
@@ -5914,6 +5940,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let text = self.error_in(scope)?.to_string();
+        let expanded = self.error_expanded(scope);
         let id = format!("error-banner-{scope:?}");
         Some(
             div()
@@ -5929,8 +5956,12 @@ impl MailApp {
                 .flex_row()
                 .items_start()
                 .gap(px(10.0))
-                // Clamped to three lines; hovering shows all of it.
-                .tooltip(fl_tooltip(text.clone(), None, theme))
+                // Clamped to three lines; hovering shows all of it, and a tap
+                // unclamps it.
+                .when(!expanded, |d| {
+                    d.tooltip(fl_tooltip(text.clone(), None, theme))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_error_expanded(scope, cx)))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -5946,8 +5977,7 @@ impl MailApp {
                         .text_color(theme.ink)
                         .text_size(theme.sz(12.5))
                         .line_height(theme.sz(18.0))
-                        .line_clamp(3)
-                        .text_ellipsis()
+                        .when(!expanded, |d| d.line_clamp(3).text_ellipsis())
                         .child(text),
                 )
                 .child(
@@ -5960,8 +5990,9 @@ impl MailApp {
                         None,
                         theme,
                     )
-                    .w(theme.sp(22.0))
-                    .h(theme.sp(22.0))
+                    .w(theme.target(32.0))
+                    .h(theme.target(32.0))
+                    .my(px(-6.0))
                     .on_click(cx.listener(move |this, _, _, cx| this.dismiss_error(scope, cx))),
                 )
                 .into_any_element(),
@@ -6816,6 +6847,7 @@ impl MailApp {
         let all_controls =
             phone_width.is_none_or(|w| w >= mobile::MOBILE_ALL_WINDOW_CONTROLS_WIDTH);
         let hover_bg = theme.hover;
+        let pressed_bg = theme.pressed;
         // The close button turns the usual window-manager red, in both themes.
         let close_hover_bg = rgb(CLOSE_HOVER_BG);
         let close_pressed_bg = rgb(CLOSE_PRESSED_BG);
@@ -6831,6 +6863,7 @@ impl MailApp {
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
             .on_click(|_, window, _| window.minimize_window())
             .child(div().w(px(10.0)).h(px(1.0)).bg(line_col));
 
@@ -6845,6 +6878,7 @@ impl MailApp {
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
             .on_click(|_, window, _| window.zoom_window())
             .child(max_icon);
 
@@ -7306,7 +7340,7 @@ impl MailApp {
             let remove_label = format!("Remove {}", binding.display());
             keys = keys.child(
                 div()
-                    .h(theme.sp(24.0))
+                    .h(theme.target(24.0))
                     .pl(px(7.0))
                     .pr(px(2.0))
                     .flex()
@@ -7329,6 +7363,7 @@ impl MailApp {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.pressed))
                             .tooltip(fl_tooltip(remove_label, None, theme))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.shortcut_recording = None;
@@ -7343,7 +7378,7 @@ impl MailApp {
             keys = keys.child(
                 div()
                     .id(SharedString::from(format!("sc-rec-{id}")))
-                    .h(theme.sp(24.0))
+                    .h(theme.target(24.0))
                     .px(px(8.0))
                     .flex()
                     .items_center()
@@ -7367,7 +7402,7 @@ impl MailApp {
                     ButtonVariant::Ghost,
                     theme,
                 )
-                .h(theme.sp(24.0))
+                .h(theme.target(24.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shortcut_recording = Some(command);
                     this.active_input = ActiveInput::None;
@@ -7389,7 +7424,7 @@ impl MailApp {
                     ButtonVariant::Ghost,
                     theme,
                 )
-                .h(theme.sp(24.0))
+                .h(theme.target(24.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shortcut_recording = None;
                     this.set_shortcut_keys(command, defaults.clone(), cx);
@@ -7636,6 +7671,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = theme.hover;
+        let pressed_bg = theme.pressed;
         let drop_bg = theme.sig.opacity(0.18);
         let mut folder_list = div().flex().flex_col();
         for role in self.rail_roles() {
@@ -7661,7 +7697,10 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
+                    .when(!active, |row| {
+                        row.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_folder(FolderSelection::Role(role), cx);
                     }))
@@ -7719,7 +7758,10 @@ impl MailApp {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
-                .when(!unified_active, |row| row.hover(move |s| s.bg(hover_bg)))
+                .when(!unified_active, |row| {
+                    row.hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.open_account(None, cx)))
                 .context_menu(ContextTarget::Account(None), cx)
                 .child(
@@ -7796,7 +7838,10 @@ impl MailApp {
                     .justify_between()
                     .gap(px(8.0))
                     .cursor_pointer()
-                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
+                    .when(!active, |row| {
+                        row.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_account(Some(acc_id.clone()), cx);
                     }))
@@ -7845,19 +7890,30 @@ impl MailApp {
                             .text_color(badge_color)
                             .text_size(theme.sz(12.0))
                             .when(problem_badge.is_some(), |badge| {
-                                // The word opens the account's problem in the banner.
+                                // The word opens the account's problem in the banner;
+                                // the row's height around it is the target.
                                 badge
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .border_1()
-                                    .border_color(badge_color.opacity(0.6))
+                                    .h(theme.target(32.0))
+                                    .flex()
+                                    .items_center()
                                     .cursor_pointer()
+                                    .active(|s| s.opacity(0.7))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.show_account_problem(&badge_acc_id, cx);
                                     }))
                             })
-                            .child(badge_text),
+                            .child(if problem_badge.is_some() {
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .border_1()
+                                    .border_color(badge_color.opacity(0.6))
+                                    .child(badge_text)
+                                    .into_any_element()
+                            } else {
+                                badge_text.into_any_element()
+                            }),
                     ),
             );
         }
@@ -7890,6 +7946,7 @@ impl MailApp {
                     .justify_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(pressed_bg))
                     .tooltip(fl_tooltip(
                         if row.collapsed { "Show sub-folders" } else { "Hide sub-folders" },
                         None,
@@ -7913,7 +7970,7 @@ impl MailApp {
             custom_list = custom_list.child(
                 div()
                     .id(SharedString::from(format!("custom-mb-{idx}")))
-                    .h(theme.sp(30.0))
+                    .h(theme.sp(32.0))
                     .pr(px(14.0))
                     .bg(if active {
                         theme.selected
@@ -7925,7 +7982,10 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .when(!active, |row| row.hover(move |s| s.bg(hover_bg)))
+                    .when(!active, |row| {
+                        row.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_custom_folder(acc_id.clone(), mb_name.clone(), cx);
                     }))
@@ -8031,7 +8091,8 @@ impl MailApp {
                             ButtonVariant::Ghost,
                             theme,
                         )
-                        .h(theme.sp(22.0))
+                        .h(theme.target(32.0))
+                        .my(px(-5.0))
                         .px(px(6.0))
                         .gap(px(4.0))
                         .on_click(cx.listener(|this, _, _, cx| this.open_add_account(cx))),
@@ -8062,6 +8123,7 @@ impl MailApp {
                             .px(px(4.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.folders_collapsed = !this.folders_collapsed;
                                 cx.notify();
@@ -8089,8 +8151,9 @@ impl MailApp {
                             None,
                             theme,
                         )
-                        .w(theme.sp(22.0))
-                        .h(theme.sp(22.0))
+                        .w(theme.target(32.0))
+                        .h(theme.target(32.0))
+                        .my(px(-5.0))
                         .on_click(cx.listener(|this, _, _, cx| this.open_new_folder_dialog(cx))),
                     ),
             );
@@ -8167,6 +8230,7 @@ impl MailApp {
             .text_size(theme.sz(12.5))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.pressed))
             .when(!filter_menu_open, |b| {
                 b.tooltip(fl_tooltip("Filter conversations", None, theme))
             })
@@ -8615,6 +8679,7 @@ impl MailApp {
                                 .cursor_pointer()
                                 .when(!is_selected, |row| {
                                     row.hover(|s| s.bg(theme_copy.hover))
+                                        .active(|s| s.bg(theme_copy.pressed))
                                 })
                                 .on_mouse_down(
                                     MouseButton::Right,
@@ -8741,6 +8806,7 @@ impl MailApp {
             .border_color(theme.line.opacity(0.45))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.pressed))
             .flex()
             .flex_row()
             .items_center()
@@ -8845,6 +8911,7 @@ impl MailApp {
             .when(!pinned, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.pressed))
                     .tooltip(fl_tooltip(
                         if expanded { "Hide details" } else { "Show details" },
                         None,
@@ -8946,7 +9013,8 @@ impl MailApp {
                     ButtonVariant::Secondary,
                     theme,
                 )
-                .h(theme.sp(22.0))
+                .h(theme.target(32.0))
+                .my(px(-5.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_draft_in_compose(msg_id.clone(), cx);
                 })),
@@ -8962,7 +9030,8 @@ impl MailApp {
                     ButtonVariant::Ghost,
                     theme,
                 )
-                .h(theme.sp(22.0))
+                .h(theme.target(32.0))
+                .my(px(-5.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_message_collapsed(msg_id.clone(), cx);
                 })),
@@ -8988,8 +9057,9 @@ impl MailApp {
                     Some(theme.mute),
                     theme,
                 )
-                .w(theme.sp(24.0))
-                .h(theme.sp(24.0))
+                .w(theme.target(32.0))
+                .h(theme.target(32.0))
+                .my(px(-4.0))
                 .when(menu_open, |b| b.bg(theme.selected))
                 .when(!menu_open, |b| b.tooltip(fl_tooltip("More actions", None, theme)))
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -9219,7 +9289,8 @@ impl MailApp {
                                 ButtonVariant::Ghost,
                                 theme,
                             )
-                            .h(px(22.0))
+                            .h(theme.target(32.0))
+                            .my(px(-5.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_all_attachments(&msg_id, &all_parts);
                                 cx.notify();
@@ -9240,7 +9311,7 @@ impl MailApp {
                         ButtonVariant::Secondary,
                         theme,
                     )
-                    .h(px(28.0))
+                    .h(theme.target(32.0))
                     .tooltip(fl_tooltip(
                         "Open · right-click to Save",
                         None,
@@ -9538,8 +9609,9 @@ impl MailApp {
                                         None,
                                         theme,
                                     )
-                                    .w(theme.sp(24.0))
-                                    .h(theme.sp(24.0))
+                                    .w(theme.target(32.0))
+                                    .h(theme.target(32.0))
+                                    .my(px(-4.0))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.close_selected_thread(cx)),
                                     ),
@@ -9758,8 +9830,9 @@ impl MailApp {
                                         None,
                                         theme,
                                     )
-                                    .w(px(24.0))
-                                    .h(px(24.0))
+                                    .w(theme.target(32.0))
+                                    .h(theme.target(32.0))
+                                    .my(px(-4.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.toggle_reply_composer(cx);
@@ -9930,8 +10003,9 @@ impl MailApp {
                                 None,
                                 theme,
                             )
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(theme.target(32.0))
+                            .h(theme.target(32.0))
+                            .my(px(-4.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_reply_composer(cx);
@@ -9947,8 +10021,9 @@ impl MailApp {
                                 None,
                                 theme,
                             )
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(theme.target(32.0))
+                            .h(theme.target(32.0))
+                            .my(px(-4.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.pick_quick_reply_attachments(cx);
@@ -10446,6 +10521,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover_bg = theme.hover;
+        let pressed_bg = theme.pressed;
         let cmds = self.filtered_palette_commands();
         let mut list = div()
             .id("palette-list")
@@ -10483,7 +10559,10 @@ impl MailApp {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
-                        .when(!selected, |row| row.hover(move |s| s.bg(hover_bg)))
+                        .when(!selected, |row| {
+                            row.hover(move |s| s.bg(hover_bg))
+                                .active(move |s| s.bg(pressed_bg))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.execute_palette_action(command, cx);
                         }))
@@ -10634,7 +10713,7 @@ impl MailApp {
                     ButtonVariant::Secondary,
                     theme,
                 )
-                .h(px(26.0))
+                .h(theme.target(32.0))
                 .tooltip(fl_tooltip(tip, None, theme))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -11092,7 +11171,7 @@ impl MailApp {
                             },
                             theme,
                         )
-                        .h(theme.sp(28.0))
+                        .h(theme.target(32.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.config.braille_mode = mode.as_config_str().to_string();
                             let _ = this.config.save();
@@ -11133,7 +11212,7 @@ impl MailApp {
                         ),
                     };
                     theme_btns = theme_btns.child(
-                        btn.h(theme.sp(28.0)).on_click(cx.listener(move |this, _, _, cx| {
+                        btn.h(theme.target(32.0)).on_click(cx.listener(move |this, _, _, cx| {
                             this.set_theme_preference(pref, cx);
                         })),
                     );
@@ -11147,7 +11226,7 @@ impl MailApp {
                     .gap(px(4.0))
                     .child(
                         fl_button("set-zoom-out", "−", None, ButtonVariant::Secondary, theme)
-                            .h(theme.sp(28.0))
+                            .h(theme.target(32.0))
                             .when(zoom_pct <= MIN_ZOOM_PERCENT, |b| b.opacity(0.45))
                             .tooltip(fl_tooltip(
                                 "Decrease text size",
@@ -11166,7 +11245,7 @@ impl MailApp {
                             ButtonVariant::Ghost,
                             theme,
                         )
-                        .h(theme.sp(28.0))
+                        .h(theme.target(32.0))
                         .tooltip(fl_tooltip(
                             "Reset text size",
                             self.hint(Command::ZoomReset),
@@ -11178,7 +11257,7 @@ impl MailApp {
                     )
                     .child(
                         fl_button("set-zoom-in", "+", None, ButtonVariant::Secondary, theme)
-                            .h(theme.sp(28.0))
+                            .h(theme.target(32.0))
                             .when(zoom_pct >= MAX_ZOOM_PERCENT, |b| b.opacity(0.45))
                             .tooltip(fl_tooltip(
                                 "Increase text size",
@@ -11291,7 +11370,7 @@ impl MailApp {
                                 if active { ButtonVariant::Primary } else { ButtonVariant::Secondary },
                                 theme,
                             )
-                            .h(px(28.0))
+                            .h(theme.target(32.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.config.mark_read_delay = secs;
                                 let _ = this.config.save();
@@ -11371,7 +11450,7 @@ impl MailApp {
                             if active { ButtonVariant::Primary } else { ButtonVariant::Secondary },
                             theme,
                         )
-                        .h(px(28.0))
+                        .h(theme.target(32.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.config.undo_send_seconds = secs;
                             let _ = this.config.save();
@@ -11543,7 +11622,7 @@ impl MailApp {
                             },
                             theme,
                         )
-                        .h(px(28.0))
+                        .h(theme.target(32.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.config.initial_sync_limit = lim;
                             let _ = this.config.save();
@@ -11766,7 +11845,7 @@ impl MailApp {
                             ButtonVariant::Ghost,
                             theme,
                         )
-                        .h(theme.sp(28.0))
+                        .h(theme.target(32.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_link("https://lorendb.dev", cx);
                         }))
@@ -11782,7 +11861,7 @@ impl MailApp {
                             ButtonVariant::Ghost,
                             theme,
                         )
-                        .h(theme.sp(28.0))
+                        .h(theme.target(32.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_link("https://github.com/LorenDB/filamentmail", cx);
                         }))
@@ -11846,6 +11925,7 @@ fn render_list_footer(
     cx: &mut Context<MailApp>,
 ) -> gpui::Stateful<gpui::Div> {
     let hover_bg = theme.hover;
+    let pressed_bg = theme.pressed;
     let row = div()
         .id("thread-list-footer")
         .h(px(row_h))
@@ -11861,6 +11941,7 @@ fn render_list_footer(
     let retry = |row: gpui::Stateful<gpui::Div>, cx: &mut Context<MailApp>| {
         row.cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
             .on_click(cx.listener(move |this, _, _, cx| this.activate_list_footer(footer, cx)))
     };
     match footer {
@@ -11995,6 +12076,8 @@ impl Render for MailApp {
             theme.scale,
         );
         self.mobile_layout = layout.mobile;
+        // Fingers need larger targets than a pointer, and have no keys to press.
+        let theme = theme.with_touch(layout.mobile || cfg!(target_os = "android"));
         self.reader_width = if layout.mobile {
             viewport_w
         } else {
@@ -12147,7 +12230,13 @@ impl Render for MailApp {
                     .flex()
                     .flex_col()
                     .child(top_bar)
-                    .children(self.render_account_problem_banner(&theme, layout.mobile, viewport_w, cx))
+                    .children(self.render_account_problem_banner(
+                        &theme,
+                        layout.mobile,
+                        viewport_w,
+                        layout_h,
+                        cx,
+                    ))
                     .children(self.render_error_banner(ErrorScope::App, &theme, cx))
                     .child(body_area)
                     .when(layout.mobile && self.mobile_drawer_visible() && !self.show_onboarding, |d| {

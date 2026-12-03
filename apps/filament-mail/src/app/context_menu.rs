@@ -5,11 +5,12 @@
 //! Home/End/Enter/Space from `MailApp::on_key_down` while open.
 
 use super::links::{self, MailtoLink};
+use super::mobile::SafeInsets;
 use super::shortcuts::Command as Cmd;
 use super::{ActiveInput, MailApp, SettingsTab};
 use filament_ui::{
-    FilamentTheme, MENU_TOUCH_ROW_HEIGHT, MenuItem, SelectableText, fl_menu_with_row_height,
-    menu_first_selectable, menu_last_selectable, menu_step,
+    FONT_MONO, FilamentTheme, MENU_TOUCH_ROW_HEIGHT, MenuItem, SelectableText, fl_bottom_sheet,
+    fl_menu_with_row_height, menu_first_selectable, menu_last_selectable, menu_step,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Corner, Entity, Keystroke, MouseButton, MouseDownEvent,
@@ -50,6 +51,8 @@ pub(super) enum ContextTarget {
     ComposeFrom,
     /// The menu in a phone composer's top bar.
     ComposeMenu,
+    /// A message's HTML body, or a web or mail address in its plain-text body
+    /// (`link`, with no HTML).
     HtmlBody {
         message_id: String,
         link: Option<String>,
@@ -140,6 +143,8 @@ pub(super) struct ContextMenuState {
     highlighted: Option<usize>,
     /// Opened from a phone's top bar rather than from what it is about.
     in_top_bar: bool,
+    /// A link menu's address is shown whole rather than shortened.
+    header_expanded: bool,
 }
 
 impl ContextMenuState {
@@ -365,6 +370,25 @@ impl MailApp {
             // Right-clicking a field focuses it, so Cut/Paste land where the menu points.
             self.active_input = input;
         }
+        // A long press (or right click) on an address in a plain-text body gets
+        // the menu a link has.
+        let target = match target {
+            ContextTarget::Message {
+                message_id,
+                plain_body: true,
+            } => match self.plain_link_at(&message_id, position, cx) {
+                Some(link) => ContextTarget::HtmlBody {
+                    selection: self.plain_body_selection(&message_id, cx),
+                    message_id,
+                    link: Some(link),
+                },
+                None => ContextTarget::Message {
+                    message_id,
+                    plain_body: true,
+                },
+            },
+            target => target,
+        };
         // The message's menu starts with spelling suggestions for the word at the caret.
         self.spell_menu = if target == ContextTarget::Input(ActiveInput::ComposeBody) {
             self.misspelling_at(self.compose_body.buffer.cursor())
@@ -382,6 +406,7 @@ impl MailApp {
                 actions,
                 highlighted: None,
                 in_top_bar: false,
+                header_expanded: false,
             });
         }
         cx.notify();
@@ -399,6 +424,22 @@ impl MailApp {
         if let Some(menu) = self.context_menu.as_mut() {
             menu.in_top_bar = true;
         }
+    }
+
+    /// The web or mail address under `position` in a message's plain-text body.
+    fn plain_link_at(
+        &self,
+        message_id: &str,
+        position: Point<Pixels>,
+        cx: &Context<Self>,
+    ) -> Option<String> {
+        self.plain_body_views(message_id)?.iter().find_map(|view| {
+            let view = view.read(cx);
+            view.bounds()
+                .contains(&position)
+                .then(|| links::url_at(view.text(), view.index_at(position)))
+                .flatten()
+        })
     }
 
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -462,6 +503,54 @@ impl MailApp {
         }
     }
 
+    /// A link menu's heading: the address, shortened in the middle to `max_chars`
+    /// until a tap shows it whole.
+    fn render_menu_link_header(
+        &self,
+        menu: &ContextMenuState,
+        max_chars: usize,
+        pad_x: f32,
+        theme: &FilamentTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ContextTarget::HtmlBody {
+            link: Some(link), ..
+        } = menu.target()
+        else {
+            return None;
+        };
+        let shown = if menu.header_expanded {
+            link.clone()
+        } else {
+            links::middle_truncate(link, max_chars)
+        };
+        let shortened = shown.len() != link.len();
+        Some(
+            div()
+                .id("context-menu-link")
+                .w_full()
+                .px(px(pad_x))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .border_b_1()
+                .border_color(theme.line.opacity(0.6))
+                .font_family(FONT_MONO)
+                .text_color(theme.mute)
+                .text_size(theme.sz(12.0))
+                .line_height(theme.sz(17.0))
+                .when(shortened || menu.header_expanded, |d| {
+                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(menu) = this.context_menu.as_mut() {
+                            menu.header_expanded = !menu.header_expanded;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(shown)
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_context_menu(
         &self,
         theme: &FilamentTheme,
@@ -491,6 +580,47 @@ impl MailApp {
             }),
         );
 
+        if self.mobile_layout {
+            // A phone's menus rise from the bottom edge, full width, under the thumb.
+            // The address fits on two lines of the sheet until it is tapped.
+            let chars =
+                ((self.reader_width - 40.0) / f32::from(theme.sz(7.3))).max(16.0) as usize * 2;
+            let header = self.render_menu_link_header(menu, chars, 20.0, theme, cx);
+            let app = cx.entity().downgrade();
+            let sheet = fl_bottom_sheet(
+                "context-sheet",
+                theme,
+                move |_, cx| {
+                    app.update(cx, |this, cx| this.close_context_menu(cx)).ok();
+                },
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .pb(px(SafeInsets::current().effective_bottom()))
+                    .children(header)
+                    .child(panel.w_full().min_w_0().border_0().px(px(8.0))),
+            );
+            return Some(deferred(sheet).with_priority(1).into_any_element());
+        }
+
+        let panel = match self.render_menu_link_header(menu, 48, 16.0, theme, cx) {
+            // The address sits over the items, in the menu's frame.
+            Some(header) => div()
+                .id("context-menu-frame")
+                .max_w(theme.sp(380.0))
+                .flex()
+                .flex_col()
+                .bg(theme.surf)
+                .border_1()
+                .border_color(theme.line)
+                .occlude()
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .child(header)
+                .child(panel.border_0())
+                .into_any_element(),
+            None => panel.into_any_element(),
+        };
         let mut anchored_menu = anchored()
             .position(menu.position)
             .snap_to_window_with_margin(px(8.0))
@@ -663,27 +793,45 @@ impl MailApp {
                 link,
                 selection,
             } => {
-                m.item_enabled(
-                    "Copy",
-                    Some("Ctrl+C".into()),
-                    A::CopyBodySelection,
-                    selection.is_some(),
-                );
+                // A link's own actions come first (its address heads the menu).
+                // There is no share service to offer here: neither the Linux
+                // desktop nor the Android bridge has one yet.
                 if let Some(link) = link {
-                    m.separator();
-                    m.item("Open link", None, A::OpenLink);
+                    let mailto = links::parse_mailto(link).is_some();
                     m.item(
-                        if links::parse_mailto(link).is_some() {
+                        if mailto {
+                            "Write to this address"
+                        } else {
+                            "Open link"
+                        },
+                        None,
+                        A::OpenLink,
+                    );
+                    m.item(
+                        if mailto {
                             "Copy email address"
                         } else {
-                            "Copy link address"
+                            "Copy link"
                         },
                         None,
                         A::CopyLink,
                     );
+                    m.separator();
                 }
-                m.separator();
-                self.message_items(&mut m, message_id);
+                if link.is_none() || selection.is_some() {
+                    m.item_enabled(
+                        "Copy",
+                        Some("Ctrl+C".into()),
+                        A::CopyBodySelection,
+                        selection.is_some(),
+                    );
+                    m.separator();
+                }
+                // A finger pressing a link wants the link; the message's own
+                // actions are in its ··· menu.
+                if link.is_none() || !self.mobile_layout {
+                    self.message_items(&mut m, message_id);
+                }
             }
             ContextTarget::MessageMenu(message_id) => {
                 let latest = self
