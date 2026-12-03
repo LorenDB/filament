@@ -2,6 +2,7 @@ use crate::config::{AccountConfig, AuthConfig};
 use crate::mime::parse_rfc822;
 use crate::model::{FolderRole, MailboxInfo};
 use crate::provider::SendDraft;
+use crate::search_query::{DateBound, Field, Filter, Flag as SearchFlag, SearchQuery};
 use crate::storage::MailDb;
 use crate::sync_state::{ServerFlags, UidValidityCheck};
 use anyhow::Context;
@@ -1063,35 +1064,158 @@ fn search_string(text: &str, literal_plus: bool) -> Option<String> {
     }
 }
 
-/// UID SEARCH criteria for what was typed in the search box. Gmail gets the
-/// text as a Gmail search (`X-GM-RAW`, so `from:` and the other operators
-/// work). Other servers get one `TEXT` key per word, and every word must
-/// match. `flagged_only` adds `FLAGGED`. `None` when there is nothing to
-/// search for, or the text is not ASCII and the server lacks `LITERAL+`.
-pub fn search_criteria(query: &str, caps: ServerCaps, flagged_only: bool) -> Option<String> {
-    let query: String = query.chars().filter(|c| !c.is_control()).collect();
-    let query = query.trim();
-    if query.is_empty() || query.len() > MAX_SEARCH_LEN {
+/// A date bound as the server gets it: whether matches are before the day (else
+/// on or after it), and the day, widened by one so the server's day boundaries
+/// (another time zone, its own idea of the date) never drop a match. Negation
+/// flips the side.
+fn server_day(bound: &DateBound, negated: bool) -> (bool, jiff::civil::Date) {
+    let before = bound.before != negated;
+    let day = if before {
+        bound.day.tomorrow()
+    } else {
+        bound.day.yesterday()
+    };
+    (before, day.unwrap_or(bound.day))
+}
+
+/// The query as a Gmail search: operators Gmail spells differently are
+/// translated (`is:flagged` is `is:starred`, ages are dates), and `in:` is left
+/// to the mailbox being searched.
+fn gmail_raw(query: &SearchQuery) -> String {
+    let mut parts = Vec::new();
+    for term in &query.text {
+        let op = match term.field {
+            Field::Any => "",
+            Field::From => "from:",
+            Field::To => "to:",
+            Field::Cc => "cc:",
+            Field::Subject => "subject:",
+            Field::Filename => "filename:",
+        };
+        let plain = term.prefix
+            && !term
+                .text
+                .contains(|c: char| c.is_whitespace() || "\"(){}:-".contains(c));
+        let value = if plain {
+            term.text.clone()
+        } else {
+            format!("\"{}\"", term.text.replace('"', " "))
+        };
+        parts.push(format!(
+            "{}{op}{value}",
+            if term.negated { "-" } else { "" }
+        ));
+    }
+    for f in &query.filters {
+        let neg = if f.negated { "-" } else { "" };
+        parts.push(match f.filter {
+            Filter::Flag(SearchFlag::Attachment) => format!("{neg}has:attachment"),
+            Filter::Flag(SearchFlag::Unread) => format!("{neg}is:unread"),
+            Filter::Flag(SearchFlag::Read) => format!("{neg}is:read"),
+            Filter::Flag(SearchFlag::Flagged) => format!("{neg}is:starred"),
+            Filter::Date(bound) => {
+                let (before, day) = server_day(&bound, f.negated);
+                let day = day.strftime("%Y/%m/%d");
+                if before {
+                    format!("before:{day}")
+                } else {
+                    format!("after:{day}")
+                }
+            }
+        });
+    }
+    parts.join(" ")
+}
+
+/// `1-Feb-2026`, the date form IMAP SEARCH takes.
+fn imap_date(day: jiff::civil::Date) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS[(day.month() as usize).clamp(1, 12) - 1];
+    format!("{}-{month}-{:04}", day.day(), day.year())
+}
+
+/// UID SEARCH criteria for a search. Gmail gets it back as a Gmail search
+/// (`X-GM-RAW`, see [`gmail_raw`]). Other servers get IMAP keys: `TEXT` for
+/// words and phrases, `FROM`, `OR TO … CC …` for `to:`, `CC`, `SUBJECT`,
+/// `UNSEEN`/`SEEN`, `FLAGGED`, `SINCE`/`BEFORE`, each under `NOT` when negated.
+/// IMAP has no key for attachments: `filename:` goes out as `TEXT` and
+/// `has:attachment` as a multipart/mixed Content-Type, both wider than asked,
+/// and the downloaded matches are checked against the query
+/// (`search_query::TextCheck::Server`), as dates widened by a day are.
+/// `in:` is the caller's choice of mailboxes. `flagged_only` adds `FLAGGED`.
+/// `None` when there is nothing to search for, or some text is not ASCII and
+/// the server lacks `LITERAL+`.
+pub fn search_criteria(
+    query: &SearchQuery,
+    caps: ServerCaps,
+    flagged_only: bool,
+) -> Option<String> {
+    let text_len: usize = query.text.iter().map(|t| t.text.len()).sum();
+    if query.is_empty() || text_len > MAX_SEARCH_LEN {
         return None;
     }
     let mut keys = Vec::new();
+    let mut ascii = true;
     if caps.gmail {
-        keys.push(format!("X-GM-RAW {}", search_string(query, caps.literal_plus)?));
-    } else {
-        for word in query.split_whitespace() {
-            let word: String = word.chars().filter(|c| *c != '"').collect();
-            if !word.is_empty() {
-                keys.push(format!("TEXT {}", search_string(&word, caps.literal_plus)?));
-            }
+        let raw = gmail_raw(query);
+        if !raw.is_empty() {
+            ascii = raw.is_ascii();
+            keys.push(format!(
+                "X-GM-RAW {}",
+                search_string(&raw, caps.literal_plus)?
+            ));
         }
-        if keys.is_empty() {
-            return None;
+    } else {
+        for term in &query.text {
+            ascii &= term.text.is_ascii();
+            let s = search_string(&term.text, caps.literal_plus)?;
+            let key = match term.field {
+                Field::Any => format!("TEXT {s}"),
+                Field::From => format!("FROM {s}"),
+                Field::To => format!("OR TO {s} CC {s}"),
+                Field::Cc => format!("CC {s}"),
+                Field::Subject => format!("SUBJECT {s}"),
+                // Leaving out messages that merely mention the name would be too much.
+                Field::Filename if term.negated => continue,
+                Field::Filename => format!("TEXT {s}"),
+            };
+            keys.push(if term.negated {
+                format!("NOT {key}")
+            } else {
+                key
+            });
+        }
+        for f in &query.filters {
+            let key = match f.filter {
+                Filter::Flag(SearchFlag::Attachment) if f.negated => continue,
+                Filter::Flag(SearchFlag::Attachment) => {
+                    "HEADER Content-Type \"multipart/mixed\"".to_string()
+                }
+                Filter::Flag(SearchFlag::Unread) => "UNSEEN".to_string(),
+                Filter::Flag(SearchFlag::Read) => "SEEN".to_string(),
+                Filter::Flag(SearchFlag::Flagged) => "FLAGGED".to_string(),
+                Filter::Date(bound) => {
+                    let (before, day) = server_day(&bound, f.negated);
+                    keys.push(format!(
+                        "{} {}",
+                        if before { "BEFORE" } else { "SINCE" },
+                        imap_date(day)
+                    ));
+                    continue;
+                }
+            };
+            keys.push(if f.negated { format!("NOT {key}") } else { key });
         }
     }
     if flagged_only {
         keys.push("FLAGGED".to_string());
     }
-    let charset = if query.is_ascii() { "" } else { "CHARSET UTF-8 " };
+    if keys.is_empty() {
+        keys.push("ALL".to_string());
+    }
+    let charset = if ascii { "" } else { "CHARSET UTF-8 " };
     Some(format!("{charset}{}", keys.join(" ")))
 }
 
@@ -1149,10 +1273,10 @@ fn download_missing(
     download_uids(session, account_id, mailbox, role, db, &missing)
 }
 
-/// Runs `query` on the server in each of `targets` over one connection and
-/// downloads the newest `page` matches of each that are not cached yet. The
-/// results line up with `targets`; a mailbox the server will not open has no
-/// matches.
+/// Runs `query` (the search box's text, see `search_query`) on the server in
+/// each of `targets` over one connection and downloads the newest `page`
+/// matches of each that are not cached yet. The results line up with
+/// `targets`; a mailbox the server will not open has no matches.
 pub fn search_mailboxes(
     cfg: &AccountConfig,
     secret: &str,
@@ -1161,12 +1285,13 @@ pub fn search_mailboxes(
     db: &mut MailDb,
     page: usize,
 ) -> anyhow::Result<Vec<MailboxSearch>> {
+    let query = SearchQuery::parse_now(query);
     let mut session = connect_imap(cfg, secret)?;
     let caps = ServerCaps::query(&mut session).unwrap_or_default();
     let result = (|| {
         let mut out = Vec::with_capacity(targets.len());
         for target in targets {
-            let criteria = search_criteria(query, caps, target.flagged_only)
+            let criteria = search_criteria(&query, caps, target.flagged_only)
                 .context("the server cannot search for this text")?;
             if !examine_checked(&mut session, db, &cfg.id, &target.mailbox)? {
                 out.push(MailboxSearch::default());
@@ -2242,49 +2367,108 @@ mod tests {
 
     #[test]
     fn search_criteria_per_server() {
+        let now: jiff::Zoned = "2026-12-03T12:00:00+00:00[UTC]".parse().unwrap();
+        let criteria = |query: &str, caps: ServerCaps, flagged: bool| {
+            search_criteria(&SearchQuery::parse(query, &now), caps, flagged)
+        };
         let plain = ServerCaps::default();
         assert_eq!(
-            search_criteria("  invoice  march ", plain, false).as_deref(),
+            criteria("  invoice  march ", plain, false).as_deref(),
             Some(r#"TEXT "invoice" TEXT "march""#)
         );
-        // Quotes are dropped per word; backslashes are escaped.
+        // A quoted phrase is one key; backslashes are escaped.
         assert_eq!(
-            search_criteria(r#""a\b" c"#, plain, true).as_deref(),
+            criteria(r#""a\b" c"#, plain, true).as_deref(),
             Some(r#"TEXT "a\\b" TEXT "c" FLAGGED"#)
         );
-        assert_eq!(search_criteria("   ", plain, false), None);
-        assert_eq!(search_criteria(r#""""#, plain, false), None);
+        assert_eq!(
+            criteria(r#""exact phrase" -word"#, plain, false).as_deref(),
+            Some(r#"TEXT "exact phrase" NOT TEXT "word""#)
+        );
+        assert_eq!(criteria("   ", plain, false), None);
+        assert_eq!(criteria(r#""""#, plain, false), None);
+        assert_eq!(criteria("from:", plain, false), None);
+        assert_eq!(criteria(&"x".repeat(1001), plain, false), None);
         // Control characters never reach the wire.
         assert_eq!(
-            search_criteria("a\r\nb", plain, false).as_deref(),
+            criteria("a\r\nb", plain, false).as_deref(),
             Some(r#"TEXT "ab""#)
         );
 
+        // Operators become IMAP keys.
+        assert_eq!(
+            criteria(
+                r#"from:alex to:priya cc:sam subject:"q4 plan""#,
+                plain,
+                false
+            )
+            .as_deref(),
+            Some(r#"FROM "alex" OR TO "priya" CC "priya" CC "sam" SUBJECT "q4 plan""#)
+        );
+        assert_eq!(
+            criteria(
+                "-from:news filename:report.pdf is:unread -is:flagged has:attachment in:sent",
+                plain,
+                false
+            )
+            .as_deref(),
+            Some(
+                r#"NOT FROM "news" TEXT "report.pdf" UNSEEN NOT FLAGGED HEADER Content-Type "multipart/mixed""#
+            )
+        );
+        // What IMAP can't say exactly is left to the check of the downloaded matches.
+        assert_eq!(
+            criteria("-filename:x -has:attachment is:read", plain, false).as_deref(),
+            Some("SEEN")
+        );
+        // Dates are widened by a day on each side.
+        assert_eq!(
+            criteria("after:2026-01-31 before:2026-03-01", plain, false).as_deref(),
+            Some("SINCE 30-Jan-2026 BEFORE 2-Mar-2026")
+        );
+        assert_eq!(
+            criteria("newer_than:2w -older_than:1y", plain, false).as_deref(),
+            Some("SINCE 18-Nov-2026 SINCE 2-Dec-2025")
+        );
+        // `in:` picks the mailboxes; nothing else to ask for means everything there.
+        assert_eq!(criteria("in:sent", plain, false).as_deref(), Some("ALL"));
+        assert_eq!(criteria("in:sent", plain, true).as_deref(), Some("FLAGGED"));
+
         // UTF-8 needs a non-synchronizing literal.
-        assert_eq!(search_criteria("café", plain, false), None);
+        assert_eq!(criteria("café", plain, false), None);
         let literal = ServerCaps {
             literal_plus: true,
             ..ServerCaps::default()
         };
         assert_eq!(
-            search_criteria("café bar", literal, false).as_deref(),
+            criteria("café bar", literal, false).as_deref(),
             Some("CHARSET UTF-8 TEXT {5+}\r\ncafé TEXT \"bar\"")
         );
 
-        // Gmail takes the whole text as a Gmail search.
+        // Gmail gets a Gmail search, in Gmail's words.
         let gmail = ServerCaps {
             gmail: true,
             literal_plus: true,
             ..ServerCaps::default()
         };
         assert_eq!(
-            search_criteria(r#"from:bob "q3 report""#, gmail, false).as_deref(),
+            criteria(r#"from:bob "q3 report""#, gmail, false).as_deref(),
             Some(r#"X-GM-RAW "from:bob \"q3 report\"""#)
         );
         assert_eq!(
-            search_criteria("über", gmail, true).as_deref(),
+            criteria("über", gmail, true).as_deref(),
             Some("CHARSET UTF-8 X-GM-RAW {5+}\r\nüber FLAGGED")
         );
+        assert_eq!(
+            criteria(
+                r#"is:flagged in:sent older_than:2w -to:"Sam Lee" x-y"#,
+                gmail,
+                false
+            )
+            .as_deref(),
+            Some(r#"X-GM-RAW "-to:\"Sam Lee\" \"x-y\" is:starred before:2026/11/20""#)
+        );
+        assert_eq!(criteria("in:sent", gmail, false).as_deref(), Some("ALL"));
     }
 
     #[test]

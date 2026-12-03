@@ -3,6 +3,7 @@ use crate::model::{
     Address, Attachment, BodyBlock, FolderRole, FolderSelection, MailboxInfo, Message, MessageCopy,
     Thread, copies_to_move, format_list_timestamp, format_message_timestamp,
 };
+use crate::search_query::{IndexHits, SearchQuery};
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -304,20 +305,37 @@ impl MailDb {
         Ok(threads)
     }
 
+    /// Threads with a message that has every word of `query` (its text terms; the
+    /// other operators are not checked here).
     pub fn search_fts_thread_ids(&self, query: &str) -> anyhow::Result<HashSet<String>> {
-        let Some(fts_expr) = fts_match_expr(query) else {
+        let Some(fts_expr) = SearchQuery::parse_now(query).fts_include() else {
             return Ok(HashSet::new());
         };
         let mut stmt = self
             .conn
             .prepare("SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ?1")?;
         let rows = stmt.query_map(params![fts_expr], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 
-        let mut hits = HashSet::new();
-        for row in rows {
-            hits.insert(row?);
-        }
-        Ok(hits)
+    /// Rows the full-text index matches for the text terms of `query`: those with
+    /// every term that is not negated, and those with any negated one.
+    pub fn search_index(&self, query: &SearchQuery) -> anyhow::Result<IndexHits> {
+        let rows = |expr: String| -> anyhow::Result<HashSet<String>> {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT msg_id FROM messages_fts WHERE messages_fts MATCH ?1")?;
+            let ids = stmt.query_map(params![expr], |row| row.get::<_, String>(0))?;
+            Ok(ids.collect::<Result<_, _>>()?)
+        };
+        Ok(IndexHits {
+            include: query.fts_include().map(rows).transpose()?,
+            exclude: query
+                .fts_exclude()
+                .map(rows)
+                .transpose()?
+                .unwrap_or_default(),
+        })
     }
 
     /// Threads holding the cached copies of `uids` in `mailbox`. Server search
@@ -1120,20 +1138,10 @@ type Migration = fn(&Transaction<'_>) -> anyhow::Result<()>;
 
 /// Ordered schema migrations; `PRAGMA user_version` holds the last applied
 /// version. Steps must be additive and preserve existing data.
-/// FTS5 MATCH expression for a search box query: every word must match as a
-/// prefix. `None` when nothing searchable is left after dropping punctuation.
+/// FTS5 MATCH expression for plain words (no operators): every word must match
+/// as a prefix. `None` when no word has a letter or digit.
 pub(crate) fn fts_match_expr(query: &str) -> Option<String> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|tok| {
-            tok.chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '@')
-                .collect::<String>()
-        })
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" AND "))
+    SearchQuery::words_only(query).fts_include()
 }
 
 /// The `PRAGMA user_version` a cache has once every migration has run.
@@ -1149,6 +1157,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (5, "bcc recipients and unsent quick-reply drafts", migrate_v5_bcc_reply_drafts),
     (6, "full-composer fields kept with a quick reply", migrate_v6_reply_compose),
     (7, "changes waiting for the server", crate::pending_ops::create_table),
+    (8, "search recipients and attachment names", migrate_v8_search_recipients),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1218,6 +1227,55 @@ fn migrate_v6_reply_compose(tx: &Transaction<'_>) -> anyhow::Result<()> {
     if table_exists(tx, "reply_drafts")? && !column_exists(tx, "reply_drafts", "compose_json")? {
         tx.execute_batch("ALTER TABLE reply_drafts ADD COLUMN compose_json TEXT")?;
     }
+    Ok(())
+}
+
+/// To, Cc and Bcc of the `messages` row `m` as the index keeps them:
+/// `Name <address>`, comma-separated.
+const RECIPIENTS_SQL: &str = "(SELECT group_concat(
+        CASE WHEN coalesce(json_extract(a.value, '$.name'), '') <> ''
+             THEN json_extract(a.value, '$.name') || ' <' || coalesce(json_extract(a.value, '$.email'), '') || '>'
+             ELSE coalesce(json_extract(a.value, '$.email'), '') END, ', ')
+     FROM (SELECT value FROM json_each(CASE WHEN json_valid(m.to_json) THEN m.to_json ELSE '[]' END)
+           WHERE type = 'object'
+           UNION ALL
+           SELECT value FROM json_each(CASE WHEN json_valid(m.cc_json) THEN m.cc_json ELSE '[]' END)
+           WHERE type = 'object'
+           UNION ALL
+           SELECT value FROM json_each(CASE WHEN json_valid(m.bcc_json) THEN m.bcc_json ELSE '[]' END)
+           WHERE type = 'object') AS a)";
+
+/// Attachment names of the `messages` row `m`, one per line.
+const ATTACHMENTS_SQL: &str = "(SELECT group_concat(json_extract(value, '$.filename'), char(10))
+     FROM json_each(CASE WHEN json_valid(m.attachments_json) THEN m.attachments_json ELSE '[]' END)
+     WHERE type = 'object')";
+
+/// Search finds mail by its recipients and attachment names: the full-text index
+/// gains `recipients` (To, Cc and Bcc) and `attachments` columns. An FTS5 table
+/// can't be altered, so the index is rebuilt in one pass from the old one's text
+/// (whose bodies keep the attachment names older rows appended to them).
+fn migrate_v8_search_recipients(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    if column_exists(tx, "messages_fts", "recipients")? {
+        return Ok(());
+    }
+    tx.execute_batch(&format!(
+        "ALTER TABLE messages_fts RENAME TO messages_fts_v7;
+         CREATE VIRTUAL TABLE messages_fts USING fts5(
+            msg_id UNINDEXED,
+            thread_id UNINDEXED,
+            subject,
+            sender,
+            recipients,
+            attachments,
+            body_text
+         );
+         INSERT INTO messages_fts
+            (msg_id, thread_id, subject, sender, recipients, attachments, body_text)
+         SELECT f.msg_id, f.thread_id, f.subject, f.sender,
+                {RECIPIENTS_SQL}, {ATTACHMENTS_SQL}, f.body_text
+         FROM messages_fts_v7 AS f CROSS JOIN messages AS m ON m.id = f.msg_id;
+         DROP TABLE messages_fts_v7;"
+    ))?;
     Ok(())
 }
 
@@ -1652,24 +1710,38 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
     )?;
 
     let thread_id = format!("{}::{}", email.account_id, thread_key);
-    let mut body_text = flatten_blocks_for_fts(&email.body_blocks);
-    for att in &email.attachments {
-        if !att.meta.filename.is_empty() {
-            if !body_text.is_empty() {
-                body_text.push(' ');
-            }
-            body_text.push_str(&att.meta.filename);
-        }
-    }
+    let body_text = flatten_blocks_for_fts(&email.body_blocks);
     let sender = email.from.display_full();
+    let recipients = [&email.to, &email.cc, &email.bcc]
+        .into_iter()
+        .flatten()
+        .map(Address::display_full)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let attachments = email
+        .attachments
+        .iter()
+        .map(|a| a.meta.filename.as_str())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     tx.execute(
         "DELETE FROM messages_fts WHERE msg_id = ?1",
         params![email.id],
     )?;
     tx.execute(
-        "INSERT INTO messages_fts (msg_id, thread_id, subject, sender, body_text)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![email.id, thread_id, email.subject, sender, body_text],
+        "INSERT INTO messages_fts
+            (msg_id, thread_id, subject, sender, recipients, attachments, body_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            email.id,
+            thread_id,
+            email.subject,
+            sender,
+            recipients,
+            attachments,
+            body_text
+        ],
     )?;
 
     tx.execute(
@@ -2864,8 +2936,7 @@ PDF\r\n\
         assert!(err.contains("schema version 6"), "{err}");
 
         let db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 7);
-        assert_eq!(latest_schema_version(), 7);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
         assert_eq!(db.load_threads().unwrap().len(), 1);
         let cmd = crate::ImapCommand::MarkAllRead {
             mailbox: "INBOX".into(),
@@ -2880,6 +2951,319 @@ PDF\r\n\
         // Reopening changes nothing.
         let db = MailDb::open(&path).unwrap();
         assert_eq!(db.pending_ops(ACC).unwrap()[0].cmd, cmd);
+    }
+
+    /// Rewrites the full-text index the way version 7 kept it: no recipients, and
+    /// attachment names appended to the body.
+    fn back_to_v7_index(db: &MailDb) {
+        db.conn
+            .execute_batch(
+                "CREATE TABLE fts_copy AS
+                    SELECT msg_id, thread_id, subject, sender, body_text, attachments FROM messages_fts;
+                 DROP TABLE messages_fts;
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(msg_id UNINDEXED, thread_id UNINDEXED,
+                    subject, sender, body_text);
+                 INSERT INTO messages_fts SELECT msg_id, thread_id, subject, sender,
+                    trim(body_text || ' ' || coalesce(replace(attachments, char(10), ' '), ''))
+                    FROM fts_copy;
+                 DROP TABLE fts_copy;
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+    }
+
+    fn search_rows(db: &MailDb, query: &str) -> BTreeSet<String> {
+        let now: jiff::Zoned = "2026-12-03T12:00:00+00:00[UTC]".parse().unwrap();
+        let q = SearchQuery::parse(query, &now);
+        let hits = db.search_index(&q).unwrap();
+        let mut ids: BTreeSet<String> = match hits.include {
+            Some(ids) => ids.into_iter().collect(),
+            None => db
+                .conn
+                .prepare("SELECT id FROM messages")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect(),
+        };
+        ids.retain(|id| !hits.exclude.contains(id));
+        ids
+    }
+
+    #[test]
+    fn migration_8_indexes_recipients_and_attachment_names() {
+        let tmp = TempDir::new("migrate-v8");
+        let path = tmp.0.join("mail.db");
+        {
+            let mut db = tmp.db();
+            db.upsert_parsed_email(&inbox(
+                1,
+                &[
+                    ("Message-ID", "<a@x>"),
+                    ("Subject", "Budget"),
+                    ("Cc", "Priya Shah <priya@northwind.example>"),
+                ],
+                20,
+            ))
+            .unwrap();
+            db.upsert_parsed_email(&multipart_with_inline(2)).unwrap();
+            // A row whose recipients were never valid JSON must not stop the migration.
+            db.upsert_parsed_email(&inbox(3, &[("Message-ID", "<c@x>")], 21))
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE messages SET to_json = 'oops', cc_json = '\"x\"' WHERE imap_uid = 3",
+                    [],
+                )
+                .unwrap();
+            back_to_v7_index(&db);
+            assert!(
+                search_rows(&db, "priya").is_empty(),
+                "version 7 has no recipients"
+            );
+        }
+        // Filament MCP and bug reports wait for the app to migrate it.
+        let err = MailDb::open_read_only(&path).err().unwrap().to_string();
+        assert!(err.contains("schema version 7"), "{err}");
+
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 8);
+        let fts_row = |id: &str| -> (String, Option<String>, String) {
+            db.conn
+                .query_row(
+                    "SELECT recipients, attachments, body_text FROM messages_fts WHERE msg_id = ?1",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            r.get(1)?,
+                            r.get(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let (recipients, attachments, body) = fts_row(&row(1));
+        assert_eq!(
+            recipients,
+            "me@example.com, Priya Shah <priya@northwind.example>"
+        );
+        assert_eq!(attachments, None);
+        assert_eq!(body, "body 1");
+        let (_, attachments, _) = fts_row("acc:INBOX:2");
+        assert_eq!(
+            attachments.as_deref(),
+            Some("image.png\nimage.png\nreport.pdf")
+        );
+        assert_eq!(fts_row(&row(3)).0, "", "bad JSON indexes no recipients");
+
+        assert_eq!(search_rows(&db, "to:priya"), BTreeSet::from([row(1)]));
+        assert_eq!(search_rows(&db, "priya budget"), BTreeSet::from([row(1)]));
+        assert_eq!(
+            search_rows(&db, "filename:report"),
+            BTreeSet::from(["acc:INBOX:2".to_string()])
+        );
+        assert_eq!(search_rows(&db, "from:priya"), BTreeSet::new());
+        drop(db);
+
+        // Reopening changes nothing, and the cache opens read-only again.
+        let db = MailDb::open(&path).unwrap();
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+        drop(db);
+        let ro = MailDb::open_read_only(&path).unwrap();
+        assert_eq!(ro.load_threads().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn search_finds_recipients_attachments_phrases_and_leaves_out_exclusions() {
+        let tmp = TempDir::new("search");
+        let mut db = tmp.db();
+        let mail_with = |uid: u32, headers: &[(&str, &str)], body: &str| {
+            let mut raw = String::new();
+            for (name, value) in headers {
+                raw.push_str(&format!("{name}: {value}\r\n"));
+            }
+            raw.push_str(&format!(
+                "Message-ID: <m{uid}@x>\r\nDate: 0{uid} Nov 2026 10:00:00 +0000\r\n\r\n{body}\r\n"
+            ));
+            parse_rfc822(
+                raw.as_bytes(),
+                ACC,
+                FolderRole::Inbox,
+                "INBOX",
+                uid,
+                true,
+                false,
+            )
+        };
+        db.upsert_parsed_email(&mail_with(
+            1,
+            &[
+                ("From", "Alex Moreno <alex@northwind.example>"),
+                ("To", "Priya Shah <priya@northwind.example>"),
+                ("Subject", "Q4 planning notes"),
+            ],
+            "The budget review moved to Friday.",
+        ))
+        .unwrap();
+        db.upsert_parsed_email(&mail_with(
+            2,
+            &[
+                ("From", "Priya Shah <priya@northwind.example>"),
+                ("To", "alex@northwind.example"),
+                ("Subject", "Re: Q4 planning notes"),
+            ],
+            "Friday works. Newsletter attached.",
+        ))
+        .unwrap();
+        db.upsert_parsed_email(&mail_with(
+            3,
+            &[
+                ("From", "news@harbor.example"),
+                ("To", "jordan@northwind.example"),
+                ("Bcc", "sam@northwind.example"),
+                ("Subject", "Harbor Weekly"),
+            ],
+            "Events for late November: the night market.",
+        ))
+        .unwrap();
+        db.upsert_parsed_email(&multipart_with_inline(4)).unwrap();
+        let ids = |uids: &[u32]| -> BTreeSet<String> { uids.iter().map(|&u| row(u)).collect() };
+
+        assert_eq!(search_rows(&db, "to:priya"), ids(&[1]));
+        assert_eq!(
+            search_rows(&db, "priya"),
+            ids(&[1, 2]),
+            "free words find recipients and senders"
+        );
+        assert_eq!(
+            search_rows(&db, "to:sam"),
+            ids(&[3]),
+            "Bcc of mail we wrote"
+        );
+        assert_eq!(search_rows(&db, "from:alex@northwind.example"), ids(&[1]));
+        assert_eq!(search_rows(&db, "from:alex"), ids(&[1]));
+        assert_eq!(search_rows(&db, "subject:planning -subject:re"), ids(&[1]));
+        assert_eq!(search_rows(&db, "\"night market\""), ids(&[3]));
+        assert_eq!(search_rows(&db, "\"market night\""), ids(&[]));
+        assert_eq!(search_rows(&db, "friday -newsletter"), ids(&[1]));
+        assert_eq!(search_rows(&db, "-friday -report"), ids(&[3]));
+        assert_eq!(search_rows(&db, "filename:report.pdf"), ids(&[4]));
+        assert_eq!(
+            search_rows(&db, "report"),
+            ids(&[4]),
+            "free words find attachment names"
+        );
+        assert_eq!(search_rows(&db, "filename:planning"), ids(&[]));
+        // What used to become `"fromalex"*` and find nothing.
+        assert_eq!(
+            fts_match_expr("from:alex").as_deref(),
+            Some("(\"from:alex\"*)")
+        );
+        assert_eq!(search_rows(&db, "\"from:alex\""), ids(&[]));
+    }
+
+    /// Times migration 8 on a cache of 50 000 messages:
+    /// `cargo test -p mail-core migration_8_on_a_large_cache -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn migration_8_on_a_large_cache() {
+        let tmp = TempDir::new("migrate-v8-large");
+        let path = tmp.0.join("mail.db");
+        let n = 50_000;
+        {
+            let db = tmp.db();
+            back_to_v7_index(&db);
+            let tx = db.conn.unchecked_transaction().unwrap();
+            let words = [
+                "budget",
+                "review",
+                "friday",
+                "market",
+                "planning",
+                "invoice",
+                "harbor",
+                "draft",
+                "notes",
+                "shipping",
+                "order",
+                "renovation",
+                "kickoff",
+                "design",
+                "visitor",
+                "guide",
+            ];
+            // A vocabulary of some 30 000 words with a long tail, like real mail.
+            let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for i in 0..n {
+                let mut body = String::new();
+                // About 2 KB of text per message, like a typical mail body.
+                while body.len() < 2000 {
+                    let r = next();
+                    if r % 4 == 0 {
+                        body.push_str(words[(r >> 8) as usize % words.len()]);
+                    } else {
+                        let rank = ((r >> 8) % 30_000).pow(2) / 30_000;
+                        body.push_str(&format!("w{rank:x}q"));
+                    }
+                    body.push_str(if r % 13 == 0 { ".\n" } else { " " });
+                }
+                let id = format!("acc:INBOX:{i}");
+                tx.execute(
+                    "INSERT INTO messages (id, account_id, folder, imap_mailbox, imap_uid, thread_key,
+                        subject, snippet, from_json, to_json, cc_json, timestamp, sort_epoch, unread,
+                        flagged, body_blocks_json, has_remote_images, attachments_json)
+                     VALUES (?1, 'acc', 'inbox', 'INBOX', ?2, ?3, ?4, '', ?5, ?6, ?7, '', ?2, 0, 0, '[]', 0, ?8)",
+                    params![
+                        id,
+                        i as i64,
+                        format!("mid:{i}@x"),
+                        format!("Message {i} about {}", words[i % words.len()]),
+                        format!("{{\"name\":\"Sender {i}\",\"email\":\"s{i}@example.com\"}}"),
+                        format!("[{{\"name\":\"Priya {i}\",\"email\":\"p{i}@example.com\"}},{{\"name\":null,\"email\":\"me@example.com\"}}]"),
+                        if i % 3 == 0 { "[{\"name\":\"Sam\",\"email\":\"sam@example.com\"}]" } else { "[]" },
+                        if i % 5 == 0 {
+                            format!("[{{\"filename\":\"report-{i}.pdf\",\"mime_type\":\"application/pdf\",\"size_bytes\":3}}]")
+                        } else {
+                            "[]".to_string()
+                        },
+                    ],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO messages_fts VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        id,
+                        format!("acc::mid:{i}@x"),
+                        format!("Message {i}"),
+                        format!("Sender {i} <s{i}@example.com>"),
+                        body
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let start = std::time::Instant::now();
+        let db = MailDb::open(&path).unwrap();
+        let took = start.elapsed();
+        eprintln!("migration 8 over {n} messages took {took:?}");
+        assert_eq!(db.schema_version().unwrap(), 8);
+        let start = std::time::Instant::now();
+        let found = search_rows(&db, "to:priya filename:report");
+        eprintln!("searching took {:?}", start.elapsed());
+        assert_eq!(found.len(), n / 5);
     }
 
     #[test]

@@ -124,8 +124,9 @@ impl MailApp {
         cx.notify();
     }
 
-    /// Paints the matches (the current one stronger) in every plain-text block.
-    fn apply_find_highlights(&mut self, cx: &mut Context<Self>) {
+    /// Paints the matches (the current one stronger) in every plain-text block; while
+    /// Find is closed, the words of the search the conversation was found by.
+    pub(super) fn apply_find_highlights(&mut self, cx: &mut Context<Self>) {
         let theme = FilamentTheme::from_mode(self.theme_mode);
         let (all, current) = (theme.sig.opacity(0.28), theme.sig.opacity(0.6));
         let current_match = self.find_matches.get(self.find_current).cloned();
@@ -148,6 +149,9 @@ impl MailApp {
                         }
                         ranges.push(range.clone());
                     }
+                }
+                if !self.find_open {
+                    ranges = self.search_body_ranges(view.read(cx).text());
                 }
                 view.update(cx, |v, cx| {
                     v.set_matches(ranges, current_local, all, current);

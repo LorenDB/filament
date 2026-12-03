@@ -13,7 +13,7 @@ fn current_token(text: &str) -> (usize, &str) {
 }
 
 impl MailApp {
-    fn contacts(&self) -> Arc<Vec<Contact>> {
+    pub(super) fn contacts(&self) -> Arc<Vec<Contact>> {
         if let Some(cached) = self.contacts_cache.borrow().as_ref() {
             return cached.clone();
         }

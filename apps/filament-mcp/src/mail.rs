@@ -209,13 +209,13 @@ impl MailProvider {
                     of every match: use them only to pick out that email, and do not open, quote \
                     or discuss the others. If several could be it, ask the user which one. \
                     Finds messages in the local cache, newest first, and returns the row_id the \
-                    other tools take. `query` is full-text over subject, sender and body (every \
-                    word must match as a prefix, like the app's search box); the other filters \
-                    narrow further. Does not search the server.",
+                    other tools take. `query` is full-text over subject, sender, recipients, \
+                    attachment names and body (every word must match as a prefix); the other \
+                    filters narrow further. Does not search the server.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Words to find in the subject, sender or body." },
+                        "query": { "type": "string", "description": "Words to find in the subject, sender, recipients, attachment names or body." },
                         "account_id": { "type": "string" },
                         "mailbox": { "type": "string", "description": "Exact IMAP mailbox name, e.g. INBOX." },
                         "from": { "type": "string", "description": "Part of the sender's name or address." },

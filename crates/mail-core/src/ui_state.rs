@@ -156,6 +156,63 @@ impl PaneState {
     }
 }
 
+/// Searches run lately, newest first, offered under the empty search box.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentSearches {
+    #[serde(default)]
+    pub searches: Vec<String>,
+}
+
+impl RecentSearches {
+    /// How many are kept.
+    pub const MAX: usize = 8;
+
+    /// `$XDG_STATE_HOME/filamentmail/searches.toml`, else
+    /// `~/.local/state/filamentmail/searches.toml`.
+    pub fn path() -> PathBuf {
+        state_dir().map_or_else(
+            || PathBuf::from("filamentmail-searches.toml"),
+            |dir| dir.join("searches.toml"),
+        )
+    }
+
+    /// The saved list, or an empty one when there is none or it cannot be read.
+    pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut loaded: Self = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_default();
+        loaded.searches.retain(|s| !s.trim().is_empty());
+        loaded.searches.truncate(Self::MAX);
+        loaded
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        write_atomic(path, &toml::to_string(self)?)
+    }
+
+    /// Puts `query` first, dropping an earlier copy and the oldest beyond
+    /// [`Self::MAX`]. Returns whether the list changed.
+    pub fn remember(&mut self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() || self.searches.first().is_some_and(|s| s == query) {
+            return false;
+        }
+        self.searches.retain(|s| s != query);
+        self.searches.insert(0, query.to_string());
+        self.searches.truncate(Self::MAX);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +298,32 @@ mod tests {
         );
         std::fs::write(&path, "rail_width = \"wide\"").unwrap();
         assert_eq!(PaneState::load_from(&path), PaneState::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recent_searches_keep_the_newest_once() {
+        let dir = scratch_dir();
+        let path = dir.join("searches.toml");
+        assert_eq!(RecentSearches::load_from(&path), RecentSearches::default());
+
+        let mut recent = RecentSearches::default();
+        assert!(recent.remember(" from:alex "));
+        assert!(!recent.remember("from:alex"), "already first");
+        assert!(!recent.remember("   "));
+        assert!(recent.remember("invoice"));
+        assert!(recent.remember("from:alex"));
+        assert_eq!(recent.searches, vec!["from:alex", "invoice"]);
+        for i in 0..10 {
+            recent.remember(&format!("q{i}"));
+        }
+        assert_eq!(recent.searches.len(), RecentSearches::MAX);
+        assert_eq!(recent.searches[0], "q9");
+
+        recent.save_to(&path).unwrap();
+        assert_eq!(RecentSearches::load_from(&path), recent);
+        std::fs::write(&path, "searches = 3").unwrap();
+        assert_eq!(RecentSearches::load_from(&path), RecentSearches::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

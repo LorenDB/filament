@@ -142,10 +142,10 @@ impl MailApp {
     // ---- bulk actions --------------------------------------------------------------
 
     pub(super) fn archive_threads(&mut self, ids: &[String], cx: &mut Context<Self>) {
-        let source = self.folder_selection.clone();
         let mut undos = Vec::new();
         let mut count = 0;
         for id in ids {
+            let source = self.action_source(id);
             let before = self.begin_undoable_move(id);
             if self.store.archive_thread(id, &source) {
                 count += 1;
@@ -165,6 +165,11 @@ impl MailApp {
         let mut undos = Vec::new();
         let mut count = 0;
         for id in ids {
+            // A search's match in Trash is deleted for good only one at a time.
+            let source = self.action_source(id);
+            if source == FolderSelection::Role(FolderRole::Trash) {
+                continue;
+            }
             let before = self.begin_undoable_move(id);
             if self.store.delete_thread(id, &source) {
                 count += 1;
@@ -326,7 +331,7 @@ impl MailApp {
                     let mut count = 0;
                     for id in &ids {
                         let before = self.begin_undoable_move(id);
-                        if let Some(undo) = self.hold_move(before, id, &source, role) {
+                        if let Some(undo) = self.hold_move(before, id, &self.action_source(id), role) {
                             count += 1;
                             undos.push(undo);
                         }
@@ -347,7 +352,7 @@ impl MailApp {
                         let refs = self
                             .db
                             .as_ref()
-                            .and_then(|db| db.thread_move_refs(id, &source).ok())
+                            .and_then(|db| db.thread_move_refs(id, &self.action_source(id)).ok())
                             .unwrap_or_default();
                         if refs.is_empty() {
                             continue;

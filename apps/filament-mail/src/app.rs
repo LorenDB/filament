@@ -18,6 +18,7 @@ mod phone_compose;
 mod plain_select;
 mod print;
 mod quotes;
+mod search;
 mod selection;
 mod shortcuts;
 mod source;
@@ -289,12 +290,13 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(450);
 const FIELD_CYCLE_AFTER: Duration = Duration::from_secs(60);
 
 /// What a server search ran for. Results only count while the search box,
-/// account, and folder still match.
+/// account, folder and scope still match.
 #[derive(Debug, Clone, PartialEq)]
 struct SearchKey {
     query: String,
     account: Option<String>,
     selection: FolderSelection,
+    scope: search::SearchScope,
 }
 
 /// One server mailbox a search went through.
@@ -914,6 +916,8 @@ pub struct MailApp {
     active_account: Option<String>,
     filter_mode: FilterMode,
     search_query: TextBuffer,
+    /// Search scope, parsed query, suggestions and recent searches.
+    search_ui: search::SearchUi,
     selected_thread_id: Option<String>,
     active_input: ActiveInput,
     /// Field whose selection is being dragged with the left button.
@@ -1452,6 +1456,7 @@ impl MailApp {
             active_account: None,
             filter_mode: FilterMode::All,
             search_query: TextBuffer::new(),
+            search_ui: Default::default(),
             selected_thread_id: None,
             active_input: if show_onboarding && !cfg!(target_os = "android") {
                 ActiveInput::AddEmail
@@ -1858,17 +1863,15 @@ impl MailApp {
     }
 
     fn visible_thread_indices(&self) -> Vec<usize> {
-        let mut shown = self.store.filtered_threads_for_selection(
-            self.active_account.as_deref(),
-            &self.folder_selection,
-            self.filter_mode,
-            self.search_query.as_str(),
-            if self.demo_mode {
-                None
-            } else {
-                self.fts_hits.as_ref()
-            },
-        );
+        let mut shown = self.search_visible_indices().unwrap_or_else(|| {
+            self.store.filtered_threads_for_selection(
+                self.active_account.as_deref(),
+                &self.folder_selection,
+                self.filter_mode,
+                "",
+                None,
+            )
+        });
         if !self.moving_threads.is_empty() {
             shown.retain(|&i| !self.moving_threads.contains(&self.store.threads[i].id));
         }
@@ -1886,86 +1889,18 @@ impl MailApp {
         fresh
     }
 
-    /// Recomputes the search hits: the local index, plus the server's matches
-    /// when they belong to the current query, account, and folder.
-    fn refresh_search_fts(&mut self) {
-        if self.demo_mode || self.search_query.as_str().trim().is_empty() {
-            self.fts_hits = None;
-            return;
-        }
-        let key = self.search_key();
-        let Some(db) = &self.db else {
-            return;
-        };
-        let mut hits = db.search_fts_thread_ids(self.search_query.as_str()).ok();
-        if let Some(search) = self
-            .server_search
-            .as_ref()
-            .filter(|s| key.as_ref() == Some(&s.key))
-        {
-            let hits = hits.get_or_insert_with(HashSet::new);
-            for mb in &search.mailboxes {
-                if let Ok(ids) =
-                    db.thread_ids_for_uids(&mb.account_id, &mb.mailbox, &mb.uids[..mb.shown])
-                {
-                    hits.extend(ids);
-                }
-            }
-        }
-        self.fts_hits = hits;
-    }
-
-    /// The query, account, and folder a server search would run for now.
+    /// The query, account, folder and scope a server search would run for now.
     fn search_key(&self) -> Option<SearchKey> {
         let query = self.search_query.as_str().trim();
-        if self.demo_mode || query.is_empty() {
+        if self.demo_mode || mail_core::search_query::SearchQuery::parse_now(query).is_empty() {
             return None;
         }
         Some(SearchKey {
             query: query.to_string(),
             account: self.active_account.clone(),
             selection: self.folder_selection.clone(),
+            scope: self.search_ui.scope,
         })
-    }
-
-    /// Server mailboxes the open folder covers, grouped by account. Flagged is
-    /// virtual, so it searches the main mailboxes for flagged matches.
-    fn search_targets(&self) -> Vec<(AccountConfig, Vec<imap_smtp::SearchTarget>)> {
-        let flagged = self.folder_selection == FolderSelection::Role(FolderRole::Flagged);
-        let sources: Vec<(String, String, FolderRole)> = if flagged {
-            self.store
-                .mailboxes
-                .iter()
-                .filter(|mb| {
-                    matches!(
-                        mb.role,
-                        Some(FolderRole::Inbox | FolderRole::Archive | FolderRole::Sent)
-                    )
-                })
-                .filter(|mb| {
-                    self.active_account
-                        .as_deref()
-                        .is_none_or(|a| a == mb.account_id)
-                })
-                .filter_map(|mb| Some((mb.account_id.clone(), mb.name.clone(), mb.role?)))
-                .collect()
-        } else {
-            self.mailboxes_for_selection(&self.folder_selection)
-        };
-        let mut out: Vec<(AccountConfig, Vec<imap_smtp::SearchTarget>)> = Vec::new();
-        for (account_id, mailbox, role) in sources {
-            let target = imap_smtp::SearchTarget {
-                mailbox,
-                role,
-                flagged_only: flagged,
-            };
-            if let Some((_, targets)) = out.iter_mut().find(|(cfg, _)| cfg.id == account_id) {
-                targets.push(target);
-            } else if let Some(cfg) = self.config.accounts.iter().find(|a| a.id == account_id) {
-                out.push((cfg.clone(), vec![target]));
-            }
-        }
-        out
     }
 
     /// Sends the query to the server once typing pauses. Results the server
@@ -2014,6 +1949,7 @@ impl MailApp {
         self.server_search = None;
         self.search_waiting = None;
         self.search_generation += 1;
+        self.search_edited(cx);
         self.ensure_valid_selection(cx);
         cx.notify();
     }
@@ -2306,6 +2242,7 @@ impl MailApp {
         self.allow_remote_images_once = false;
         self.refresh_html_views(cx);
         self.plain_views.clear();
+        self.remember_search();
         self.sync_braille_state(cx);
 
         if was_unread.0 {
@@ -2646,6 +2583,7 @@ impl MailApp {
             for (position, view) in entities.iter().enumerate() {
                 self.watch_plain_block(pkey.clone(), position, view, cx);
             }
+            self.mark_search_matches(&entities, cx);
             self.plain_views.insert(pkey, entities);
         }
     }
@@ -3560,10 +3498,10 @@ impl MailApp {
     }
 
     fn archive_selected(&mut self, cx: &mut Context<Self>) {
-        let source = self.folder_selection.clone();
         let Some(id) = self.selected_thread_id.clone() else {
             return;
         };
+        let source = self.action_source(&id);
         let undo = self.begin_undoable_move(&id);
         if self.store.archive_thread(&id, &source) {
             let undo = self.hold_move(undo, &id, &source, FolderRole::Archive);
@@ -3645,7 +3583,7 @@ impl MailApp {
         let Some(id) = self.selected_thread_id.clone() else {
             return;
         };
-        let source = self.folder_selection.clone();
+        let source = self.action_source(&id);
         if source == FolderSelection::Role(FolderRole::Trash) {
             self.pending_permanent_delete = Some((id, source));
             self.active_input = ActiveInput::None;
@@ -6335,6 +6273,7 @@ impl MailApp {
             ActiveInput::Search => {
                 self.schedule_server_search(cx);
                 self.refresh_search_fts();
+                self.search_edited(cx);
                 self.ensure_valid_selection(cx);
             }
             ActiveInput::Palette => self.palette_index = 0,
@@ -6648,6 +6587,11 @@ impl MailApp {
             }
         }
 
+        // The search box's suggestions take Up, Down, Enter, Tab and Esc while shown.
+        if self.handle_search_suggestion_key(key, ks, cx) {
+            return;
+        }
+
         // Escape always unwinds overlays / active inputs / selection
         if key == "escape" {
             if self.mobile_drawer_open {
@@ -6779,6 +6723,7 @@ impl MailApp {
                         self.search_waiting = None;
                         self.start_server_search(false, cx);
                         self.refresh_search_fts();
+                        self.remember_search();
                         self.ensure_valid_selection(cx);
                         cx.notify();
                     }
@@ -8518,7 +8463,14 @@ impl MailApp {
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
-                                                    .child(sender_name),
+                                                    .child(this.search_marked_sender(
+                                                        sender_name,
+                                                        thread
+                                                            .messages
+                                                            .last()
+                                                            .map_or("", |m| m.from.email.as_str()),
+                                                        &theme_copy,
+                                                    )),
                                             )
                                             .when(msg_count > 1, |row| {
                                                 row.child(
@@ -8578,7 +8530,11 @@ impl MailApp {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .child(thread.subject.clone()),
+                                            .child(this.search_marked(
+                                                thread.subject.clone(),
+                                                search::Part::Subject,
+                                                &theme_copy,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -8636,7 +8592,11 @@ impl MailApp {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(thread.snippet.clone()),
+                                    .child(this.search_marked(
+                                        thread.snippet.clone(),
+                                        search::Part::Body,
+                                        &theme_copy,
+                                    )),
                             );
                         }
 
@@ -8729,6 +8689,9 @@ impl MailApp {
                 .on_scroll_wheel(cx.listener(|this, event, _, cx| {
                     this.handle_mobile_pull_scroll(event, cx);
                 }));
+            container = container
+                .children(self.render_search_scope(theme, true, width, cx))
+                .children(self.render_search_suggestions(theme, true, width, cx));
             container = container.children(self.render_sync_status(theme, true, cx));
             if let Some(pull) = self.render_mobile_pull_indicator(theme, width) {
                 container = container.child(pull);
@@ -8745,6 +8708,11 @@ impl MailApp {
                 } else {
                     search_bar.into_any_element()
                 })
+                .children(
+                    (!self.selection_bar_visible())
+                        .then(|| self.render_search_scope(theme, false, width, cx))
+                        .flatten(),
+                )
                 .children(self.render_error_banner(ErrorScope::List, theme, cx))
                 .children(self.render_sync_status(theme, false, cx));
         }
