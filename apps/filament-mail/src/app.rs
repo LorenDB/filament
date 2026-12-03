@@ -26,6 +26,7 @@ mod send_checks;
 mod shortcuts;
 mod source;
 mod swipe;
+mod unsubscribe;
 
 use mobile::{
     MOBILE_BREAKPOINT_WIDTH, MOBILE_TOP_BAR_HEIGHT, SafeInsets, UiTransition,
@@ -1074,6 +1075,10 @@ pub struct MailApp {
     /// "View source" for one message.
     source_view: Option<SourceView>,
     source_scroll: ScrollHandle,
+    /// The confirm dialog for unsubscribing from a mailing list.
+    unsubscribe_dialog: Option<unsubscribe::UnsubscribeDialog>,
+    /// Senders (account, lowercase address) already unsubscribed from.
+    unsubscribed: HashSet<(String, String)>,
     /// Messages whose header shows every recipient and the full date.
     expanded_headers: HashSet<String>,
     /// The last frame used the single-pane phone layout.
@@ -1362,6 +1367,10 @@ impl MailApp {
         let (config, config_error) =
             AppConfig::load_or_read_only_default(&AppConfig::config_path());
         let db = MailDb::open_default().ok();
+        let db_unsubscribed = db
+            .as_ref()
+            .and_then(|db| db.unsubscribed_senders().ok())
+            .unwrap_or_default();
         // First run asks for an account. The sample inbox is only `--demo`.
         let show_onboarding = config.accounts.is_empty() && !demo_mode;
 
@@ -1574,6 +1583,8 @@ impl MailApp {
             folders_collapsed: false,
             source_view: None,
             source_scroll: ScrollHandle::new(),
+            unsubscribe_dialog: None,
+            unsubscribed: db_unsubscribed,
             expanded_headers: HashSet::new(),
             mobile_layout: false,
             layout_class: LayoutClass::Wide,
@@ -5651,6 +5662,10 @@ impl MailApp {
             self.close_source_view(cx);
             return;
         }
+        if self.unsubscribe_dialog.take().is_some() {
+            cx.notify();
+            return;
+        }
         self.palette_open = false;
         self.palette_query.clear();
         self.add_account_open = false;
@@ -6093,6 +6108,7 @@ impl MailApp {
             || self.move_dialog.is_some()
             || self.folder_dialog.is_some()
             || self.source_view.is_some()
+            || self.unsubscribe_dialog.is_some()
     }
 
     fn set_filter(&mut self, mode: FilterMode, cx: &mut Context<Self>) {
@@ -6545,6 +6561,17 @@ impl MailApp {
         if self.pending_permanent_delete.is_some() {
             match key {
                 "enter" => self.confirm_permanent_delete(cx),
+                "escape" => self.close_dialogs(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // "Unsubscribe from …?" takes every key: Enter unsubscribes, Esc keeps it.
+        if self.unsubscribe_dialog.is_some() {
+            match key {
+                "enter" => self.confirm_unsubscribe(cx),
                 "escape" => self.close_dialogs(cx),
                 _ => {}
             }
@@ -9118,15 +9145,28 @@ impl MailApp {
                     .gap(px(12.0))
                     .child(
                         div()
-                            .text_color(theme.ink)
-                            .text_size(theme.sz(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
                             .min_w_0()
                             .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(msg.from.display_full()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_color(theme.ink)
+                                    .text_size(theme.sz(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(msg.from.display_full()),
+                            )
+                            .children(
+                                (!pinned)
+                                    .then(|| self.unsubscribe_header_control(msg, theme, cx))
+                                    .flatten(),
+                            ),
                     )
                     .child(actions),
             )
@@ -12332,6 +12372,12 @@ impl Render for MailApp {
                 "source",
                 false,
                 self.render_source_view(&theme, viewport_w, viewport_h, cx),
+            ))
+        } else if self.unsubscribe_dialog.is_some() {
+            Some((
+                "unsubscribe",
+                false,
+                self.render_unsubscribe_dialog(&theme, viewport_w, cx),
             ))
         } else if self.add_account_open {
             Some((

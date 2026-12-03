@@ -354,6 +354,12 @@ pub fn seed_store() -> MailStore {
                 imap_mailbox: None,
                 message_id: None,
                 sort_epoch: 16,
+                // The newsletter's List-Unsubscribe headers, with one-click.
+                unsubscribe: Some(crate::unsubscribe::ListUnsubscribe {
+                    uris: vec!["https://harbor.example/unsubscribe/7f3a".to_string()],
+                    one_click: true,
+                    list_name: Some("Harbor Weekly".to_string()),
+                }),
                 ..Default::default()
             }],
         },

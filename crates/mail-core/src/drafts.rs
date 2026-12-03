@@ -289,6 +289,7 @@ impl MailDb {
             raw_html: None,
             has_remote_images: false,
             attachments: content.attachments,
+            unsubscribe: None,
         };
         let thread_key = if threaded {
             assign_thread_key(&tx, &email)?

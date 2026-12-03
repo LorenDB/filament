@@ -1,5 +1,6 @@
 use crate::model::{Address, Attachment, BodyBlock, FolderRole};
-use mail_parser::{DateTime, Mailbox, MessageParser, PartKind};
+use crate::unsubscribe::ListUnsubscribe;
+use mail_parser::{DateTime, HeaderForm, Mailbox, MessageParser, PartKind};
 
 #[derive(Debug, Clone)]
 pub struct ParsedAttachment {
@@ -37,6 +38,8 @@ pub struct ParsedEmail {
     pub raw_html: Option<String>,
     pub has_remote_images: bool,
     pub attachments: Vec<ParsedAttachment>,
+    /// How the message says to leave its list, when it does.
+    pub unsubscribe: Option<ListUnsubscribe>,
 }
 
 fn mailbox_to_address(mb: Mailbox<'_>) -> Address {
@@ -243,6 +246,26 @@ fn format_datetime(dt: DateTime) -> (String, i64) {
     (formatted, dt.to_timestamp())
 }
 
+/// What the message's `List-Unsubscribe` headers offer (decoded and unfolded).
+fn list_unsubscribe(msg: &mail_parser::Message<'_>) -> Option<ListUnsubscribe> {
+    let text = |name: &str| -> Option<String> {
+        let header = msg.headers().get(name)?;
+        let parsed = header.parse_as(HeaderForm::Text);
+        match parsed.value().as_text() {
+            Some(t) => Some(t.to_string()),
+            None => Some(String::from_utf8_lossy(header.raw_value()).into_owned()),
+        }
+    };
+    let list_name = msg
+        .list_id()
+        .and_then(|l| l.first().and_then(|m| m.name().map(str::to_string)));
+    ListUnsubscribe::from_headers(
+        text("List-Unsubscribe").as_deref(),
+        text("List-Unsubscribe-Post").as_deref(),
+        list_name.as_deref(),
+    )
+}
+
 pub fn parse_rfc822(
     raw: &[u8],
     account_id: &str,
@@ -281,6 +304,7 @@ pub fn parse_rfc822(
             raw_html: None,
             has_remote_images: false,
             attachments: Vec::new(),
+            unsubscribe: None,
         };
     };
 
@@ -443,6 +467,7 @@ pub fn parse_rfc822(
         raw_html: html_combined,
         has_remote_images,
         attachments,
+        unsubscribe: list_unsubscribe(&msg),
     }
 }
 

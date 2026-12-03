@@ -249,7 +249,8 @@ impl MailDb {
                 in_reply_to, references_hdr, thread_key, subject, snippet,
                 from_json, to_json, cc_json, reply_to_json,
                 timestamp, sort_epoch, unread, flagged,
-                body_blocks_json, raw_html, has_remote_images, attachments_json, bcc_json
+                body_blocks_json, raw_html, has_remote_images, attachments_json, bcc_json,
+                unsubscribe_json
              FROM messages
              ORDER BY sort_epoch ASC, imap_uid ASC",
         )?;
@@ -282,6 +283,7 @@ impl MailDb {
                 has_remote_images: row.get::<_, i64>(21)? != 0,
                 att_json: row.get(22)?,
                 bcc_json: row.get(23)?,
+                unsubscribe_json: row.get(24)?,
             })
         })?;
 
@@ -849,6 +851,7 @@ impl MailDb {
             raw_html: None,
             has_remote_images: false,
             attachments,
+            unsubscribe: None,
         };
         let tx = self.conn.transaction()?;
         let thread_key = match thread_key_override {
@@ -1158,6 +1161,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (6, "full-composer fields kept with a quick reply", migrate_v6_reply_compose),
     (7, "changes waiting for the server", crate::pending_ops::create_table),
     (8, "search recipients and attachment names", migrate_v8_search_recipients),
+    (9, "list-unsubscribe headers and unsubscribed senders", migrate_v9_unsubscribe),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1276,6 +1280,25 @@ fn migrate_v8_search_recipients(tx: &Transaction<'_>) -> anyhow::Result<()> {
          FROM messages_fts_v7 AS f CROSS JOIN messages AS m ON m.id = f.msg_id;
          DROP TABLE messages_fts_v7;"
     ))?;
+    Ok(())
+}
+
+/// Messages keep what their `List-Unsubscribe` headers offer (JSON, NULL for
+/// none), and the senders the person unsubscribed from are remembered. Cached
+/// messages have no such headers until their next sync reads them again: the
+/// raw message is not kept to backfill from.
+fn migrate_v9_unsubscribe(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    if !column_exists(tx, "messages", "unsubscribe_json")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN unsubscribe_json TEXT")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS unsubscribed_senders (
+            account_id TEXT NOT NULL,
+            email TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            PRIMARY KEY(account_id, email)
+         );",
+    )?;
     Ok(())
 }
 
@@ -1615,6 +1638,7 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
     let cc_json = serde_json::to_string(&email.cc)?;
     let bcc_json = serde_json::to_string(&email.bcc)?;
     let reply_to_json = serde_json::to_string(&email.reply_to)?;
+    let unsubscribe_json = email.unsubscribe.as_ref().map(serde_json::to_string).transpose()?;
     let blocks_json = serde_json::to_string(&email.body_blocks)?;
     let att_metas: Vec<Attachment> = email.attachments.iter().map(|a| a.meta.clone()).collect();
     let att_json = serde_json::to_string(&att_metas)?;
@@ -1650,14 +1674,14 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
             subject, snippet, from_json, to_json, cc_json,
             timestamp, sort_epoch, unread, flagged,
             body_blocks_json, raw_html, has_remote_images, attachments_json,
-            reply_to_json, bcc_json
+            reply_to_json, bcc_json, unsubscribe_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22,
-            ?23, ?24
+            ?23, ?24, ?25
         )
         ON CONFLICT(id) DO UPDATE SET
             folder = excluded.folder,
@@ -1670,6 +1694,7 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
             references_hdr = excluded.references_hdr,
             reply_to_json = excluded.reply_to_json,
             bcc_json = excluded.bcc_json,
+            unsubscribe_json = excluded.unsubscribe_json,
             body_blocks_json = excluded.body_blocks_json,
             raw_html = excluded.raw_html,
             has_remote_images = excluded.has_remote_images,
@@ -1699,6 +1724,7 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
             att_json,
             reply_to_json,
             bcc_json,
+            unsubscribe_json,
         ],
     )?;
 
@@ -1838,6 +1864,7 @@ struct StoredRow {
     raw_html: Option<String>,
     has_remote_images: bool,
     att_json: String,
+    unsubscribe_json: Option<String>,
 }
 
 impl StoredRow {
@@ -1954,6 +1981,7 @@ fn build_message(mut group: Vec<StoredRow>, now: &jiff::Zoned) -> Message {
         folder: best.folder,
         unread,
         flagged,
+        unsubscribe: best.unsubscribe_json.and_then(|j| serde_json::from_str(&j).ok()),
         copies,
     }
 }
@@ -3028,7 +3056,7 @@ PDF\r\n\
         assert!(err.contains("schema version 7"), "{err}");
 
         let db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
         let fts_row = |id: &str| -> (String, Option<String>, String) {
             db.conn
                 .query_row(
@@ -3077,6 +3105,75 @@ PDF\r\n\
         drop(db);
         let ro = MailDb::open_read_only(&path).unwrap();
         assert_eq!(ro.load_threads().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn migration_9_keeps_list_unsubscribe_headers_and_unsubscribed_senders() {
+        let tmp = TempDir::new("migrate-v9");
+        let path = tmp.0.join("mail.db");
+        {
+            let mut db = tmp.db();
+            db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 20)).unwrap();
+            // Back to how version 8 left a cache.
+            db.conn
+                .execute_batch(
+                    "DROP TABLE unsubscribed_senders;
+                     ALTER TABLE messages DROP COLUMN unsubscribe_json;
+                     PRAGMA user_version = 8;",
+                )
+                .unwrap();
+        }
+        // Filament MCP and bug reports wait for the app to migrate it.
+        let err = MailDb::open_read_only(&path).err().unwrap().to_string();
+        assert!(err.contains("schema version 8"), "{err}");
+
+        let mut db = MailDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1, "cached mail survives");
+        assert_eq!(threads[0].messages[0].unsubscribe, None, "old rows have no list headers");
+
+        // A message synced from now on keeps them, and a re-sync updates them.
+        let with_list = inbox(
+            2,
+            &[
+                ("Message-ID", "<b@x>"),
+                ("List-Unsubscribe", "<https://list.example/u/1>"),
+                ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+            ],
+            21,
+        );
+        db.upsert_parsed_email(&with_list).unwrap();
+        let unsub = |db: &MailDb| {
+            db.load_threads()
+                .unwrap()
+                .into_iter()
+                .flat_map(|t| t.messages)
+                .find(|m| m.id == row(2))
+                .unwrap()
+                .unsubscribe
+        };
+        let got = unsub(&db).expect("kept with the message");
+        assert_eq!(got.uris, ["https://list.example/u/1"]);
+        assert!(got.one_click);
+        db.upsert_parsed_email(&inbox(2, &[("Message-ID", "<b@x>")], 21)).unwrap();
+        assert_eq!(unsub(&db), None, "a re-sync replaces it");
+
+        assert!(db.unsubscribed_senders().unwrap().is_empty());
+        db.mark_unsubscribed(ACC, "News@Harbor.example").unwrap();
+        db.mark_unsubscribed(ACC, "news@harbor.example").unwrap();
+        assert_eq!(
+            db.unsubscribed_senders().unwrap(),
+            HashSet::from([(ACC.to_string(), "news@harbor.example".to_string())])
+        );
+        drop(db);
+
+        // Reopening changes nothing, and the cache opens read-only again.
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.unsubscribed_senders().unwrap().len(), 1);
+        drop(db);
+        let ro = MailDb::open_read_only(&path).unwrap();
+        assert_eq!(ro.load_threads().unwrap().len(), 2);
     }
 
     #[test]
@@ -3259,7 +3356,7 @@ PDF\r\n\
         let db = MailDb::open(&path).unwrap();
         let took = start.elapsed();
         eprintln!("migration 8 over {n} messages took {took:?}");
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
         let start = std::time::Instant::now();
         let found = search_rows(&db, "to:priya filename:report");
         eprintln!("searching took {:?}", start.elapsed());

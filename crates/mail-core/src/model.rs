@@ -427,6 +427,8 @@ pub struct Message {
     pub folder: FolderRole,
     pub unread: bool,
     pub flagged: bool,
+    /// How the message says to leave its mailing list, when it does.
+    pub unsubscribe: Option<crate::unsubscribe::ListUnsubscribe>,
     /// Every stored copy, including the preferred one. Empty means the message
     /// only exists where its top-level `folder`/`imap_mailbox` say.
     pub copies: Vec<MessageCopy>,

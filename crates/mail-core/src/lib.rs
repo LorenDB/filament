@@ -20,6 +20,7 @@ pub mod secrets;
 pub mod storage;
 pub mod sync_state;
 pub mod ui_state;
+pub mod unsubscribe;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
 pub use drafts::ReplyCompose;
@@ -34,5 +35,6 @@ pub use inbox_watch::InboxWatcher;
 pub use pending_ops::{HeldChanges, PendingOp};
 pub use provider::{MailProvider, SendDraft, SyncEvent};
 pub use storage::{MailDb, RowState};
+pub use unsubscribe::{ListUnsubscribe, UnsubscribeMethod};
 pub use sync_state::{MailboxSyncState, ServerFlags, UidValidityCheck};
 pub use ui_state::{PaneState, RecentSearches, WindowState};

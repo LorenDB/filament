@@ -94,7 +94,7 @@ pub(super) fn sender_initial(name: &str) -> String {
 }
 
 /// A check mark filling `size` square.
-fn check_mark(size: f32, color: Hsla) -> AnyElement {
+pub(super) fn check_mark(size: f32, color: Hsla) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {

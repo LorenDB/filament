@@ -102,6 +102,8 @@ pub(super) enum ContextAction {
     CopyLink,
     ExportBugReport,
     ViewSource,
+    /// Unsubscribe from the message's mailing list.
+    Unsubscribe,
     /// Print the conversation or message.
     Print,
     /// Save the conversation or message as PDF.
@@ -651,7 +653,7 @@ impl MailApp {
         Some(deferred(layer).with_priority(1).into_any_element())
     }
 
-    fn find_message(&self, message_id: &str) -> Option<&Message> {
+    pub(super) fn find_message(&self, message_id: &str) -> Option<&Message> {
         self.store
             .threads
             .iter()
@@ -856,6 +858,9 @@ impl MailApp {
                 let has_html = msg.is_some_and(|m| m.raw_html.is_some());
                 m.item_enabled("Copy text", None, A::CopyMessageText, msg.is_some());
                 m.item("View source", None, A::ViewSource);
+                if msg.is_some_and(|m| self.unsubscribe_method(m).is_some()) {
+                    m.item("Unsubscribe\u{2026}", None, A::Unsubscribe);
+                }
                 if PRINTING {
                     m.separator();
                     m.item_enabled("Print message…", None, A::Print, msg.is_some());
@@ -984,6 +989,12 @@ impl MailApp {
             self.find_message(message_id).is_some(),
         );
         m.item("View source", None, A::ViewSource);
+        if self
+            .find_message(message_id)
+            .is_some_and(|m| self.unsubscribe_method(m).is_some())
+        {
+            m.item("Unsubscribe\u{2026}", None, A::Unsubscribe);
+        }
         if PRINTING {
             m.separator();
             m.item_enabled(
@@ -1134,6 +1145,14 @@ impl MailApp {
                 | T::MessageMenu(message_id) = target
                 {
                     self.open_source_view(message_id, cx);
+                }
+            }
+            A::Unsubscribe => {
+                if let T::Message { message_id, .. }
+                | T::HtmlBody { message_id, .. }
+                | T::MessageMenu(message_id) = target
+                {
+                    self.open_unsubscribe_dialog(message_id, cx);
                 }
             }
             A::ToggleOriginalColors => {
@@ -1595,7 +1614,7 @@ pub(super) fn restrict_to_owner(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn xdg_open(target: &str) -> std::io::Result<()> {
+pub(super) fn xdg_open(target: &str) -> std::io::Result<()> {
     #[cfg(target_os = "android")]
     {
         mail_core::oauth::open_browser(target)
