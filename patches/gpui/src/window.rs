@@ -863,6 +863,7 @@ pub struct Window {
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
+    last_input_was_keyboard: bool,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -1252,6 +1253,7 @@ impl Window {
             hovered,
             needs_present,
             last_input_timestamp,
+            last_input_was_keyboard: false,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
@@ -1884,6 +1886,13 @@ impl Window {
     /// Obtain whether default has been prevented for the event currently being dispatched.
     pub fn default_prevented(&self) -> bool {
         self.default_prevented
+    }
+
+    /// Whether the window's most recent key or button press came from the keyboard
+    /// rather than a pointer or a touch, so keyboard focus should be drawn (CSS
+    /// `:focus-visible`). A key press makes it true, a mouse button or a tap false.
+    pub fn last_input_was_keyboard(&self) -> bool {
+        self.last_input_was_keyboard
     }
 
     /// Determine whether the given action is available along the dispatch path to the currently focused element.
@@ -3586,6 +3595,18 @@ impl Window {
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         self.last_input_timestamp.set(Instant::now());
+        let keyboard = match &event {
+            PlatformInput::KeyDown(_) => Some(true),
+            PlatformInput::MouseDown(_) => Some(false),
+            _ => None,
+        };
+        if let Some(keyboard) = keyboard
+            && keyboard != self.last_input_was_keyboard
+        {
+            self.last_input_was_keyboard = keyboard;
+            // Focus rings drawn for keyboard focus appear or go away.
+            self.refresh();
+        }
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.

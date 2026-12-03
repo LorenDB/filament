@@ -1,5 +1,6 @@
 pub mod braille;
 pub mod components;
+pub mod control;
 pub mod fonts;
 pub mod icons;
 pub mod input;
@@ -20,6 +21,12 @@ pub use components::{
     fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped, fl_icon_button_untipped_hover,
     fl_kbd, fl_notice, fl_notice_dismissible, fl_notice_stacked, fl_panel, fl_spinner,
     fl_square_button, fl_status_square, fl_tooltip, fl_window_maximize_glyph, with_crop_brackets,
+};
+pub use control::{
+    DISABLED_OPACITY, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, FieldState, FlControl, FlField,
+    FlFocusRoot, InertScope, KeyboardReach, fl_control_focused, fl_error_mark, fl_focus_home,
+    fl_focus_ring_box, fl_focus_root_now, fl_focus_step, fl_inert_scope, fl_route_control_key,
+    is_press_key, tab_direction,
 };
 pub use fonts::{BUNDLED_FONTS, register_bundled_fonts};
 pub use icons::{ICON_SIZE, Icon, fl_icon};

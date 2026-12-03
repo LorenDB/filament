@@ -632,7 +632,7 @@ impl MailApp {
                         .px(px(10.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if search_focused { theme.sig } else { theme.line })
+                        .fl_field_edge(FieldState::focused(search_focused), theme)
                         .flex()
                         .items_center()
                         .overflow_hidden()

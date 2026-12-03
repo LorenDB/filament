@@ -225,7 +225,7 @@ impl WallpapersApp {
 
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_pref.resolve(window.appearance());
-        window.focus(&self.focus_handle);
+        filament_ui::fl_focus_home(&self.focus_handle, window, cx);
         self.detect_screen(window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_pref == ThemePreference::System {
@@ -503,20 +503,35 @@ impl WallpapersApp {
         self.focus_control(rows[next], cx);
     }
 
-    /// Tab: the first control of the next (or previous) section.
-    fn step_section(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let rows = Control::visible(&self.recipe);
+    /// The first control of each section the recipe shows.
+    fn section_firsts(&self) -> Vec<Control> {
         let mut firsts: Vec<Control> = Vec::new();
-        for c in &rows {
+        for c in Control::visible(&self.recipe) {
             if firsts.last().is_none_or(|l| l.section() != c.section()) {
-                firsts.push(*c);
+                firsts.push(c);
             }
         }
+        firsts
+    }
+
+    /// Tab: the first control of the next (or previous) section. Past the last
+    /// section (or before the first) focus moves on to the window's buttons, and
+    /// Tab comes back round to the panel after them.
+    fn step_section(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let firsts = self.section_firsts();
         let current = firsts
             .iter()
             .position(|c| c.section() == self.focused.section())
             .unwrap_or(0) as i32;
-        let next = (current + delta).rem_euclid(firsts.len() as i32) as usize;
+        let next = current + delta;
+        if !(0..firsts.len() as i32).contains(&next) {
+            filament_ui::fl_focus_step(delta > 0, window);
+            if !self.focus_handle.is_focused(window) {
+                cx.notify();
+                return;
+            }
+        }
+        let next = next.rem_euclid(firsts.len() as i32) as usize;
         self.focus_control(firsts[next], cx);
     }
 
@@ -1109,6 +1124,27 @@ impl WallpapersApp {
         if ks.modifiers.alt {
             return;
         }
+        // A button tabbed to: Tab moves on, back round into the panel after the last
+        // one; any other key returns to the panel and does what it always does.
+        if filament_ui::fl_control_focused(&self.focus_handle, window, cx) {
+            if let Some(forward) = filament_ui::tab_direction(ks) {
+                filament_ui::fl_focus_step(forward, window);
+                if self.focus_handle.is_focused(window) {
+                    let firsts = self.section_firsts();
+                    let to = if forward {
+                        firsts.first()
+                    } else {
+                        firsts.last()
+                    };
+                    if let Some(&control) = to {
+                        self.focus_control(control, cx);
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
+            window.focus(&self.focus_handle);
+        }
         let key = canonical_key(&ks.key);
         let back = if shift { -1 } else { 1 };
         let focused = self.focused;
@@ -1125,7 +1161,7 @@ impl WallpapersApp {
             (true, "q" | "w") => self.close(window),
             (false, "up" | "k") => self.move_focus(-1, cx),
             (false, "down" | "j") => self.move_focus(1, cx),
-            (false, "tab") => self.step_section(back, cx),
+            (false, "tab") => self.step_section(back, window, cx),
             (false, "left" | "h") => self.adjust(focused, -1, shift, cx),
             (false, "right" | "l") => self.adjust(focused, 1, shift, cx),
             (false, "home") => self.slider_to_end(focused, false, cx),

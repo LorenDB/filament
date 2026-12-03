@@ -479,6 +479,7 @@ impl MailApp {
                     .items_center()
                     .gap(px(10.0))
                     .cursor_pointer()
+                    .fl_focusable(theme)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(d) = &mut this.unsubscribe_dialog {
                             d.archive_existing = !d.archive_existing;

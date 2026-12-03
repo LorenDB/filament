@@ -16,6 +16,7 @@ use filament_ui::{
     fl_status_square, fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
     menu_first_selectable, menu_step,
 };
+use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
 use futures::StreamExt;
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, Context, CursorStyle, Decorations, DispatchPhase, Div,
@@ -607,6 +608,9 @@ impl FolderRoot {
 
 pub struct EditApp {
     focus_handle: FocusHandle,
+    /// Escape was just pressed in the editor, so Tab leaves it for the window's
+    /// buttons instead of indenting.
+    tab_leaves_editor: bool,
     field: Entity<BrailleField>,
     config: EditorConfig,
     theme_pref: ThemePreference,
@@ -725,6 +729,7 @@ impl EditApp {
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
+            tab_leaves_editor: false,
             field,
             sidebar_open: config.sidebar_open,
             focus_mode: config.focus_mode,
@@ -789,7 +794,7 @@ impl EditApp {
         self.system_appearance = window.appearance();
         self.theme_mode = self.theme_pref.resolve(self.system_appearance);
         self.sync_field_theme(cx);
-        window.focus(&self.focus_handle);
+        filament_ui::fl_focus_home(&self.focus_handle, window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             this.system_appearance = window.appearance();
             if this.theme_pref == ThemePreference::System {
@@ -2533,7 +2538,7 @@ impl EditApp {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
@@ -2541,6 +2546,21 @@ impl EditApp {
         let shift = ks.modifiers.shift;
         let key_owned = canonical_key(&ks.key);
         let key = key_owned.as_str();
+
+        // A button tabbed to: Tab moves on, and any other key gives focus back to
+        // the text and then does what it always does.
+        if filament_ui::fl_route_control_key(&self.focus_handle, ks, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // Tab indents in the editor; right after Escape it moves to the buttons.
+        if std::mem::take(&mut self.tab_leaves_editor)
+            && let Some(forward) = filament_ui::tab_direction(ks)
+        {
+            cx.stop_propagation();
+            filament_ui::fl_focus_step(forward, window);
+            return;
+        }
 
         if key == "escape" && self.cancel_text_drag(cx) {
             cx.stop_propagation();
@@ -2645,6 +2665,7 @@ impl EditApp {
                 cx.notify();
                 return;
             }
+            self.tab_leaves_editor = self.active_input == ActiveInput::Editor;
         }
 
         // Command Palette input
@@ -4042,13 +4063,14 @@ impl EditApp {
             .w(theme.sp(32.0))
             .h(theme.sp(32.0))
             .border_1()
-            .border_color(if on { theme.sig } else { theme.line })
+            .border_color(if on { theme.sig } else { theme.line2 })
             .bg(if on { theme.selected } else { theme.surf })
             .text_size(theme.sz(12.5))
             .font_family(FONT_MONO)
             .text_color(if on { theme.ink } else { theme.mute })
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
+            .fl_focusable(theme)
             .tooltip(fl_tooltip(tip, Some(kbd.into()), theme))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_find_option(option, cx)))
             .child(label)
@@ -4076,15 +4098,9 @@ impl EditApp {
             .px(px(8.0))
             .flex()
             .items_center()
+            .gap(px(6.0))
             .bg(theme.bg)
-            .border_1()
-            .border_color(if invalid {
-                theme.danger
-            } else if focused {
-                theme.sig
-            } else {
-                theme.line
-            })
+            .fl_field_edge(FieldState::focused(focused).error(invalid), theme)
             .cursor(CursorStyle::IBeam)
             .map(|d| self.field_mouse_handlers(d, input, cx))
             .child(div().flex_1().min_w_0().child(buffer.render_content(
@@ -4096,6 +4112,9 @@ impl EditApp {
                 18.0,
                 theme,
             )))
+            // Not colour alone: the mark says the pattern is wrong, and the find bar
+            // says why.
+            .when(invalid, |d| d.child(filament_ui::fl_error_mark(theme)))
     }
 
     fn render_find_bar(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -4202,7 +4221,7 @@ impl EditApp {
                     None,
                     theme,
                 )
-                .when(!can_step, |d| d.opacity(0.4))
+                .fl_disabled(!can_step)
                 .on_click(cx.listener(|this, _, _, cx| this.step_find(-1, cx))),
             )
             .child(
@@ -4215,7 +4234,7 @@ impl EditApp {
                     None,
                     theme,
                 )
-                .when(!can_step, |d| d.opacity(0.4))
+                .fl_disabled(!can_step)
                 .on_click(cx.listener(|this, _, _, cx| this.step_find(1, cx))),
             )
             .child(
@@ -4392,8 +4411,7 @@ impl EditApp {
             .px(px(8.0))
             .py(px(6.0))
             .bg(theme.bg)
-            .border_1()
-            .border_color(if is_focused { theme.sig } else { theme.line })
+            .fl_field_edge(FieldState::focused(is_focused), theme)
             .cursor(CursorStyle::IBeam)
             .map(|d| self.field_mouse_handlers(d, input, cx))
             .child(buf.render_content(placeholder, is_focused, false, false, 12.5, 18.0, theme))
@@ -4457,13 +4475,14 @@ impl EditApp {
                     .py(px(6.0))
                     .bg(theme.bg)
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(theme.line2)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .hover(|s| s.border_color(theme.line2).bg(theme.hover))
+                    .hover(|s| s.border_color(theme.ink).bg(theme.hover))
+                    .fl_focusable(theme)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_palette_action(PaletteAction::ToggleFrontmatterCollapse, cx);
                     }))
@@ -4510,13 +4529,14 @@ impl EditApp {
                                 .py(px(8.0))
                                 .bg(theme.bg)
                                 .border_1()
-                                .border_color(if val { theme.sig } else { theme.line })
+                                .border_color(if val { theme.sig } else { theme.line2 })
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .fl_focusable(theme)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_fm_bool(idx, cx);
                                 }))
@@ -4642,12 +4662,13 @@ impl EditApp {
                             .py(px(3.0))
                             .bg(theme.bg)
                             .border_1()
-                            .border_color(theme.line)
+                            .border_color(theme.line2)
                             .font_family(FONT_MONO)
                             .text_size(theme.sz(11.0))
                             .text_color(theme.mute)
                             .cursor_pointer()
-                            .hover(|s| s.border_color(theme.sig).text_color(theme.ink))
+                            .hover(|s| s.border_color(theme.ink).text_color(theme.ink))
+                            .fl_focusable(theme)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let value = match v {
                                     FrontmatterValue::Date(_) => FrontmatterValue::Date(hugo_now()),
@@ -5155,6 +5176,11 @@ impl EntityInputHandler for EditApp {
 
 impl Render for EditApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A prompt, menu or the palette gets the keys only while the window, not a
+        // button tabbed to before, has focus.
+        if self.palette_open || self.context_menu.is_some() || self.confirm.is_some() {
+            filament_ui::fl_focus_root_now(&self.focus_handle, window, cx);
+        }
         let theme = FilamentTheme::from_mode(self.theme_mode).with_scale(self.zoom_scale());
         let title = self.doc.window_title();
         if title != self.window_title {
@@ -5299,7 +5325,7 @@ impl Render for EditApp {
         let app_frame = div()
             .id("filament-edit-root")
             .font_family(FONT_SANS)
-            .track_focus(&self.focus_handle)
+            .fl_focus_root(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {

@@ -645,7 +645,7 @@ impl MailApp {
             let part_index = *part_index;
             let key = PictureKey::part(&msg.id, part_index, TILE_THUMB_SIDE);
             let state = self.picture_state(&key, &att.filename, cx);
-            let (hover_border, pressed) = (theme.line2, theme.pressed);
+            let (hover_border, pressed) = (theme.ink, theme.pressed);
             let picture: AnyElement = match state {
                 PictureState::Ready(picture) => img(picture.image)
                     .size_full()
@@ -670,11 +670,12 @@ impl MailApp {
                     .flex()
                     .flex_col()
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(theme.line2)
                     .bg(theme.surf)
                     .cursor_pointer()
                     .hover(move |s| s.border_color(hover_border))
                     .active(move |s| s.bg(pressed))
+                    .fl_focusable(theme)
                     .context_menu(
                         ContextTarget::Attachment {
                             message_id: msg.id.clone(),

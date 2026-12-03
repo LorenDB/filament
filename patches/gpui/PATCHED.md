@@ -126,5 +126,19 @@ Changes from upstream:
   no movement and `TouchPhase::Ended`, as touchscreen drags do (without a
   fling). Wheels, wheel tilt and other continuous sources still send `Moved`
   only. X11 touchpads still scroll in lines, without phases.
+- `src/window.rs`, `src/elements/div.rs`: keyboard focus rings. Upstream has no
+  way for an element to draw outside its own box depending on its focus, and no
+  record of whether the last input came from the keyboard, which a ring drawn
+  only for keyboard focus needs. `Window::last_input_was_keyboard` is set by each
+  key press and cleared by each mouse button press (taps arrive as presses); a
+  change refreshes the window. `InteractiveElement::focus_ring(color, width,
+  offset)` paints a `width` outline `offset` outside the element's bounds
+  (inside if negative) after the element and its children, while the element
+  is focused and the last input was a key press (CSS `:focus-visible`). A
+  transparent colour paints nothing. `filament-ui`'s controls use it for the
+  1px `sig` ring 2px outside their edge (`crates/filament-ui/src/control.rs`).
+  `InteractiveElement::hover` replaces an earlier hover style instead of
+  asserting in debug builds that there was none, so `fl_disabled` can turn a
+  finished button's hover off.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

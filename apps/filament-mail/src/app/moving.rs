@@ -494,7 +494,7 @@ impl MailApp {
                     .px(px(12.0))
                     .bg(theme.bg)
                     .border_1()
-                    .border_color(if filter_focused { theme.sig } else { theme.line })
+                    .fl_field_edge(FieldState::focused(filter_focused), theme)
                     .flex()
                     .items_center()
                     .editor_pointer(ActiveInput::MoveFilter, cx)

@@ -819,7 +819,7 @@ impl MailApp {
                 .items_center()
                 .flex_shrink_0()
                 .border_1()
-                .border_color(if on { theme.sig } else { theme.line })
+                .border_color(if on { theme.sig } else { theme.line2 })
                 .bg(if on { theme.selected } else { theme.surf })
                 .text_color(if on { theme.ink } else { theme.mute })
                 .text_size(theme.sz(if mobile { 13.0 } else { 12.0 }))
@@ -827,6 +827,7 @@ impl MailApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .fl_focusable(theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_search_scope(scope, cx)))
                 .child(label)
         };

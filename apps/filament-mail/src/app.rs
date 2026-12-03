@@ -62,6 +62,7 @@ use filament_ui::{
     fl_spinner, fl_square_button, fl_status_square, fl_tooltip, fl_window_maximize_glyph,
     fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
+use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Decorations,
     DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent,
@@ -1710,7 +1711,7 @@ impl MailApp {
 
     /// Connects a newly opened main window: focus, theme changes, and saving its size.
     pub(crate) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_handle.focus(window);
+        filament_ui::fl_focus_home(&self.focus_handle, window, cx);
         self.sync_system_appearance(window.appearance(), cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             this.sync_system_appearance(window.appearance(), cx);
@@ -6462,9 +6463,26 @@ impl MailApp {
             self.shortcut_recording = None;
         }
 
+        // A button tabbed to: Tab moves on, and any other key gives focus back to the
+        // window and then does what it always does.
+        if filament_ui::fl_route_control_key(&self.focus_handle, ks, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
         // An open context menu is modal and takes every key.
         if self.context_menu.is_some() {
             self.context_menu_key(ks, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Without a text field taking the keys, Tab and Shift+Tab step through the
+        // window's buttons (in an open dialog, only its own).
+        if self.active_input == ActiveInput::None
+            && let Some(forward) = filament_ui::tab_direction(ks)
+        {
+            filament_ui::fl_focus_step(forward, window);
             cx.stop_propagation();
             return;
         }
@@ -7124,6 +7142,8 @@ impl MailApp {
         let mut left_cluster = div()
             .pl(px(12.0))
             .pr(px(12.0))
+            // Room for the sidebar button's focus ring, which `overflow_hidden` would clip.
+            .py(px(4.0))
             .flex_1()
             .min_w_0()
             .overflow_hidden()
@@ -7297,7 +7317,7 @@ impl MailApp {
                         ButtonVariant::Secondary,
                         theme,
                     )
-                    .when(all_default, |b| b.opacity(0.5).cursor_default())
+                    .fl_disabled(all_default)
                     .when(!all_default, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
                             this.config.shortcuts.clear();
@@ -8205,11 +8225,6 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let search_focused = self.active_input == ActiveInput::Search;
-        let search_border = if search_focused {
-            theme.sig
-        } else {
-            theme.line
-        };
 
         let filter_active = self.filter_mode != FilterMode::All;
         let filter_menu_open = self
@@ -8226,13 +8241,18 @@ impl MailApp {
             .items_center()
             .gap(px(6.0))
             .border_1()
-            .border_color(if filter_active { theme.sig } else { theme.line })
+            .border_color(if filter_active {
+                theme.sig
+            } else {
+                theme.line2
+            })
             .bg(if filter_menu_open { theme.selected } else { theme.surf })
             .text_color(if filter_active { theme.ink } else { theme.mute })
             .text_size(theme.sz(12.5))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
             .active(|s| s.bg(theme.pressed))
+            .fl_focusable(theme)
             .when(!filter_menu_open, |b| {
                 b.tooltip(fl_tooltip("Filter conversations", None, theme))
             })
@@ -8259,8 +8279,7 @@ impl MailApp {
                     .min_w_0()
                     .px(px(10.0))
                     .bg(theme.surf)
-                    .border_1()
-                    .border_color(search_border)
+                    .fl_field_edge(FieldState::focused(search_focused), theme)
                     .flex()
                     .flex_row()
                     .items_center()
@@ -10202,7 +10221,7 @@ impl MailApp {
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if name_active { theme.sig } else { theme.line })
+                        .fl_field_edge(FieldState::focused(name_active), theme)
                         .flex()
                         .items_center()
                         .editor_pointer(ActiveInput::AddDisplayName, cx)
@@ -10230,7 +10249,7 @@ impl MailApp {
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if email_active { theme.sig } else { theme.line })
+                        .fl_field_edge(FieldState::focused(email_active), theme)
                         .flex()
                         .items_center()
                         .editor_pointer(ActiveInput::AddEmail, cx)
@@ -10272,7 +10291,7 @@ impl MailApp {
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if secret_active { theme.sig } else { theme.line })
+                        .fl_field_edge(FieldState::focused(secret_active), theme)
                         .flex()
                         .items_center()
                         .editor_pointer(
@@ -10334,7 +10353,7 @@ impl MailApp {
                                 .px(px(12.0))
                                 .bg(theme.bg)
                                 .border_1()
-                                .border_color(if imap_active { theme.sig } else { theme.line })
+                                .fl_field_edge(FieldState::focused(imap_active), theme)
                                 .flex()
                                 .items_center()
                                 .editor_pointer(ActiveInput::AddImapHost, cx)
@@ -10372,7 +10391,7 @@ impl MailApp {
                                 .px(px(12.0))
                                 .bg(theme.bg)
                                 .border_1()
-                                .border_color(if smtp_active { theme.sig } else { theme.line })
+                                .fl_field_edge(FieldState::focused(smtp_active), theme)
                                 .flex()
                                 .items_center()
                                 .editor_pointer(ActiveInput::AddSmtpHost, cx)
@@ -10909,6 +10928,9 @@ impl MailApp {
                     .text_size(theme.sz(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
+                    // The scrolling row of a narrow dialog would clip a ring drawn outside.
+                    .when(mobile, |d| d.fl_focusable_inset(theme))
+                    .when(!mobile, |d| d.fl_focusable(theme))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_tab = tab;
                         this.shortcut_recording = None;
@@ -11123,11 +11145,7 @@ impl MailApp {
                                             .px(px(10.0))
                                             .bg(theme.bg)
                                             .border_1()
-                                            .border_color(if field_active {
-                                                theme.sig
-                                            } else {
-                                                theme.line
-                                            })
+                                            .fl_field_edge(FieldState::focused(field_active), theme)
                                             .flex()
                                             .items_center()
                                             .editor_pointer(ActiveInput::SettingsDisplayName, cx)
@@ -11258,7 +11276,7 @@ impl MailApp {
                     .child(
                         fl_button("set-zoom-out", "−", None, ButtonVariant::Secondary, theme)
                             .h(theme.target(32.0))
-                            .when(zoom_pct <= MIN_ZOOM_PERCENT, |b| b.opacity(0.45))
+                            .fl_disabled(zoom_pct <= MIN_ZOOM_PERCENT)
                             .tooltip(fl_tooltip(
                                 "Decrease text size",
                                 self.hint(Command::ZoomOut),
@@ -11289,7 +11307,7 @@ impl MailApp {
                     .child(
                         fl_button("set-zoom-in", "+", None, ButtonVariant::Secondary, theme)
                             .h(theme.target(32.0))
-                            .when(zoom_pct >= MAX_ZOOM_PERCENT, |b| b.opacity(0.45))
+                            .fl_disabled(zoom_pct >= MAX_ZOOM_PERCENT)
                             .tooltip(fl_tooltip(
                                 "Increase text size",
                                 self.hint(Command::ZoomIn),
@@ -11551,7 +11569,7 @@ impl MailApp {
                                         .p(px(10.0))
                                         .bg(theme.bg)
                                         .border_1()
-                                        .border_color(if active { theme.sig } else { theme.line })
+                                        .fl_field_edge(FieldState::focused(active), theme)
                                         .editor_pointer(ActiveInput::SettingsSignature, cx)
                                         .child(self.signature_buffer.render_content(
                                             "Signature text",
@@ -12099,6 +12117,12 @@ impl Render for MailApp {
         // The empty state's placeholder sets it again if it is still shown.
         self.field_slot.clear();
         self.app_menu_bounds.set(None);
+        // A text field or an open menu gets the keys only while the window, not a
+        // button tabbed to before, has focus. Under a dialog, buttons are out of Tab order.
+        if self.active_input != ActiveInput::None || self.context_menu.is_some() {
+            filament_ui::fl_focus_root_now(&self.focus_handle, window, cx);
+        }
+        let inert = filament_ui::fl_inert_scope(self.dialog_open());
 
         let want_kb = self.active_input != ActiveInput::None;
         if want_kb != self.last_soft_keyboard {
@@ -12258,7 +12282,7 @@ impl Render for MailApp {
         let mut app_frame = div()
             .id("filament-mail-root")
             .font_family(FONT_SANS)
-            .track_focus(&self.focus_handle)
+            .fl_focus_root(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_text_drag_up))
             .size_full()
@@ -12304,10 +12328,7 @@ impl Render for MailApp {
                 )
             });
 
-        // The picture viewer covers the window; a dialog raised meanwhile goes over it.
-        if self.image_viewer.is_some() {
-            app_frame = app_frame.child(self.render_image_viewer(&theme, window, cx));
-        }
+        drop(inert);
         let dialog = if self.send_check.is_some() {
             Some(("send-check", false, self.render_send_check(&theme, viewport_w, cx)))
         } else if self.quit_prompt {
@@ -12367,6 +12388,12 @@ impl Render for MailApp {
         } else {
             None
         };
+        // The picture viewer covers the window; a dialog raised meanwhile goes over it
+        // (and keeps Tab to itself).
+        if self.image_viewer.is_some() {
+            let _under_dialog = filament_ui::fl_inert_scope(dialog.is_some());
+            app_frame = app_frame.child(self.render_image_viewer(&theme, window, cx));
+        }
         if let Some((id, top_aligned, card)) = dialog {
             app_frame =
                 app_frame.child(self.render_dialog_layer(id, top_aligned, card, &theme, window, cx));

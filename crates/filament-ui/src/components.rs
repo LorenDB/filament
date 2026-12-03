@@ -1,3 +1,4 @@
+use crate::control::FlControl;
 use crate::icons::{ICON_SIZE, Icon, fl_icon, paint_icon};
 use crate::tokens::{
     BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
@@ -167,7 +168,9 @@ pub fn fl_spinner(frame: usize, line_height: f32, theme: &FilamentTheme) -> Div 
         )
 }
 
-/// (fill, text, border, hover fill, hover border) for a button variant.
+/// (fill, text, border, hover fill, hover border) for a button variant. A secondary
+/// button's edge is `line2`, which keeps 3:1 against the ground, and turns `ink` on
+/// hover.
 fn button_variant_colors(
     variant: ButtonVariant,
     theme: &FilamentTheme,
@@ -176,9 +179,9 @@ fn button_variant_colors(
         ButtonVariant::Secondary => (
             gpui::transparent_black(),
             theme.ink,
-            theme.line,
-            theme.hover,
             theme.line2,
+            theme.hover,
+            theme.ink,
         ),
         ButtonVariant::Primary => (
             theme.ink,
@@ -415,6 +418,7 @@ pub fn fl_icon_button_untipped_hover(
         .cursor_pointer()
         .hover(move |s| s.bg(h_bg).border_color(h_border))
         .active(move |s| s.bg(pressed_bg))
+        .fl_focusable(theme)
         .child(
             canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -439,7 +443,9 @@ pub fn fl_icon_button_untipped_hover(
 }
 
 /// 32px square button (a touch target in a touch layout) around any glyph (an
-/// icon, or a spinner while busy), without a tooltip.
+/// icon, or a spinner while busy), without a tooltip. Like every button helper's,
+/// it is a Tab stop with a keyboard focus ring ([`FlControl`]); chain
+/// [`FlControl::fl_disabled`] to disable it.
 pub fn fl_square_button(
     id: impl Into<gpui::ElementId>,
     glyph: impl IntoElement,
@@ -464,11 +470,17 @@ pub fn fl_square_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .active(move |s| s.bg(pressed_bg))
+        .fl_focusable(theme)
         .child(glyph)
 }
 
 /// `fl_button` with an optional leading element (an icon or `fl_spinner`) drawn in its own
 /// box before the label. Give the leading element `BUTTON_LINE_HEIGHT` as its height.
+///
+/// Every button helper returns a keyboard-reachable control: a Tab stop that Enter or
+/// Space presses, with the `sig` focus ring outside its edge while it has keyboard
+/// focus ([`FlControl::fl_focusable`]). Chain [`FlControl::fl_disabled`] for the
+/// disabled state.
 pub fn fl_button_with_leading(
     id: impl Into<gpui::ElementId>,
     leading: Option<AnyElement>,
@@ -500,6 +512,7 @@ pub fn fl_button_with_leading(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .active(move |s| s.bg(pressed_bg))
+        .fl_focusable(theme)
         .children(leading)
         .child(label.into());
 

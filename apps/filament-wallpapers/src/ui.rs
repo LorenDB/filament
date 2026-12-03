@@ -4,6 +4,7 @@
 use crate::app::{Drag, THUMB_H, THUMB_W, WallpapersApp, fit_rect, pane_device};
 use crate::controls::{self, Control, Section};
 use crate::preview::{self, Job, Target, View};
+use filament_ui::FlFocusRoot;
 use filament_ui::{
     ButtonVariant, FONT_MONO, FONT_SANS, FilamentTheme, Icon, ThemeMode, fl_button, fl_icon_button,
     fl_kbd, fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
@@ -963,7 +964,7 @@ impl Render for WallpapersApp {
         let frame = div()
             .id("filament-wallpapers-root")
             .font_family(FONT_SANS)
-            .track_focus(&self.focus_handle)
+            .fl_focus_root(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(

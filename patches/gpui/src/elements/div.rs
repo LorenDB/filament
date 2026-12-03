@@ -17,13 +17,13 @@
 
 use crate::{
     AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global, GlobalElementId,
-    Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext,
-    KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea, point, px,
-    size,
+    Corners, DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global,
+    GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla, InspectorElementId, IntoElement,
+    IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Overflow, ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString,
+    Size, Style, StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea,
+    point, px, size,
 };
 use collections::HashMap;
 use refineable::Refineable;
@@ -666,12 +666,9 @@ pub trait InteractiveElement: Sized {
         self
     }
 
-    /// Apply the given style to this element when the mouse hovers over it
+    /// Apply the given style to this element when the mouse hovers over it,
+    /// replacing any hover style set before.
     fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
-        debug_assert!(
-            self.interactivity().hover_style.is_none(),
-            "hover style already set"
-        );
         self.interactivity().hover_style = Some(Box::new(f(StyleRefinement::default())));
         self
     }
@@ -1022,6 +1019,25 @@ pub trait InteractiveElement: Sized {
         Self: Sized,
     {
         self.interactivity().focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
+
+    /// Draw a `width` outline `offset` outside this element's bounds (inside, if
+    /// `offset` is negative) while the element itself has keyboard focus: it is
+    /// focused, and the window's last input was a key press
+    /// ([`Window::last_input_was_keyboard`]). The outline is painted after the
+    /// element and its children, clipped by its parent's content mask only. A
+    /// transparent `color` draws nothing. Requires a focusable element, e.g. one with
+    /// [`InteractiveElement::tab_index`].
+    fn focus_ring(mut self, color: impl Into<Hsla>, width: Pixels, offset: Pixels) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().focus_ring = Some(FocusRing {
+            color: color.into(),
+            width,
+            offset,
+        });
         self
     }
 
@@ -1472,6 +1488,15 @@ impl IntoElement for Div {
     }
 }
 
+/// An outline drawn around an element while it has keyboard focus
+/// (see [`InteractiveElement::focus_ring`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FocusRing {
+    color: Hsla,
+    width: Pixels,
+    offset: Pixels,
+}
+
 /// The interactivity struct. Powers all of the general-purpose
 /// interactivity in the `Div` element.
 #[derive(Default)]
@@ -1496,6 +1521,7 @@ pub struct Interactivity {
     /// by focus, active, etc.
     pub base_style: Box<StyleRefinement>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
+    pub(crate) focus_ring: Option<FocusRing>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
     pub(crate) group_hover_style: Option<GroupStyle>,
@@ -1882,6 +1908,25 @@ impl Interactivity {
                         });
                     });
                 });
+
+                if let Some(ring) = self.focus_ring
+                    && !ring.color.is_transparent()
+                    && window.last_input_was_keyboard()
+                    && self
+                        .tracked_focus_handle
+                        .as_ref()
+                        .is_some_and(|handle| handle.is_focused(window))
+                {
+                    let ring_bounds = bounds.dilate(ring.offset + ring.width);
+                    window.paint_quad(crate::quad(
+                        ring_bounds,
+                        Corners::default(),
+                        crate::transparent_black(),
+                        ring.width,
+                        ring.color,
+                        crate::BorderStyle::Solid,
+                    ));
+                }
 
                 ((), element_state)
             },

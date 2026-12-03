@@ -497,13 +497,10 @@ impl MailApp {
                         .px(px(12.0))
                         .bg(theme.bg)
                         .border_1()
-                        .border_color(if dialog.error.is_some() {
-                            theme.danger
-                        } else if focused {
-                            theme.sig
-                        } else {
-                            theme.line
-                        })
+                        .fl_field_edge(
+                            FieldState::focused(focused).error(dialog.error.is_some()),
+                            theme,
+                        )
                         .flex()
                         .items_center()
                         .editor_pointer(ActiveInput::FolderName, cx)

@@ -125,10 +125,14 @@ pub struct FilamentTheme {
     /// `hover`, still neutral, with text at or above 4.5:1 on it.
     pub pressed: Hsla,
     pub selection_bg: Hsla,
-    /// Resting edge of controls, panels, dialogs and structural dividers.
+    /// Decorative rules, panel and dialog edges and structural dividers: faint
+    /// (about 1.3:1), only where text, spacing or a `line2` edge also marks the
+    /// boundary.
     pub line: Hsla,
-    /// A step brighter than `line`: hovered control edges, resting crop marks and
-    /// scrollbar thumbs. Focus is `sig`, and `ink` is never a border.
+    /// Edges of anything a person operates (buttons, text fields, toggles), resting
+    /// crop marks and scrollbar thumbs: 3:1 or better against `bg` and `surf`.
+    /// Emphasis steps up to `ink` (a hovered button, a focused field's edge); keyboard
+    /// focus is a separate `sig` ring outside the edge.
     pub line2: Hsla,
     pub ink: Hsla,
     pub mute: Hsla,
@@ -339,6 +343,37 @@ mod tests {
                 "{:?}",
                 theme.mode
             );
+        }
+    }
+
+    #[test]
+    fn control_edges_and_the_focus_ring_stand_out_from_their_ground() {
+        for theme in [FilamentTheme::dark(), FilamentTheme::light()] {
+            // WCAG 1.4.11: a control's boundary needs 3:1 against what it sits on.
+            for (name, ground) in [("bg", theme.bg), ("surf", theme.surf)] {
+                let ratio = contrast(theme.line2, ground);
+                assert!(
+                    ratio >= 3.0,
+                    "line2 on {name} is {ratio:.2}:1 in {:?}",
+                    theme.mode
+                );
+                // `line` is the faint decorative rule, not a control edge.
+                assert!(contrast(theme.line, ground) < 2.0, "{:?}", theme.mode);
+            }
+            for (name, ground) in [
+                ("bg", theme.bg),
+                ("surf", theme.surf),
+                ("surf2", theme.surf2),
+                ("hover_on_surf", over(theme.hover, theme.surf)),
+                ("selected_on_bg", over(theme.selected, theme.bg)),
+            ] {
+                let ratio = contrast(theme.sig, ground);
+                assert!(
+                    ratio >= 3.0,
+                    "the sig focus ring on {name} is {ratio:.2}:1 in {:?}",
+                    theme.mode
+                );
+            }
         }
     }
 

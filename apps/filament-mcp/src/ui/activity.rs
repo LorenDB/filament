@@ -10,8 +10,8 @@ use crate::apps::AppKind;
 use crate::locate::{self, Env};
 use crate::server::Stamp;
 use filament_ui::{
-    ButtonVariant, FONT_MONO, FilamentTheme, SCROLLBAR_SIZE, StatusKind, fl_button, fl_scrollbar,
-    fl_status_square,
+    ButtonVariant, FONT_MONO, FilamentTheme, FlControl, SCROLLBAR_SIZE, StatusKind, fl_button,
+    fl_scrollbar, fl_status_square,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, SharedString, Task, UniformListScrollHandle, div,
@@ -369,7 +369,7 @@ impl McpApp {
                 ButtonVariant::Secondary,
                 theme,
             )
-            .when(entries.is_empty(), |b| b.opacity(0.5))
+            .fl_disabled(entries.is_empty())
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.activity.entries.is_empty() {
                     this.activity.confirm_clear = true;

@@ -220,7 +220,7 @@ impl MailApp {
                 .px(px(if phone { 4.0 } else { 10.0 }))
                 .bg(theme.surf)
                 .border_1()
-                .border_color(if active { theme.sig } else { theme.line })
+                .fl_field_edge(FieldState::focused(active), theme)
                 .flex()
                 .flex_row()
                 .items_center()

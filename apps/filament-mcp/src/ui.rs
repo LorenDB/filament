@@ -13,8 +13,8 @@ use crate::server::Health;
 use activity::ActivityState;
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, FONT_MONO, FONT_SANS, FieldSlot,
-    FilamentTheme, Icon, StatusKind, ThemeMode, ThemePreference, canonical_key, fl_button,
-    fl_button_with_icon, fl_icon_button, fl_kbd, fl_status_square, fl_window_controls,
+    FilamentTheme, FlFocusRoot, Icon, StatusKind, ThemeMode, ThemePreference, canonical_key,
+    fl_button, fl_button_with_icon, fl_icon_button, fl_kbd, fl_status_square, fl_window_controls,
     fl_window_resize_frame, fl_yscroll_overlay,
 };
 use gpui::{
@@ -191,7 +191,7 @@ impl McpApp {
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_pref.resolve(window.appearance());
         self.sync_field_theme(cx);
-        window.focus(&self.focus_handle);
+        filament_ui::fl_focus_home(&self.focus_handle, window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_pref == ThemePreference::System {
                 this.theme_mode = this.theme_pref.resolve(window.appearance());
@@ -401,6 +401,17 @@ impl McpApp {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let key = canonical_key(&ks.key);
+        // Tab and Shift+Tab step through the window's buttons; with one focused, any
+        // other key gives focus back to the window and does what it always does.
+        if filament_ui::fl_route_control_key(&self.focus_handle, ks, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(forward) = filament_ui::tab_direction(ks) {
+            filament_ui::fl_focus_step(forward, window);
+            cx.stop_propagation();
+            return;
+        }
         let handled = match (ctrl, shift, key.as_str()) {
             (false, false, "up" | "k") => {
                 self.select_step(-1, cx);
@@ -1218,7 +1229,7 @@ impl Render for McpApp {
         let frame = div()
             .id("filament-mcp-root")
             .font_family(FONT_SANS)
-            .track_focus(&self.focus_handle)
+            .fl_focus_root(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .overflow_hidden()
