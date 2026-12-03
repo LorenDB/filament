@@ -7,9 +7,12 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMail {
     pub thread_id: String,
+    pub message_id: String,
     pub from: String,
     pub subject: String,
-    sort_epoch: i64,
+    /// The message's first line of text, for the notification's body.
+    pub snippet: String,
+    pub sort_epoch: i64,
 }
 
 /// Remembers which messages have been seen. Each account's first appearance is
@@ -38,8 +41,10 @@ impl NewMailTracker {
                 if msg.unread && msg.in_role(FolderRole::Inbox) && !msg.is_from_any(&own) {
                     new.push(NewMail {
                         thread_id: thread.id.clone(),
+                        message_id: msg.id.clone(),
                         from: msg.from.display_short().to_string(),
                         subject: msg.subject.clone(),
+                        snippet: msg.snippet.clone(),
                         sort_epoch: msg.sort_epoch,
                     });
                 }
@@ -52,7 +57,32 @@ impl NewMailTracker {
     }
 }
 
-/// Summary and body of the notification for `mail` (newest first).
+/// The message ids among `live` (`(thread id, message id)`) that are no longer new:
+/// read, archived, deleted or gone from the cache. One pass over the threads,
+/// however many ids there are.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn no_longer_new(store: &MailStore, live: &[(String, String)]) -> Vec<String> {
+    let threads: HashSet<&str> = live.iter().map(|(thread, _)| thread.as_str()).collect();
+    let still_new: HashSet<&str> = store
+        .threads
+        .iter()
+        .filter(|t| threads.contains(t.id.as_str()))
+        .flat_map(|t| &t.messages)
+        .filter(|m| m.unread && m.in_role(FolderRole::Inbox))
+        .map(|m| m.id.as_str())
+        .collect();
+    live.iter()
+        .filter(|(_, message)| !still_new.contains(message.as_str()))
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+/// Longest first line of a message shown in a notification.
+const PREVIEW_CHARS: usize = 100;
+
+/// Summary and body of the notification for `mail` (newest first). One message
+/// shows its sender, and its subject and first line of text; several list the
+/// newest few.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn notification_text(mail: &[NewMail]) -> Option<(String, String)> {
     let subject = |m: &NewMail| {
@@ -61,7 +91,18 @@ pub fn notification_text(mail: &[NewMail]) -> Option<(String, String)> {
     };
     match mail {
         [] => None,
-        [one] => Some((one.from.clone(), subject(one))),
+        [one] => {
+            let line = one.snippet.lines().map(str::trim).find(|l| !l.is_empty());
+            let body = match line {
+                Some(line) if line.chars().count() > PREVIEW_CHARS => {
+                    let cut: String = line.chars().take(PREVIEW_CHARS).collect();
+                    format!("{}\n{}…", subject(one), cut.trim_end())
+                }
+                Some(line) => format!("{}\n{line}", subject(one)),
+                None => subject(one),
+            };
+            Some((one.from.clone(), body))
+        }
         many => {
             const LISTED: usize = 3;
             let mut lines: Vec<String> = many
@@ -145,8 +186,10 @@ mod tests {
     fn notification_text_names_one_message_and_summarizes_several() {
         let mail = |n: i64| NewMail {
             thread_id: format!("t{n}"),
+            message_id: format!("m{n}"),
             from: format!("Sender {n}"),
             subject: format!("Hello {n}"),
+            snippet: String::new(),
             sort_epoch: n,
         };
         assert_eq!(notification_text(&[]), None);
@@ -154,9 +197,49 @@ mod tests {
             notification_text(&[mail(1)]),
             Some(("Sender 1".to_string(), "Hello 1".to_string()))
         );
+        let mut with_line = mail(2);
+        with_line.snippet = "  Are we still on for lunch?\nmore".into();
+        assert_eq!(
+            notification_text(&[with_line]),
+            Some(("Sender 2".to_string(), "Hello 2\nAre we still on for lunch?".to_string()))
+        );
+        let mut long = mail(3);
+        long.snippet = "x".repeat(300);
+        let (_, body) = notification_text(&[long]).unwrap();
+        assert_eq!(body.lines().nth(1).unwrap().chars().count(), PREVIEW_CHARS + 1);
+        let mut no_subject = mail(4);
+        no_subject.subject = "  ".into();
+        assert_eq!(notification_text(&[no_subject]).unwrap().1, "(no subject)");
         let (summary, body) = notification_text(&(1..=5).map(mail).collect::<Vec<_>>()).unwrap();
         assert_eq!(summary, "5 new messages");
         assert_eq!(body.lines().count(), 4);
         assert!(body.ends_with("and 2 more"));
+    }
+
+    #[test]
+    fn a_message_is_new_only_while_it_is_unread_in_the_inbox() {
+        let mut store = mock::seed_store();
+        let thread = unread_inbox_message(&mut store, "arrived-1", false);
+        let live = vec![
+            (thread.clone(), "arrived-1".to_string()),
+            (thread.clone(), "nope".to_string()),
+            ("nope".to_string(), "arrived-1".to_string()),
+        ];
+        // Message ids are unique, so a wrong thread id alone does not matter.
+        assert_eq!(no_longer_new(&store, &live), ["nope"]);
+        let one = &live[..1];
+        assert!(no_longer_new(&store, one).is_empty());
+
+        let mut read = store.clone();
+        read.mark_read(&thread);
+        assert_eq!(no_longer_new(&read, one), ["arrived-1"]);
+
+        let mut archived = store.clone();
+        archived.archive_thread(&thread, &mail_core::FolderSelection::Role(FolderRole::Inbox));
+        assert_eq!(no_longer_new(&archived, one), ["arrived-1"]);
+
+        let mut deleted = store.clone();
+        deleted.delete_thread(&thread, &mail_core::FolderSelection::Role(FolderRole::Inbox));
+        assert_eq!(no_longer_new(&deleted, one), ["arrived-1"]);
     }
 }

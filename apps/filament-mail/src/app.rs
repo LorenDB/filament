@@ -11,6 +11,7 @@ mod keyboard;
 mod links;
 mod mobile;
 mod moving;
+mod notices;
 mod offline;
 mod suggest;
 mod panes;

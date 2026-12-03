@@ -30,6 +30,14 @@ pub use instance::Claim;
 /// Wayland `app_id`, X11 `WM_CLASS`, bus name and desktop entry name.
 pub const APP_ID: &str = "dev.lorendb.FilamentMail";
 
+/// A button on a new-mail notification.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeAction {
+    MarkRead,
+    Archive,
+}
+
 // Only the Linux bus code sends these.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +46,9 @@ pub enum DesktopEvent {
     ShowWindow,
     /// Show the window with this conversation open (a notification was clicked).
     OpenThread(String),
+    /// A notification's button was pressed for these conversations. Nothing is
+    /// shown or raised: the mail is dealt with where it is.
+    NotificationAction(NoticeAction, Vec<String>),
     SyncNow,
     /// Open the composer: blank for an empty string, else filled in from a `mailto:` link.
     Compose(String),
@@ -86,6 +97,8 @@ struct Desktop {
     tray: Option<tray::Tray>,
     #[cfg(target_os = "linux")]
     notifier: Option<notify::Notifier>,
+    #[cfg(target_os = "linux")]
+    stale_check: notify::Throttle,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     events: flume::Sender<DesktopEvent>,
     unread: Option<usize>,
@@ -122,6 +135,8 @@ pub fn start(
         tray: None,
         #[cfg(target_os = "linux")]
         notifier: None,
+        #[cfg(target_os = "linux")]
+        stale_check: notify::Throttle::default(),
         events: events_tx,
         unread: None,
     });
@@ -131,6 +146,13 @@ pub fn start(
                 break;
             }
         }
+    })
+    .detach();
+    // Whenever the app changes (mail read, archived, synced), close the
+    // notifications for mail that is no longer new.
+    #[cfg(target_os = "linux")]
+    cx.observe(&cx.global::<Desktop>().app.clone(), |_, cx| {
+        check_notifications(cx)
     })
     .detach();
 
@@ -163,6 +185,9 @@ fn handle_event(event: DesktopEvent, cx: &mut App) {
         DesktopEvent::OpenThread(thread_id) => {
             show_window(cx);
             app.update(cx, |app, cx| app.open_notified_thread(thread_id, cx));
+        }
+        DesktopEvent::NotificationAction(action, threads) => {
+            app.update(cx, |app, cx| app.notification_action(action, &threads, cx))
         }
         DesktopEvent::SyncNow => app.update(cx, |app, cx| app.sync_now(cx)),
         DesktopEvent::Compose(url) => {
@@ -304,14 +329,47 @@ pub fn notify_new_mail(cx: &App, mail: &[NewMail], window_focused: bool) {
         return;
     }
     #[cfg(target_os = "linux")]
-    if let (Some(notifier), Some((summary, body))) =
-        (&desktop.notifier, crate::new_mail::notification_text(mail))
-    {
-        notifier.show(notify::Notice {
-            summary,
-            body,
-            thread_id: (mail.len() == 1).then(|| mail[0].thread_id.clone()),
-        });
+    if let Some(notifier) = &desktop.notifier {
+        notifier.show(mail.to_vec());
+    }
+}
+
+/// Called whenever the app changes, which includes every frame of a scroll or
+/// animation: does nothing while no notification is showing, and otherwise looks
+/// at the mail at most every quarter second (the last change always gets its look).
+#[cfg(target_os = "linux")]
+fn check_notifications(cx: &mut App) {
+    let desktop = cx.global_mut::<Desktop>();
+    if !desktop.notifier.as_ref().is_some_and(|n| n.any_live()) {
+        return;
+    }
+    match desktop.stale_check.request(std::time::Instant::now()) {
+        notify::Gate::Skip => {}
+        notify::Gate::Now => withdraw_stale_notifications(cx),
+        notify::Gate::Later(delay) => cx
+            .spawn(async move |cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = cx.update(|cx| {
+                    cx.global_mut::<Desktop>().stale_check.fire(std::time::Instant::now());
+                    withdraw_stale_notifications(cx);
+                });
+            })
+            .detach(),
+    }
+}
+
+/// Closes the notifications whose mail has been read, archived or deleted, here
+/// or on another device (seen during sync).
+#[cfg(target_os = "linux")]
+fn withdraw_stale_notifications(cx: &mut App) {
+    let desktop = cx.global::<Desktop>();
+    let Some(notifier) = &desktop.notifier else {
+        return;
+    };
+    let live = notifier.live();
+    let gone = desktop.app.read(cx).no_longer_new(&live);
+    if !gone.is_empty() {
+        notifier.withdraw(gone);
     }
 }
 
