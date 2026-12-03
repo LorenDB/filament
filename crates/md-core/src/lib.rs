@@ -4,6 +4,8 @@ pub mod files;
 pub mod frontmatter;
 pub mod html;
 pub mod hugo;
+pub mod recovery;
+pub mod session;
 pub mod spell;
 pub mod stats;
 pub mod syntax;

@@ -1,9 +1,13 @@
 //! Which files are Markdown documents, and finding them in a folder: what
 //! Filament Edit's sidebar lists, and what Filament MCP shares with agents.
+//! Also how Edit writes files ([`write_atomic`]).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Directory names that are never descended into: build output and package
 /// caches that can hold thousands of folders but no notes worth editing.
@@ -71,6 +75,132 @@ fn lexically_clean(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Replaces the file at `path` with `bytes` so that a crash, a power cut or
+/// a full disk leaves either the old file or the new one, never an empty or
+/// half-written one: the bytes go to a temporary file in the same folder,
+/// are flushed to disk, and the temporary file is renamed over the original.
+///
+/// The original's permissions are kept. A symlink is written through: its
+/// target gets the new contents and the link stays a link. A file with other
+/// hard links, or one owned by someone else whose ownership cannot be kept,
+/// is overwritten in place instead (once the new contents are safely in the
+/// temporary file), since replacing it would cut the links or change its
+/// owner. On error the temporary file is removed and the original is left
+/// as it was.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = resolve_symlink(path)?;
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other(format!("{} is not a file name", target.display())))?;
+    let original = match std::fs::metadata(&target) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Hidden, so folder listings and the sidebar skip it.
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = dir.join(tmp_name);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("cannot create a file in {}: {err}", dir.display()),
+            )
+        })?;
+    let result = (|| {
+        if let Some(meta) = &original {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let replace = original
+            .as_ref()
+            .is_none_or(|meta| keeps_identity(&file, meta));
+        drop(file);
+        if replace {
+            std::fs::rename(&tmp, &target)
+        } else {
+            overwrite_in_place(&target, bytes)?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    // Make the rename itself durable.
+    if let Ok(d) = File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Follows `path` while it is a symlink, to the file it finally names
+/// (which may not exist yet).
+fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&current)?;
+                current = match current.parent() {
+                    Some(parent) if link.is_relative() => parent.join(link),
+                    _ => link,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "too many levels of symbolic links at {}",
+        path.display()
+    )))
+}
+
+/// Whether renaming `tmp` over the file described by `original` leaves it
+/// the same file to everyone else: it has no other hard links, and the
+/// temporary file has (or can be given) its owner and group.
+#[cfg(unix)]
+fn keeps_identity(tmp: &File, original: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if original.nlink() > 1 {
+        return false;
+    }
+    let Ok(meta) = tmp.metadata() else {
+        return false;
+    };
+    (meta.uid() == original.uid() && meta.gid() == original.gid())
+        || std::os::unix::fs::fchown(tmp, Some(original.uid()), Some(original.gid())).is_ok()
+}
+
+#[cfg(not(unix))]
+fn keeps_identity(_tmp: &File, _original: &std::fs::Metadata) -> bool {
+    true
+}
+
+fn overwrite_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// One visible row of a folder tree, in display (pre-order) sequence.
@@ -308,6 +438,104 @@ mod tests {
         std::os::unix::fs::symlink(&tmp.0, tmp.0.join("real/loop")).unwrap();
         let scan = scan_folder(&tmp.0, true);
         assert_eq!(rows(&scan, &tmp.0), vec!["real/", "  real/note.md"]);
+    }
+
+    /// Temporary files `write_atomic` left behind in `dir`.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_files() {
+        let tmp = TempDir::new("atomic");
+        let path = tmp.0.join("note.md");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_atomic(&path, b"second, longer").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second, longer");
+        write_atomic(&path, b"").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert!(leftovers(&tmp.0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("atomic-perms");
+        let path = tmp.0.join("private.md");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, b"new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_writes_through_symlinks() {
+        let tmp = TempDir::new("atomic-link");
+        let target = tmp.file("dotfiles/config.toml");
+        let link = tmp.0.join("config.toml");
+        std::os::unix::fs::symlink("dotfiles/config.toml", &link).unwrap();
+        write_atomic(&link, b"theme = \"dark\"\n").unwrap();
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "theme = \"dark\"\n"
+        );
+        // A dangling link gets its target created.
+        let dangling = tmp.0.join("later.md");
+        std::os::unix::fs::symlink(tmp.0.join("dotfiles/later.md"), &dangling).unwrap();
+        write_atomic(&dangling, b"x").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.0.join("dotfiles/later.md")).unwrap(),
+            "x"
+        );
+        assert!(leftovers(&tmp.0.join("dotfiles")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_hard_links() {
+        let tmp = TempDir::new("atomic-hardlink");
+        let path = tmp.file("a.md");
+        let other = tmp.0.join("b.md");
+        std::fs::hard_link(&path, &other).unwrap();
+        write_atomic(&path, b"both").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "both");
+        assert!(leftovers(&tmp.0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_leaves_the_original_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("atomic-readonly");
+        let dir = tmp.dir("locked");
+        let path = dir.join("note.md");
+        std::fs::write(&path, "precious").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root may write into a read-only folder anyway; the check only
+        // means something when it cannot.
+        let can_write = std::fs::File::create(dir.join("probe")).is_ok();
+        let result = write_atomic(&path, b"replacement");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !can_write {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+            assert!(leftovers(&dir).is_empty());
+        }
+        // A missing folder is an error, and nothing is created.
+        assert!(write_atomic(&tmp.0.join("nope/note.md"), b"x").is_err());
+        assert!(!tmp.0.join("nope").exists());
     }
 
     #[test]

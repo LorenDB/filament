@@ -32,6 +32,9 @@ pub struct Document {
     pub disk: DiskState,
     pub frontmatter_collapsed: bool,
     pub hugo_site: Option<HugoSite>,
+    /// When the unsaved changes were recovered from a snapshot after a
+    /// crash: when that snapshot was taken, for the recovery banner.
+    pub recovered_at: Option<String>,
 }
 
 impl Document {
@@ -45,6 +48,7 @@ impl Document {
             disk: DiskState::InSync,
             frontmatter_collapsed: false,
             hugo_site: None,
+            recovered_at: None,
         }
     }
 
@@ -58,7 +62,46 @@ impl Document {
             disk: DiskState::InSync,
             frontmatter_collapsed: false,
             hugo_site: None,
+            recovered_at: None,
         }
+    }
+
+    /// A document restored from a recovery snapshot: `text`, the unsaved
+    /// changes, on top of `base`, the file as it was last loaded or saved
+    /// (one Undo goes back to it). `disk` is the file as it is now (`None`
+    /// for an untitled document); when it no longer holds `base`, it
+    /// changed since the snapshot, and the document says so instead of
+    /// letting a save overwrite it.
+    pub fn recovered(
+        id: DocId,
+        path: Option<PathBuf>,
+        untitled_index: usize,
+        text: String,
+        base: String,
+        not_created: bool,
+        disk: Option<DiskRead>,
+    ) -> Self {
+        let mut doc = match path {
+            // The file already holds the recovered text: nothing is unsaved.
+            Some(path) if matches!(&disk, Some(DiskRead::Text(now)) if *now == text) => {
+                return Self::from_disk(id, path, text);
+            }
+            Some(path) => Self::from_disk(id, path, base),
+            None => Self::untitled(id, untitled_index.max(1), &base),
+        };
+        doc.disk = match disk {
+            None | Some(DiskRead::Failed) => DiskState::InSync,
+            Some(DiskRead::Text(now)) if now == doc.saved => DiskState::InSync,
+            Some(DiskRead::Text(now)) => DiskState::Changed(now),
+            Some(DiskRead::Missing) if not_created => DiskState::NotCreated,
+            Some(DiskRead::Missing) => DiskState::Deleted,
+        };
+        let buffer = &mut doc.editor.buffer;
+        let len = buffer.as_str().len();
+        buffer.replace_range_undoable(0..len, &text, 0, 0);
+        buffer.clear_needs_reveal();
+        doc.editor.reanalyze();
+        doc
     }
 
     /// A document for a path that does not exist yet.
@@ -325,6 +368,67 @@ mod tests {
         assert_eq!(d.short_path(), "Untitled.md");
         let bundled = Document::from_disk(3, PathBuf::from("/s/hello/index.md"), String::new());
         assert_eq!(bundled.short_path(), "hello/index.md");
+    }
+
+    #[test]
+    fn recovered_document_holds_the_unsaved_text_over_the_file() {
+        let path = || Some(PathBuf::from("/notes/a.md"));
+        let recover = |disk: Option<DiskRead>| {
+            Document::recovered(
+                1,
+                path(),
+                0,
+                "base\nmine\n".into(),
+                "base\n".into(),
+                false,
+                disk,
+            )
+        };
+
+        // The file is as it was: the changes are simply unsaved.
+        let mut d = recover(Some(DiskRead::Text("base\n".into())));
+        assert_eq!(d.editor.buffer.as_str(), "base\nmine\n");
+        assert_eq!(d.saved, "base\n");
+        assert_eq!(d.disk, DiskState::InSync);
+        assert!(d.needs_save());
+        assert!(d.editor.buffer.undo());
+        assert_eq!(d.editor.buffer.as_str(), "base\n");
+
+        // The file changed since: the person chooses, as for any conflict.
+        let mut d = recover(Some(DiskRead::Text("theirs\n".into())));
+        assert_eq!(d.disk, DiskState::Changed("theirs\n".into()));
+        assert_eq!(
+            d.apply_disk_read(DiskRead::Text("theirs\n".into())),
+            DiskOutcome::Unchanged
+        );
+        assert_eq!(d.editor.buffer.as_str(), "base\nmine\n");
+
+        // The file is gone.
+        assert_eq!(recover(Some(DiskRead::Missing)).disk, DiskState::Deleted);
+        let new_file = Document::recovered(
+            1,
+            path(),
+            0,
+            "draft".into(),
+            String::new(),
+            true,
+            Some(DiskRead::Missing),
+        );
+        assert_eq!(new_file.disk, DiskState::NotCreated);
+        assert!(new_file.needs_save());
+
+        // The text made it to disk after all.
+        let saved = recover(Some(DiskRead::Text("base\nmine\n".into())));
+        assert!(!saved.needs_save());
+    }
+
+    #[test]
+    fn recovered_untitled_document() {
+        let d = Document::recovered(4, None, 2, "scratch".into(), String::new(), false, None);
+        assert_eq!(d.file_name(), "Untitled-2.md");
+        assert_eq!(d.disk, DiskState::InSync);
+        assert!(d.needs_save());
+        assert!(!d.is_pristine());
     }
 
     #[test]

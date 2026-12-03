@@ -26,13 +26,15 @@ use gpui::{
 };
 use md_core::{
     EditorConfig, FrontmatterBlock, FrontmatterValue, SpellChecker, WELCOME_MARKDOWN,
-    default_hugo_frontmatter, detect_hugo_site, find_matches, line_col_at, serialize_frontmatter,
-    spell::save_personal_word,
+    default_hugo_frontmatter, detect_hugo_site, files::write_atomic, find_matches, line_col_at,
+    serialize_frontmatter, spell::save_personal_word,
 };
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod session;
 
 pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 440.0);
 /// The current local time as Hugo writes it: RFC 3339 to the second with the
@@ -554,6 +556,11 @@ pub struct EditApp {
     printing: bool,
 
     status_notice: Option<(String, Instant)>,
+
+    /// Copies of unsaved text and the session (see `session.rs`).
+    persistence: session::Persistence,
+    /// A settings save waiting for window resizing to pause.
+    config_save: Option<Task<()>>,
 }
 
 impl EditApp {
@@ -627,23 +634,11 @@ impl EditApp {
             context_menu: None,
             printing: false,
             status_notice: None,
+            persistence: Default::default(),
+            config_save: None,
         };
         app.load_spell_checker(cx);
-
-        for path in initial_paths {
-            let path = normalize_path(&path);
-            if path.is_dir() {
-                app.add_root(path, cx);
-            } else if path.exists() {
-                app.open_path(path, cx);
-            } else if app.find_doc_by_path(&path).is_none() {
-                // A file to be created, named on the command line.
-                let id = app.alloc_doc_id();
-                app.add_doc(Document::not_created(id, path), cx);
-            }
-        }
-        app.sync_implicit_root(cx);
-        app.sync_watches();
+        app.open_at_launch(initial_paths, demo_mode, cx);
 
         app
     }
@@ -664,7 +659,7 @@ impl EditApp {
             }
         })
         .detach();
-        cx.observe_window_bounds(window, |this, window, _cx| {
+        cx.observe_window_bounds(window, |this, window, cx| {
             let maximized = window.is_maximized();
             let mut changed = this.config.window_maximized != maximized;
             this.config.window_maximized = maximized;
@@ -679,10 +674,12 @@ impl EditApp {
                 }
             }
             if changed {
-                this.persist_config();
+                this.schedule_config_save(cx);
             }
         })
         .detach();
+        cx.observe_self(|this, cx| this.watch_for_changes(cx))
+            .detach();
         // Catch changes the watcher cannot see (network file systems, or
         // folders beyond the OS watch limit) whenever the window comes back.
         cx.observe_window_activation(window, |this, window, cx| {
@@ -742,7 +739,12 @@ impl EditApp {
         self.config.zoom_percent = self.zoom_percent;
         self.config.sidebar_open = self.sidebar_open;
         self.config.focus_mode = self.focus_mode;
-        self.config.save();
+        // An unreadable settings file is left alone; the banner says so.
+        if let Err(err) = self.config.save()
+            && self.config.load_error().is_none()
+        {
+            eprintln!("filament-edit: could not save settings: {err}");
+        }
     }
 
     fn after_editor_edit(&mut self, cx: &mut Context<Self>) {
@@ -1488,7 +1490,7 @@ impl EditApp {
             return false;
         }
         let content = doc.editor.buffer.as_str().to_string();
-        if let Err(err) = std::fs::write(&path, &content) {
+        if let Err(err) = write_atomic(&path, content.as_bytes()) {
             self.set_notice(format!("Could not save {name}: {err}"), cx);
             return false;
         }
@@ -1551,6 +1553,7 @@ impl EditApp {
     /// changes, asks about them instead and returns false.
     fn window_close_allowed(&mut self, cx: &mut Context<Self>) -> bool {
         if self.closing_window || !self.all_docs().any(Document::needs_save) {
+            self.finish_session();
             return true;
         }
         self.open_confirm(ConfirmKind::CloseWindow, cx);
@@ -4713,6 +4716,12 @@ impl Render for EditApp {
             .flex_col()
             .when(self.find_open, |d| {
                 d.child(self.render_find_bar(&theme, cx))
+            })
+            .when_some(self.render_settings_banner(&theme, cx), |d, banner| {
+                d.child(banner)
+            })
+            .when_some(self.render_recovery_banner(&theme, cx), |d, banner| {
+                d.child(banner)
             })
             .when_some(self.render_disk_banner(&theme, cx), |d, banner| {
                 d.child(banner)

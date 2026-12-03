@@ -64,7 +64,8 @@ Keep `mail-core`, `md-core`, `wallpaper-core` and `filament-print` free of GPUI,
 
 ### Filament Edit
 
-- Edit's config and personal dictionary live in `~/.config/filamentedit/` (`md-core/src/config.rs`). Spell checking uses the system's Hunspell dictionaries.
+- Edit's config and personal dictionary live in `~/.config/filamentedit/` (`md-core/src/config.rs`). Spell checking uses the system's Hunspell dictionaries. A config that fails to parse is never saved over (`EditorConfig::load_error`).
+- Edit writes files with `md_core::files::write_atomic` (temp file, fsync, rename). The session and crash-recovery copies of unsaved text live in `$XDG_STATE_HOME/filamentedit/` (`md-core/src/{session,recovery}.rs`, written off the UI thread by `apps/filament-edit/src/app/session.rs`); each running instance locks its own recovery folder, and a normal exit removes it.
 - `watcher.rs` watches folders non-recursively, including each open file's parent folder, so saves that write a temporary file and rename it over the original are still seen.
 
 ### Filament MCP
