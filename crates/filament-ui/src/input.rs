@@ -1537,7 +1537,17 @@ impl TextBuffer {
                 .track_scroll(&self.h_scroll);
         }
 
-        frame.child(styled).child(
+        // A focused empty field still names itself: the caret sits at the start of
+        // the placeholder, which goes as soon as something is typed.
+        let placeholder_hint = self.text.is_empty().then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .text_color(theme.mute)
+                .child(placeholder.to_string())
+        });
+        frame.child(styled).children(placeholder_hint).child(
             canvas(
                 move |_bounds, window, _cx| {
                     ready.set(true);

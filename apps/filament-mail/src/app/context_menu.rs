@@ -948,7 +948,9 @@ impl MailApp {
                 let can_paste = cx
                     .read_from_clipboard()
                     .and_then(|c| c.text())
-                    .is_some_and(|t| !t.is_empty());
+                    .is_some_and(|t| !t.is_empty())
+                    || (matches!(input, ActiveInput::ComposeBody | ActiveInput::QuickReply)
+                        && super::paste_image::clipboard_image(cx).is_some());
                 m.item_enabled("Cut", Some("Ctrl+X".into()), A::Cut, can_copy);
                 m.item_enabled("Copy", Some("Ctrl+C".into()), A::Copy, can_copy);
                 m.item_enabled("Paste", Some("Ctrl+V".into()), A::Paste, can_paste);
@@ -1313,6 +1315,8 @@ impl MailApp {
             A::Cut | A::Copy | A::Paste | A::SelectAll => {
                 if let T::Input(input) = target {
                     self.active_input = input;
+                    let pasted_image =
+                        matches!(action, A::Paste) && self.paste_image_from_clipboard(cx);
                     let (multiline, masked) = (input.is_multiline(), input.is_masked());
                     let changed = match self.buffer_for_mut(input) {
                         Some(buf) => match action {
@@ -1321,7 +1325,7 @@ impl MailApp {
                                 buf.copy_selection(masked, cx);
                                 false
                             }
-                            A::Paste => buf.paste_from_clipboard(multiline, cx),
+                            A::Paste => !pasted_image && buf.paste_from_clipboard(multiline, cx),
                             _ => {
                                 buf.select_all();
                                 false

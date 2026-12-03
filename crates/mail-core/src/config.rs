@@ -195,6 +195,9 @@ pub struct AppConfig {
     /// Seconds a sent message is held so Send can be undone; 0 sends at once.
     #[serde(default = "default_undo_send")]
     pub undo_send_seconds: u32,
+    /// Ask before sending a message that mentions an attachment but has none.
+    #[serde(default = "default_true")]
+    pub remind_attachments: bool,
     /// When opening a conversation marks it read: 0 at once, a positive number of
     /// seconds after it has stayed open that long, -1 never (only by hand).
     #[serde(default)]
@@ -267,6 +270,7 @@ impl Default for AppConfig {
             start_in_tray: false,
             start_at_login: false,
             undo_send_seconds: default_undo_send(),
+            remind_attachments: true,
             mark_read_delay: 0,
             swipe_left: default_swipe_left(),
             swipe_right: default_swipe_right(),

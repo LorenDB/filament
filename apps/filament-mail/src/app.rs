@@ -15,12 +15,14 @@ mod notices;
 mod offline;
 mod suggest;
 mod panes;
+mod paste_image;
 mod phone_compose;
 mod plain_select;
 mod print;
 mod quotes;
 mod search;
 mod selection;
+mod send_checks;
 mod shortcuts;
 mod source;
 mod swipe;
@@ -39,6 +41,7 @@ use crate::html_view::{
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
 use drafts::{ComposeKind, PendingSend, StashedReply, Unsent};
 use moving::{DragGhost, ThreadDrag};
+use send_checks::{SendCheck, SendCheckTarget};
 use shortcuts::{Command, KeyBinding, Keymap, Scope};
 use filament_ui::{
     BUTTON_LINE_HEIGHT, BrailleField, BrailleMask, BrailleMode, BraillePattern, ButtonVariant,
@@ -1011,6 +1014,8 @@ pub struct MailApp {
     problems: account_problems::ProblemUi,
     /// The composer's footer asks "Discard this message?".
     compose_discard_prompt: bool,
+    /// Send asked whether to go ahead (`app/send_checks.rs`).
+    send_check: Option<SendCheck>,
     /// A conversation in Trash waiting for "Delete permanently?" to be confirmed,
     /// and the folder it is deleted from.
     pending_permanent_delete: Option<(String, FolderSelection)>,
@@ -1522,6 +1527,7 @@ impl MailApp {
             compose_discard_prompt: false,
             compose_error: None,
             pending_permanent_delete: None,
+            send_check: None,
             add_account_open: false,
             add_preset: ProviderKind::Imap,
             add_editing: None,
@@ -3777,7 +3783,7 @@ impl MailApp {
         }
     }
 
-    fn send_quick_reply(&mut self, cx: &mut Context<Self>) {
+    fn send_quick_reply_with(&mut self, checked: bool, cx: &mut Context<Self>) {
         let Some(id) = self.selected_thread_id.clone() else {
             return;
         };
@@ -3807,6 +3813,9 @@ impl MailApp {
         if let Err(err) = validate_attachment_paths(&self.quick_reply_attachments) {
             self.set_error_in(ErrorScope::Reader, format!("Reply NOT sent: {err}"));
             cx.notify();
+            return;
+        }
+        if !checked && self.ask_before_sending(SendCheckTarget::QuickReply, &typed, cx) {
             return;
         }
 
@@ -4725,7 +4734,7 @@ impl MailApp {
         .detach();
     }
 
-    fn send_compose(&mut self, cx: &mut Context<Self>) {
+    fn send_compose_with(&mut self, checked: bool, cx: &mut Context<Self>) {
         let to_raw = self.compose_to.as_str().trim().to_string();
         let cc_raw = self.compose_cc.as_str().trim().to_string();
         let bcc_raw = self.compose_bcc.as_str().trim().to_string();
@@ -4770,6 +4779,9 @@ impl MailApp {
             return;
         }
         self.compose_error = None;
+        if !checked && self.ask_before_sending(SendCheckTarget::Compose, &body, cx) {
+            return;
+        }
 
         // Kept as a draft until SMTP accepts the message, so nothing is lost if the
         // send fails or the app quits first.
@@ -5613,6 +5625,10 @@ impl MailApp {
 
     /// Closes whichever dialog is open (palette, compose, add account, settings).
     fn close_dialogs(&mut self, cx: &mut Context<Self>) {
+        if self.send_check.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.pending_permanent_delete.take().is_some() {
             cx.notify();
             return;
@@ -6072,6 +6088,7 @@ impl MailApp {
             || self.settings_open
             || self.about_open
             || self.pending_permanent_delete.is_some()
+            || self.send_check.is_some()
             || self.quit_prompt
             || self.move_dialog.is_some()
             || self.folder_dialog.is_some()
@@ -6517,6 +6534,13 @@ impl MailApp {
             return;
         }
 
+        // Send's "meant to attach a file?" question takes every key.
+        if self.send_check.is_some() {
+            self.send_check_key(key, ctrl_or_cmd, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // "Delete permanently?" takes every key: Enter deletes, Esc keeps it.
         if self.pending_permanent_delete.is_some() {
             match key {
@@ -6566,6 +6590,12 @@ impl MailApp {
         {
             self.compose_error = None;
             cx.notify();
+        }
+
+        // Pasting an image attaches it.
+        if self.try_paste_image(ks, cx) {
+            cx.stop_propagation();
+            return;
         }
 
         // Formatting and spelling keys in the message win over app shortcuts (Ctrl+B
@@ -11458,11 +11488,31 @@ impl MailApp {
                         })),
                     );
                 }
-                let mut col = div().flex().flex_col().child(setting_row(
-                    "Undo send",
-                    "Hold a sent message this long, so Undo can bring it back to the composer.",
-                    delay_btns.into_any_element(),
-                ));
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .child(setting_row(
+                        "Undo send",
+                        "Hold a sent message this long, so Undo can bring it back to the composer.",
+                        delay_btns.into_any_element(),
+                    ))
+                    .child(setting_row(
+                        "Remind about attachments",
+                        "Ask before sending a message that mentions an attachment but has none.",
+                        fl_button(
+                            "set-remind-attachments",
+                            if self.config.remind_attachments { "On" } else { "Off" },
+                            None,
+                            ButtonVariant::Secondary,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.remind_attachments = !this.config.remind_attachments;
+                            let _ = this.config.save();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    ));
                 for acc in &self.config.accounts {
                     let id = acc.id.clone();
                     let editing = self.signature_edit.as_deref() == Some(acc.id.as_str());
@@ -12253,7 +12303,9 @@ impl Render for MailApp {
                 )
             });
 
-        let dialog = if self.quit_prompt {
+        let dialog = if self.send_check.is_some() {
+            Some(("send-check", false, self.render_send_check(&theme, viewport_w, cx)))
+        } else if self.quit_prompt {
             Some(("confirm-quit", false, self.render_quit_confirm(&theme, viewport_w, cx)))
         } else if self.pending_permanent_delete.is_some() {
             Some(("confirm-delete", false, self.render_delete_confirm(&theme, viewport_w, cx)))
