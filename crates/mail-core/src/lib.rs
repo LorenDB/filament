@@ -10,6 +10,7 @@ pub mod mime;
 pub mod mock;
 pub mod model;
 pub mod oauth;
+pub mod pending_ops;
 pub mod provider;
 pub mod quotes;
 pub mod report;
@@ -28,6 +29,7 @@ pub use model::{
 };
 pub use imap_worker::{EventSink, ImapCommand, ImapWorker, WorkerEvent};
 pub use inbox_watch::InboxWatcher;
+pub use pending_ops::{HeldChanges, PendingOp};
 pub use provider::{MailProvider, SendDraft, SyncEvent};
 pub use storage::{MailDb, RowState};
 pub use sync_state::{MailboxSyncState, ServerFlags, UidValidityCheck};

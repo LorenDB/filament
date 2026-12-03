@@ -773,6 +773,8 @@ fn reconcile_flags(
     let stored_modseq = db
         .mailbox_sync_state(account_id, mailbox_name)?
         .highest_modseq;
+    // Local changes made from here on may postdate what the server says.
+    let started = crate::storage::now_epoch_secs();
 
     let mut updates = Vec::new();
     if !local_uids.is_empty() {
@@ -805,8 +807,11 @@ fn reconcile_flags(
         }
     }
 
-    let changed = db.apply_server_flags(account_id, mailbox_name, &updates)?;
-    if server_modseq != stored_modseq {
+    // Messages with local changes still on their way keep the cache's state. Keeping
+    // the old HIGHESTMODSEQ then reads them again next time.
+    let (changed, held_back) =
+        db.merge_server_flags(account_id, mailbox_name, &updates, started)?;
+    if server_modseq != stored_modseq && !held_back {
         db.set_mailbox_highest_modseq(account_id, mailbox_name, server_modseq)?;
     }
     Ok(changed)
@@ -938,6 +943,8 @@ fn download_uids(
     db: &mut MailDb,
     uids: &[u32],
 ) -> anyhow::Result<usize> {
+    // Deleted or moved away here and waiting for the server to hear: not back.
+    let uids = db.downloadable_uids(account_id, mailbox_name, uids)?;
     let mut stored = 0;
     for chunk in uids.chunks(15) {
         let fetches = session.uid_fetch(compress_uid_set(chunk), "(UID FLAGS BODY.PEEK[])")?;

@@ -1,30 +1,44 @@
 //! A long-lived, per-account IMAP worker.
 //!
-//! The UI submits [`ImapCommand`]s; one background thread per account runs
-//! them over a single reused connection: it connects lazily, reconnects with
-//! exponential backoff after transport failures, and logs out after a period
-//! of inactivity. Consecutive flag changes are coalesced so e.g. holding `j`
-//! through unread mail costs one STORE per batch instead of one login per
-//! message. Failures and caveats come back as [`WorkerEvent`]s.
+//! The app records each [`ImapCommand`] in the cache's queue of changes for the
+//! server ([`MailDb::enqueue_op`]) and wakes the account's worker; one background
+//! thread per account sends what is queued, in order, over a single reused
+//! connection: it connects lazily, logs out after a period of inactivity, and
+//! marks each op done once the server has it. Consecutive flag changes are
+//! coalesced so e.g. holding `j` through unread mail costs one STORE per batch
+//! instead of one login per message.
 //!
-//! IDLE is not implemented, but the shape allows it: the wait for the next
-//! command in [`run_worker`] (`recv_timeout` while connected) is where a
-//! future version would enter IDLE on the open connection and break out
-//! when a command arrives.
+//! When the server can't be reached (offline, signed out, a dropped connection)
+//! the ops stay queued, and the worker tries again with exponential backoff, or
+//! at once when told the network is back ([`ImapWorker::retry_now`]). An op the
+//! server refuses (NO/BAD, a message that is gone) is dropped on its own and
+//! reported. Ops left over when the app closes are sent by the next worker.
+//! Failures, caveats and the state of the queue come back as [`WorkerEvent`]s.
+//!
+//! IDLE is not implemented here (see [`crate::InboxWatcher`]), but the shape
+//! allows it: the wait for the next signal in `run_worker` (`recv_timeout` while
+//! connected) is where a future version would IDLE on the open connection.
 
 use crate::config::AccountConfig;
 use crate::imap_smtp::{self, ServerCaps};
 use crate::model::FolderRole;
+use crate::pending_ops::PendingOp;
 use crate::storage::MailDb;
 use imap::{Connection, Session};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Work for the IMAP worker. UIDs refer to `mailbox` as cached locally.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Queued ops are stored as this enum's JSON, so renaming a variant or field
+/// strands the ops older builds left waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum ImapCommand {
     /// Set absolute read/flagged state.
     SetFlags {
@@ -57,6 +71,8 @@ pub enum ImapCommand {
     /// server reports APPENDUID, the local Sent row `local_row_id` is tied to
     /// the server copy so the next sync does not duplicate it.
     AppendSent {
+        /// Queued beside the op's JSON as a blob, not in it.
+        #[serde(skip)]
         raw: Vec<u8>,
         local_row_id: Option<String>,
     },
@@ -92,12 +108,24 @@ impl ImapCommand {
             Self::SaveDraft { .. } => "save a draft to the Drafts folder".to_string(),
         }
     }
+
+    /// Whether the op names messages by UID but names none (so it does nothing).
+    fn has_no_messages(&self) -> bool {
+        match self {
+            Self::SetFlags { uids, .. }
+            | Self::Move { uids, .. }
+            | Self::MoveToMailbox { uids, .. }
+            | Self::Delete { uids, .. }
+            | Self::MarkRead { uids, .. } => uids.is_empty(),
+            Self::MarkAllRead { .. } | Self::AppendSent { .. } | Self::SaveDraft { .. } => false,
+        }
+    }
 }
 
 /// Reports from a worker to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerEvent {
-    /// A command could not be completed (after retrying transport errors).
+    /// The server refused a change for good; it was dropped from the queue.
     Failed {
         account_id: String,
         action: String,
@@ -110,6 +138,14 @@ pub enum WorkerEvent {
     /// The account's INBOX changed on the server (new mail, flags, expunge);
     /// from an [`crate::InboxWatcher`]. The cache is untouched: sync to see it.
     InboxChanged { account_id: String },
+    /// The account's queue of changes for the server: how many are waiting, and,
+    /// once the server has been out of reach for a few tries, why (they are kept
+    /// and sent when it can be reached). Sent when either changes.
+    Queue {
+        account_id: String,
+        waiting: usize,
+        stalled: Option<String>,
+    },
 }
 
 /// Callback receiving worker events (called on the worker thread).
@@ -129,10 +165,23 @@ pub trait WorkerBackend: Send + 'static {
     fn connect(&mut self) -> anyhow::Result<()>;
     /// Drops the connection (logging out politely when possible).
     fn disconnect(&mut self);
+    /// Drops a connection that is likely dead (it just failed, or the network
+    /// changed under it) without waiting on it.
+    fn reset(&mut self) {
+        self.disconnect();
+    }
     fn execute(&mut self, cmd: &ImapCommand) -> anyhow::Result<CommandOutcome>;
-    /// Whether `err` means the connection is broken and a reconnect may help.
+    /// Whether `err` from [`Self::execute`] means the connection is broken and a
+    /// reconnect may help. Such ops stay queued; any other error drops the op.
     fn is_transient(&self, err: &anyhow::Error) -> bool {
         imap_smtp::is_connection_error(err)
+    }
+    /// Whether `err` from [`Self::connect`] means the server refused the
+    /// sign-in. Trying again won't help, so the queue waits for
+    /// [`ImapWorker::retry_now`] (the app sends it once a sync gets through).
+    fn is_sign_in_refused(&self, err: &anyhow::Error) -> bool {
+        let _ = err;
+        false
     }
 }
 
@@ -140,9 +189,10 @@ pub trait WorkerBackend: Send + 'static {
 pub struct WorkerOptions {
     /// Log out after this long without commands.
     pub idle_disconnect: Duration,
-    /// Attempts per command when failures are transient.
+    /// Failed tries in a row (the server out of reach) before the queue is
+    /// reported as stalled.
     pub max_attempts: u32,
-    /// First reconnect delay; doubles per consecutive failure.
+    /// Wait after the first failed try; doubles per failure in a row.
     pub backoff_base: Duration,
     pub backoff_max: Duration,
 }
@@ -153,49 +203,91 @@ impl Default for WorkerOptions {
             idle_disconnect: Duration::from_secs(60),
             max_attempts: 3,
             backoff_base: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(30),
+            backoff_max: Duration::from_secs(5 * 60),
         }
     }
 }
 
-/// Handle to a running worker. Dropping it lets the worker finish what is
-/// queued, log out and exit.
+/// What wakes a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    /// Ops were queued.
+    Wake,
+    /// Try now on a fresh connection, whatever the backoff says.
+    Retry,
+}
+
+/// Handle to a running worker. Dropping it stops the worker after the op it is
+/// sending; what is still queued waits in the cache for the next worker.
 pub struct ImapWorker {
     account_id: String,
-    tx: mpsc::Sender<ImapCommand>,
+    tx: mpsc::Sender<Signal>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for ImapWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 impl ImapWorker {
     /// Starts the production worker for `cfg`, reading the keyring
     /// credential (password, or an OAuth2 access token) on each (re)connect
-    /// and updating the cache at `db_path`.
+    /// and sending the ops queued in the cache at `db_path`. It starts with
+    /// whatever is already queued.
     pub fn spawn(cfg: AccountConfig, db_path: PathBuf, sink: EventSink) -> std::io::Result<Self> {
         let account_id = cfg.id.clone();
-        let backend = ImapBackend::new(cfg, db_path);
-        Self::spawn_with_backend(account_id, backend, sink, WorkerOptions::default())
+        let backend = ImapBackend::new(cfg, db_path.clone());
+        Self::spawn_with_backend(account_id, db_path, backend, sink, WorkerOptions::default())
     }
 
     pub fn spawn_with_backend<B: WorkerBackend>(
         account_id: String,
+        db_path: PathBuf,
         backend: B,
         sink: EventSink,
         opts: WorkerOptions,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
         let thread_account = account_id.clone();
         std::thread::Builder::new()
             .name(format!("imap-worker-{account_id}"))
-            .spawn(move || run_worker(&thread_account, rx, backend, sink, opts))?;
-        Ok(Self { account_id, tx })
+            .spawn(move || {
+                run_worker(
+                    &thread_account,
+                    &db_path,
+                    rx,
+                    &thread_stop,
+                    backend,
+                    sink,
+                    opts,
+                )
+            })?;
+        Ok(Self {
+            account_id,
+            tx,
+            stop,
+        })
     }
 
     pub fn account_id(&self) -> &str {
         &self.account_id
     }
 
-    /// Queues a command. Returns false if the worker thread has exited.
-    pub fn submit(&self, cmd: ImapCommand) -> bool {
-        self.tx.send(cmd).is_ok()
+    /// Tells the worker that ops were queued. A worker waiting out a backoff
+    /// sends them when it ends. Returns false if the worker thread has exited.
+    pub fn wake(&self) -> bool {
+        self.tx.send(Signal::Wake).is_ok()
+    }
+
+    /// Sends what is queued now, on a fresh connection, without waiting out a
+    /// backoff: the network came back, the computer woke up, or the app came to
+    /// the front. Returns false if the worker thread has exited.
+    pub fn retry_now(&self) -> bool {
+        self.tx.send(Signal::Retry).is_ok()
     }
 }
 
@@ -212,20 +304,45 @@ pub fn group_by_mailbox(
     grouped.into_iter().collect()
 }
 
-/// Merges runs of consecutive `SetFlags` commands. Flags are absolute, so
-/// only the last state per (mailbox, UID) matters; UIDs ending in the same
-/// state are then sent together. Other commands keep their position and
-/// break runs (a flag change before a move still happens before it).
+/// Queued ops merged for sending: `cmd`, and the `seq`s of the ops that sending
+/// it settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub seqs: Vec<i64>,
+    pub cmd: ImapCommand,
+}
+
+/// [`coalesce_ops`] for bare commands.
 pub fn coalesce(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
+    let ops = cmds
+        .into_iter()
+        .enumerate()
+        .map(|(seq, cmd)| PendingOp {
+            seq: seq as i64,
+            cmd,
+        })
+        .collect();
+    coalesce_ops(ops).into_iter().map(|b| b.cmd).collect()
+}
+
+/// Merges runs of consecutive `SetFlags` ops. Flags are absolute, so only
+/// the last state per (mailbox, UID) matters; UIDs ending in the same state
+/// are then sent together. Other ops keep their position and break runs (a
+/// flag change before a move still happens before it). The last command a
+/// run turns into settles all of the run's ops. Ops naming no UIDs must be
+/// left out first: they turn into no command.
+pub fn coalesce_ops(ops: Vec<PendingOp>) -> Vec<Batch> {
     #[derive(Default)]
     struct Run {
         mailbox_order: Vec<String>,
         // mailbox -> (uid -> (unread, flagged)), plus first-seen uid order.
         state: HashMap<String, (HashMap<u32, (bool, bool)>, Vec<u32>)>,
+        seqs: Vec<i64>,
     }
 
     impl Run {
-        fn add(&mut self, mailbox: String, uids: Vec<u32>, unread: bool, flagged: bool) {
+        fn add(&mut self, seq: i64, mailbox: String, uids: Vec<u32>, unread: bool, flagged: bool) {
+            self.seqs.push(seq);
             if !self.state.contains_key(&mailbox) {
                 self.mailbox_order.push(mailbox.clone());
             }
@@ -237,7 +354,8 @@ pub fn coalesce(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
             }
         }
 
-        fn flush(&mut self, out: &mut Vec<ImapCommand>) {
+        fn flush(&mut self, out: &mut Vec<Batch>) {
+            let start = out.len();
             for mailbox in self.mailbox_order.drain(..) {
                 let Some((map, order)) = self.state.remove(&mailbox) else {
                     continue;
@@ -252,30 +370,42 @@ pub fn coalesce(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
                 }
                 for ((unread, flagged), mut uids) in groups {
                     uids.sort_unstable();
-                    out.push(ImapCommand::SetFlags {
-                        mailbox: mailbox.clone(),
-                        uids,
-                        unread,
-                        flagged,
+                    out.push(Batch {
+                        seqs: Vec::new(),
+                        cmd: ImapCommand::SetFlags {
+                            mailbox: mailbox.clone(),
+                            uids,
+                            unread,
+                            flagged,
+                        },
                     });
                 }
+            }
+            let seqs = std::mem::take(&mut self.seqs);
+            if out.len() > start
+                && let Some(last) = out.last_mut()
+            {
+                last.seqs = seqs;
             }
         }
     }
 
     let mut out = Vec::new();
     let mut run = Run::default();
-    for cmd in cmds {
-        match cmd {
+    for op in ops {
+        match op.cmd {
             ImapCommand::SetFlags {
                 mailbox,
                 uids,
                 unread,
                 flagged,
-            } => run.add(mailbox, uids, unread, flagged),
+            } => run.add(op.seq, mailbox, uids, unread, flagged),
             other => {
                 run.flush(&mut out);
-                out.push(other);
+                out.push(Batch {
+                    seqs: vec![op.seq],
+                    cmd: other,
+                });
             }
         }
     }
@@ -286,15 +416,19 @@ pub fn coalesce(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
 /// Uploads only the newest save of each draft: the worker reads the cached row when it
 /// runs, so earlier queued saves of the same draft add nothing but the server copies
 /// they would have replaced.
-fn merge_draft_saves(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
-    let mut out: Vec<ImapCommand> = Vec::with_capacity(cmds.len());
-    for cmd in cmds {
-        if let ImapCommand::SaveDraft { message_id, replaces } = &cmd
-            && let Some(at) = out.iter().position(|c| {
-                matches!(c, ImapCommand::SaveDraft { message_id: m, .. } if m == message_id)
+fn merge_draft_saves(batches: Vec<Batch>) -> Vec<Batch> {
+    let mut out: Vec<Batch> = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if let ImapCommand::SaveDraft { message_id, replaces } = &batch.cmd
+            && let Some(at) = out.iter().position(|b| {
+                matches!(&b.cmd, ImapCommand::SaveDraft { message_id: m, .. } if m == message_id)
             })
         {
-            let ImapCommand::SaveDraft { replaces: mut merged, .. } = out.remove(at) else {
+            let Batch {
+                seqs: mut merged_seqs,
+                cmd: ImapCommand::SaveDraft { replaces: mut merged, .. },
+            } = out.remove(at)
+            else {
                 unreachable!()
             };
             for r in replaces {
@@ -302,10 +436,14 @@ fn merge_draft_saves(cmds: Vec<ImapCommand>) -> Vec<ImapCommand> {
                     merged.push(r.clone());
                 }
             }
-            out.push(ImapCommand::SaveDraft { message_id: message_id.clone(), replaces: merged });
+            merged_seqs.extend(&batch.seqs);
+            out.push(Batch {
+                seqs: merged_seqs,
+                cmd: ImapCommand::SaveDraft { message_id: message_id.clone(), replaces: merged },
+            });
             continue;
         }
-        out.push(cmd);
+        out.push(batch);
     }
     out
 }
@@ -321,134 +459,238 @@ fn backoff_delay(opts: &WorkerOptions, consecutive_failures: u32) -> Duration {
         .min(opts.backoff_max)
 }
 
-/// The worker loop. Runs until every sender is dropped and the queue is
-/// empty.
-pub fn run_worker<B: WorkerBackend>(
+/// One sender per account at a time. A worker replaced while it sends (the
+/// account's settings changed) finishes its op before the new one reads the
+/// queue, so no op goes out twice.
+fn account_lane(account_id: &str) -> Arc<Mutex<()>> {
+    static LANES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    LANES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(account_id.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Local storage trouble (the cache busy or unwritable) is worth retrying, not a
+/// reason to drop the user's change.
+fn is_storage_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some())
+}
+
+/// Where a worker stands with its queue between sends.
+#[derive(Default)]
+struct Progress {
+    /// Failed tries in a row, the server out of reach.
+    failures: u32,
+    /// Nothing is sent before this (a backoff).
+    retry_at: Option<Instant>,
+    /// Failed often enough to tell the user; cleared when an op gets through.
+    stalled: bool,
+    /// The server refused the sign-in: nothing is sent until a retry.
+    signed_out: bool,
+    last_error: Option<String>,
+    /// The last [`WorkerEvent::Queue`] sent.
+    reported: Option<(usize, Option<String>)>,
+}
+
+impl Progress {
+    fn failed(&mut self, opts: &WorkerOptions, detail: String) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(Instant::now() + backoff_delay(opts, self.failures));
+        self.stalled |= self.failures >= opts.max_attempts;
+        self.last_error = Some(detail);
+    }
+
+    fn sign_in_refused(&mut self, detail: String) {
+        self.signed_out = true;
+        self.retry_at = None;
+        self.stalled = true;
+        self.last_error = Some(detail);
+    }
+
+    fn got_through(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+        self.stalled = false;
+        self.last_error = None;
+    }
+}
+
+/// The worker loop: sends what is queued, then waits for a signal, the end of
+/// a backoff, or the idle timeout. Runs until the handle is dropped.
+fn run_worker<B: WorkerBackend>(
     account_id: &str,
-    rx: mpsc::Receiver<ImapCommand>,
+    db_path: &Path,
+    rx: mpsc::Receiver<Signal>,
+    stop: &AtomicBool,
     mut backend: B,
     sink: EventSink,
     opts: WorkerOptions,
 ) {
-    let mut queue: VecDeque<ImapCommand> = VecDeque::new();
-    let mut failures = 0u32;
-    let mut retry_not_before: Option<Instant> = None;
-    let mut open = true;
-
-    while open || !queue.is_empty() {
-        if queue.is_empty() {
-            let next = if backend.is_connected() {
-                // Future IDLE support goes here: IDLE on the open
-                // connection instead of sleeping, leaving it when a command
-                // arrives or the idle period ends.
-                match rx.recv_timeout(opts.idle_disconnect) {
-                    Ok(cmd) => Some(cmd),
-                    Err(RecvTimeoutError::Timeout) => {
-                        backend.disconnect();
-                        None
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        open = false;
-                        None
-                    }
+    let mut db: Option<MailDb> = None;
+    let mut progress = Progress::default();
+    while !stop.load(Ordering::Acquire) {
+        if !progress.signed_out && progress.retry_at.is_none_or(|t| Instant::now() >= t) {
+            progress.retry_at = None;
+            if db.is_none() {
+                match MailDb::open(db_path) {
+                    Ok(opened) => db = Some(opened),
+                    Err(err) => progress.failed(&opts, format!("{err:#}")),
                 }
-            } else {
-                match rx.recv() {
-                    Ok(cmd) => Some(cmd),
-                    Err(_) => {
-                        open = false;
-                        None
-                    }
-                }
-            };
-            match next {
-                Some(cmd) => queue.push_back(cmd),
-                None => continue,
+            }
+            if let Some(db) = &db {
+                send_queued(
+                    account_id,
+                    db,
+                    &mut backend,
+                    &sink,
+                    &opts,
+                    &mut progress,
+                    stop,
+                );
             }
         }
-        while let Ok(cmd) = rx.try_recv() {
-            queue.push_back(cmd);
+        if let Some(db) = &db {
+            report_queue(account_id, db, &sink, &mut progress);
         }
 
-        let batch = coalesce(queue.drain(..).collect());
-        let mut offline: Option<(String, Vec<String>)> = None;
-        for cmd in batch {
-            if let Some((_, skipped)) = &mut offline {
-                // The server is unreachable right now; don't spend another
-                // round of retries on every queued command.
-                skipped.push(cmd.describe());
-                continue;
-            }
-            let mut attempt = 0u32;
-            loop {
-                attempt += 1;
-                if !backend.is_connected()
-                    && let Some(t) = retry_not_before
-                {
-                    let now = Instant::now();
-                    if t > now {
-                        std::thread::sleep(t - now);
-                    }
+        let wait = match progress.retry_at {
+            Some(t) => Some(t.saturating_duration_since(Instant::now())),
+            None if backend.is_connected() => Some(opts.idle_disconnect),
+            None => None,
+        };
+        let signal = match wait {
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match signal {
+            Ok(first) => {
+                let mut retry = first == Signal::Retry;
+                while let Ok(next) = rx.try_recv() {
+                    retry |= next == Signal::Retry;
                 }
-                let connected = if backend.is_connected() {
-                    Ok(())
-                } else {
-                    backend.connect()
-                };
-                let result = connected.and_then(|()| backend.execute(&cmd));
-                match result {
-                    Ok(outcome) => {
-                        failures = 0;
-                        retry_not_before = None;
-                        if let Some(detail) = outcome.warning {
-                            sink(WorkerEvent::Warning {
-                                account_id: account_id.to_string(),
-                                detail,
-                            });
-                        }
-                        if outcome.cache_changed {
-                            sink(WorkerEvent::CacheChanged {
-                                account_id: account_id.to_string(),
-                            });
-                        }
-                        break;
-                    }
-                    Err(err) => {
-                        let transient = backend.is_transient(&err);
-                        if transient {
-                            backend.disconnect();
-                            failures = failures.saturating_add(1);
-                            retry_not_before =
-                                Some(Instant::now() + backoff_delay(&opts, failures));
-                        }
-                        if transient && attempt < opts.max_attempts {
-                            continue;
-                        }
-                        let detail = format!("{err:#}");
-                        sink(WorkerEvent::Failed {
-                            account_id: account_id.to_string(),
-                            action: cmd.describe(),
-                            detail: detail.clone(),
-                        });
-                        if transient {
-                            offline = Some((detail, Vec::new()));
-                        }
-                        break;
-                    }
+                if retry {
+                    // The connection likely died with the network or in sleep.
+                    backend.reset();
+                    progress.failures = 0;
+                    progress.retry_at = None;
+                    progress.signed_out = false;
                 }
             }
-        }
-        if let Some((detail, skipped)) = offline
-            && !skipped.is_empty()
-        {
-            sink(WorkerEvent::Failed {
-                account_id: account_id.to_string(),
-                action: format!("{} more queued change(s)", skipped.len()),
-                detail,
-            });
+            Err(RecvTimeoutError::Timeout) => {
+                if progress.retry_at.is_none() {
+                    backend.disconnect();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     backend.disconnect();
+}
+
+/// Sends the account's queued ops in order until they are all done or the
+/// server can't be reached (then the rest stay queued for the next try).
+fn send_queued<B: WorkerBackend>(
+    account_id: &str,
+    db: &MailDb,
+    backend: &mut B,
+    sink: &EventSink,
+    opts: &WorkerOptions,
+    progress: &mut Progress,
+    stop: &AtomicBool,
+) {
+    let lane = account_lane(account_id);
+    let _turn = lane.lock().unwrap_or_else(PoisonError::into_inner);
+    let ops = match db.pending_ops(account_id) {
+        Ok(ops) => ops,
+        Err(err) => {
+            progress.failed(opts, format!("{err:#}"));
+            return;
+        }
+    };
+    let (empty, ops): (Vec<PendingOp>, Vec<PendingOp>) =
+        ops.into_iter().partition(|op| op.cmd.has_no_messages());
+    if !empty.is_empty() {
+        let _ = db.finish_ops(&empty.iter().map(|op| op.seq).collect::<Vec<_>>());
+    }
+    for batch in coalesce_ops(ops) {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if !backend.is_connected()
+            && let Err(err) = backend.connect()
+        {
+            // Not reaching the server keeps every op for later; a refused
+            // sign-in keeps them until the account is signed in to again.
+            backend.reset();
+            if backend.is_sign_in_refused(&err) {
+                progress.sign_in_refused(format!("{err:#}"));
+            } else {
+                progress.failed(opts, format!("{err:#}"));
+            }
+            return;
+        }
+        let result = backend.execute(&batch.cmd).map_err(|err| {
+            let transient = backend.is_transient(&err) || is_storage_error(&err);
+            (err, transient)
+        });
+        match result {
+            Ok(outcome) => {
+                progress.got_through();
+                // Should this fail, the op runs again later; all of them can.
+                let _ = db.finish_ops(&batch.seqs);
+                if let Some(detail) = outcome.warning {
+                    sink(WorkerEvent::Warning {
+                        account_id: account_id.to_string(),
+                        detail,
+                    });
+                }
+                if outcome.cache_changed {
+                    sink(WorkerEvent::CacheChanged {
+                        account_id: account_id.to_string(),
+                    });
+                }
+            }
+            Err((err, true)) => {
+                backend.reset();
+                progress.failed(opts, format!("{err:#}"));
+                return;
+            }
+            Err((err, false)) => {
+                let _ = db.finish_ops(&batch.seqs);
+                sink(WorkerEvent::Failed {
+                    account_id: account_id.to_string(),
+                    action: batch.cmd.describe(),
+                    detail: format!("{err:#}"),
+                });
+            }
+        }
+    }
+}
+
+/// Sends a [`WorkerEvent::Queue`] when the count or the stall changed.
+fn report_queue(account_id: &str, db: &MailDb, sink: &EventSink, progress: &mut Progress) {
+    let Ok(waiting) = db.pending_op_count(account_id) else {
+        return;
+    };
+    if waiting == 0 {
+        progress.stalled = false;
+    }
+    let stalled = progress
+        .stalled
+        .then(|| progress.last_error.clone().unwrap_or_default());
+    let now = (waiting, stalled);
+    if progress.reported.as_ref() != Some(&now) {
+        sink(WorkerEvent::Queue {
+            account_id: account_id.to_string(),
+            waiting: now.0,
+            stalled: now.1.clone(),
+        });
+        progress.reported = Some(now);
+    }
 }
 
 /// Production backend: one IMAP session plus a cache DB connection.
@@ -599,6 +841,15 @@ impl WorkerBackend for ImapBackend {
         }
     }
 
+    fn reset(&mut self) {
+        // LOGOUT on a dead socket would wait out the read timeout.
+        self.session = None;
+    }
+
+    fn is_sign_in_refused(&self, err: &anyhow::Error) -> bool {
+        crate::account_problem::classify(err, self.cfg.provider.oauth_only()).needs_sign_in()
+    }
+
     fn execute(&mut self, cmd: &ImapCommand) -> anyhow::Result<CommandOutcome> {
         let account_id = self.cfg.id.clone();
         let caps = self.caps;
@@ -735,7 +986,8 @@ impl WorkerBackend for ImapBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::sync_state::tests::{TempDb, temp_db};
+    use std::collections::VecDeque;
 
     fn flags(mailbox: &str, uids: &[u32], unread: bool, flagged: bool) -> ImapCommand {
         ImapCommand::SetFlags {
@@ -853,6 +1105,30 @@ mod tests {
         assert_eq!(backoff_delay(&opts, 40), Duration::from_millis(350));
     }
 
+    #[test]
+    fn coalesced_ops_settle_every_seq_once() {
+        let op = |seq: i64, cmd: ImapCommand| PendingOp { seq, cmd };
+        let save = |m: &str| ImapCommand::SaveDraft {
+            message_id: m.to_string(),
+            replaces: Vec::new(),
+        };
+        let batches = coalesce_ops(vec![
+            op(1, flags("INBOX", &[1], false, false)),
+            op(2, flags("Archive", &[1], true, false)),
+            op(3, flags("INBOX", &[2], true, false)),
+            op(4, mv("INBOX", &[1])),
+            op(5, save("d")),
+            op(6, flags("INBOX", &[3], false, false)),
+            op(7, save("d")),
+        ]);
+        let seqs: Vec<Vec<i64>> = batches.iter().map(|b| b.seqs.clone()).collect();
+        assert_eq!(
+            seqs,
+            vec![vec![], vec![], vec![1, 2, 3], vec![4], vec![6], vec![5, 7]],
+            "a run's last command settles the run; merged draft saves settle both"
+        );
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
         Connect,
@@ -860,13 +1136,15 @@ mod tests {
         Exec(ImapCommand),
     }
 
-    /// Scripted backend: `fail_exec` errors pop per execute call
-    /// (Some(true) = transient, Some(false) = permanent).
+    /// Scripted backend. Each execute pops `script` (Some(true) = transient
+    /// error, Some(false) = permanent, None or empty = success); connecting
+    /// fails while `offline` is set.
     struct FakeBackend {
         connected: bool,
         log: Arc<Mutex<Vec<Call>>>,
-        exec_script: VecDeque<Option<bool>>,
-        connect_fails: u32,
+        script: Arc<Mutex<VecDeque<Option<bool>>>>,
+        offline: Arc<AtomicBool>,
+        refused: Arc<AtomicBool>,
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -879,9 +1157,11 @@ mod tests {
         }
         fn connect(&mut self) -> anyhow::Result<()> {
             self.log.lock().unwrap().push(Call::Connect);
-            if self.connect_fails > 0 {
-                self.connect_fails -= 1;
-                return Err(FakeErr("transient").into());
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(FakeErr("network unreachable").into());
+            }
+            if self.refused.load(Ordering::SeqCst) {
+                return Err(FakeErr("login refused").into());
             }
             self.connected = true;
             Ok(())
@@ -894,7 +1174,7 @@ mod tests {
         }
         fn execute(&mut self, cmd: &ImapCommand) -> anyhow::Result<CommandOutcome> {
             self.log.lock().unwrap().push(Call::Exec(cmd.clone()));
-            match self.exec_script.pop_front().flatten() {
+            match self.script.lock().unwrap().pop_front().flatten() {
                 Some(true) => Err(FakeErr("transient").into()),
                 Some(false) => Err(FakeErr("permanent").into()),
                 None => Ok(CommandOutcome {
@@ -905,6 +1185,9 @@ mod tests {
         }
         fn is_transient(&self, err: &anyhow::Error) -> bool {
             err.to_string().contains("transient")
+        }
+        fn is_sign_in_refused(&self, err: &anyhow::Error) -> bool {
+            err.to_string().contains("refused")
         }
     }
 
@@ -917,40 +1200,118 @@ mod tests {
         }
     }
 
-    fn harness(
-        exec_script: Vec<Option<bool>>,
-        connect_fails: u32,
-    ) -> (FakeBackend, Arc<Mutex<Vec<Call>>>, EventSink, Arc<Mutex<Vec<WorkerEvent>>>) {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let ev = events.clone();
-        let sink: EventSink = Arc::new(move |e| ev.lock().unwrap().push(e));
-        (
-            FakeBackend {
+    /// A worker for `account` on a temp cache, with its backend's controls.
+    struct Harness {
+        tmp: TempDb,
+        account: String,
+        log: Arc<Mutex<Vec<Call>>>,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        script: Arc<Mutex<VecDeque<Option<bool>>>>,
+        offline: Arc<AtomicBool>,
+        refused: Arc<AtomicBool>,
+    }
+
+    impl Harness {
+        fn new(account: &str) -> Self {
+            Self {
+                tmp: temp_db(),
+                account: account.to_string(),
+                log: Arc::default(),
+                events: Arc::default(),
+                script: Arc::default(),
+                offline: Arc::default(),
+                refused: Arc::default(),
+            }
+        }
+
+        fn queue(&self, cmd: ImapCommand) {
+            self.tmp.db.enqueue_op(&self.account, &cmd).unwrap();
+        }
+
+        fn spawn(&self, opts: WorkerOptions) -> ImapWorker {
+            let backend = FakeBackend {
                 connected: false,
-                log: log.clone(),
-                exec_script: exec_script.into(),
-                connect_fails,
-            },
-            log,
-            sink,
-            events,
-        )
+                log: self.log.clone(),
+                script: self.script.clone(),
+                offline: self.offline.clone(),
+                refused: self.refused.clone(),
+            };
+            let events = self.events.clone();
+            let sink: EventSink = Arc::new(move |e| events.lock().unwrap().push(e));
+            ImapWorker::spawn_with_backend(
+                self.account.clone(),
+                self.tmp.dir.join("mail.db"),
+                backend,
+                sink,
+                opts,
+            )
+            .unwrap()
+        }
+
+        fn waiting(&self) -> usize {
+            self.tmp.db.pending_op_count(&self.account).unwrap()
+        }
+
+        fn execs(&self) -> Vec<ImapCommand> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|c| match c {
+                    Call::Exec(cmd) => Some(cmd.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn last_queue_event(&self) -> Option<(usize, Option<String>)> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    WorkerEvent::Queue {
+                        waiting, stalled, ..
+                    } => Some((*waiting, stalled.clone())),
+                    _ => None,
+                })
+        }
+
+        fn failures(&self) -> Vec<WorkerEvent> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, WorkerEvent::Failed { .. }))
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
-    fn queued_commands_share_one_connection_and_are_coalesced() {
-        let (backend, log, sink, events) = harness(vec![], 0);
-        let (tx, rx) = mpsc::channel();
+    fn queued_ops_share_one_connection_and_are_coalesced() {
+        let h = Harness::new("w-coalesce");
         for uid in 1..=5 {
-            tx.send(flags("INBOX", &[uid], false, false)).unwrap();
+            h.queue(flags("INBOX", &[uid], false, false));
         }
-        tx.send(mv("INBOX", &[3])).unwrap();
-        drop(tx);
-        run_worker("acc", rx, backend, sink, fast_opts());
-
+        h.queue(mv("INBOX", &[3]));
+        let worker = h.spawn(fast_opts());
+        wait_until("the queue is sent", || h.waiting() == 0);
+        drop(worker);
+        wait_until("the worker logs out", || {
+            h.log.lock().unwrap().last() == Some(&Call::Disconnect)
+        });
         assert_eq!(
-            *log.lock().unwrap(),
+            *h.log.lock().unwrap(),
             vec![
                 Call::Connect,
                 Call::Exec(flags("INBOX", &[1, 2, 3, 4, 5], false, false)),
@@ -958,95 +1319,197 @@ mod tests {
                 Call::Disconnect,
             ]
         );
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![WorkerEvent::CacheChanged {
-                account_id: "acc".into()
-            }]
+        assert!(h.failures().is_empty());
+        assert!(
+            h.events
+                .lock()
+                .unwrap()
+                .contains(&WorkerEvent::CacheChanged {
+                    account_id: h.account.clone()
+                })
         );
     }
 
     #[test]
-    fn transient_failure_reconnects_and_retries() {
-        let (backend, log, sink, events) = harness(vec![Some(true)], 1);
-        let (tx, rx) = mpsc::channel();
-        tx.send(flags("INBOX", &[9], true, false)).unwrap();
-        drop(tx);
-        run_worker("acc", rx, backend, sink, fast_opts());
+    fn offline_changes_stay_queued_in_order_until_the_server_is_back() {
+        let h = Harness::new("w-offline");
+        h.offline.store(true, Ordering::SeqCst);
+        h.queue(mv("INBOX", &[1]));
+        h.queue(flags("INBOX", &[2], false, true));
+        let worker = h.spawn(fast_opts());
+        wait_until("the queue is reported stalled", || {
+            matches!(h.last_queue_event(), Some((2, Some(_))))
+        });
+        assert!(h.execs().is_empty());
+        assert!(
+            h.failures().is_empty(),
+            "nothing is dropped or reported as failed"
+        );
+
+        // A change made while offline joins the queue behind the others.
+        h.queue(mv("INBOX", &[3]));
+        assert!(worker.wake());
+        wait_until("the new change is counted", || {
+            matches!(h.last_queue_event(), Some((3, Some(_))))
+        });
+
+        h.offline.store(false, Ordering::SeqCst);
+        assert!(worker.retry_now());
+        wait_until("the queue is sent", || h.waiting() == 0);
         assert_eq!(
-            *log.lock().unwrap(),
+            h.execs(),
             vec![
-                Call::Connect, // fails
-                Call::Connect,
-                Call::Exec(flags("INBOX", &[9], true, false)), // transient error
-                Call::Disconnect,
-                Call::Connect,
-                Call::Exec(flags("INBOX", &[9], true, false)),
-                Call::Disconnect,
+                mv("INBOX", &[1]),
+                flags("INBOX", &[2], false, true),
+                mv("INBOX", &[3])
             ]
         );
-        assert!(events.lock().unwrap().is_empty());
+        wait_until("the queue is reported empty", || {
+            h.last_queue_event() == Some((0, None))
+        });
     }
 
     #[test]
-    fn permanent_failure_is_reported_without_retry_and_keeps_connection() {
-        let (backend, log, sink, events) = harness(vec![Some(false)], 0);
-        let (tx, rx) = mpsc::channel();
-        tx.send(mv("INBOX", &[1])).unwrap();
-        tx.send(flags("INBOX", &[2], false, true)).unwrap();
-        drop(tx);
-        run_worker("acc", rx, backend, sink, fast_opts());
+    fn a_connection_error_keeps_the_op_and_its_successors() {
+        let h = Harness::new("w-transient");
+        *h.script.lock().unwrap() = VecDeque::from([None, Some(true)]);
+        h.queue(mv("INBOX", &[1]));
+        h.queue(mv("INBOX", &[2]));
+        h.queue(mv("INBOX", &[3]));
+        let _worker = h.spawn(fast_opts());
+        wait_until("the queue is sent", || h.waiting() == 0);
         assert_eq!(
-            *log.lock().unwrap(),
+            h.execs(),
             vec![
-                Call::Connect,
-                Call::Exec(mv("INBOX", &[1])),
-                Call::Exec(flags("INBOX", &[2], false, true)),
-                Call::Disconnect,
-            ]
+                mv("INBOX", &[1]),
+                mv("INBOX", &[2]),
+                mv("INBOX", &[2]),
+                mv("INBOX", &[3])
+            ],
+            "the first is not sent again; the second is retried before the third"
         );
-        let events = events.lock().unwrap();
+        assert!(h.failures().is_empty());
+    }
+
+    #[test]
+    fn a_refused_op_is_dropped_alone_and_reported() {
+        let h = Harness::new("w-permanent");
+        *h.script.lock().unwrap() = VecDeque::from([Some(false)]);
+        h.queue(mv("INBOX", &[1]));
+        h.queue(flags("INBOX", &[2], false, true));
+        let _worker = h.spawn(fast_opts());
+        wait_until("the queue is settled", || h.waiting() == 0);
+        assert_eq!(
+            h.execs(),
+            vec![mv("INBOX", &[1]), flags("INBOX", &[2], false, true)]
+        );
+        let failures = h.failures();
+        assert_eq!(failures.len(), 1);
         assert!(matches!(
-            &events[0],
+            &failures[0],
             WorkerEvent::Failed { action, detail, .. }
                 if action.contains("move 1") && detail.contains("permanent")
         ));
     }
 
     #[test]
-    fn unreachable_server_fails_batch_once_not_per_command() {
-        let (backend, log, sink, events) = harness(vec![], 100);
-        let (tx, rx) = mpsc::channel();
-        tx.send(mv("INBOX", &[1])).unwrap();
-        tx.send(mv("INBOX", &[2])).unwrap();
-        tx.send(mv("INBOX", &[3])).unwrap();
-        drop(tx);
-        run_worker("acc", rx, backend, sink, fast_opts());
-        let connects = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| **c == Call::Connect)
-            .count();
-        assert_eq!(connects, 3, "only the first command spends retries");
-        let events = events.lock().unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(&events[1], WorkerEvent::Failed { action, .. } if action.starts_with("2 more")));
+    fn retry_now_skips_the_backoff() {
+        let h = Harness::new("w-retry");
+        h.offline.store(true, Ordering::SeqCst);
+        h.queue(mv("INBOX", &[1]));
+        let opts = WorkerOptions {
+            max_attempts: 1,
+            backoff_base: Duration::from_secs(3600),
+            backoff_max: Duration::from_secs(3600),
+            ..fast_opts()
+        };
+        let worker = h.spawn(opts);
+        wait_until("the queue is reported stalled", || {
+            matches!(h.last_queue_event(), Some((1, Some(_))))
+        });
+        h.offline.store(false, Ordering::SeqCst);
+        // Waking for a new op leaves the backoff alone ...
+        h.queue(mv("INBOX", &[2]));
+        assert!(worker.wake());
+        wait_until("the new op is counted", || {
+            matches!(h.last_queue_event(), Some((2, Some(_))))
+        });
+        assert!(h.execs().is_empty());
+        // ... retrying ends it.
+        assert!(worker.retry_now());
+        wait_until("the queue is sent", || h.waiting() == 0);
+        assert_eq!(h.execs(), vec![mv("INBOX", &[1]), mv("INBOX", &[2])]);
+    }
+
+    #[test]
+    fn a_refused_sign_in_holds_the_queue_until_a_retry() {
+        let h = Harness::new("w-signin");
+        h.refused.store(true, Ordering::SeqCst);
+        h.queue(mv("INBOX", &[1]));
+        let worker = h.spawn(fast_opts());
+        // Reported at once, with the server's reason ...
+        wait_until(
+            "the queue is reported stalled",
+            || matches!(h.last_queue_event(), Some((1, Some(why))) if why.contains("refused")),
+        );
+        // ... and the password isn't tried again, not even for a new op.
+        h.refused.store(false, Ordering::SeqCst);
+        h.queue(mv("INBOX", &[2]));
+        assert!(worker.wake());
+        wait_until("the new op is counted", || {
+            matches!(h.last_queue_event(), Some((2, Some(_))))
+        });
+        let connects = |h: &Harness| {
+            let log = h.log.lock().unwrap();
+            log.iter().filter(|c| matches!(c, Call::Connect)).count()
+        };
+        assert_eq!(connects(&h), 1);
+        assert!(h.execs().is_empty());
+        // Signed in again (a sync got through): the queue goes out.
+        assert!(worker.retry_now());
+        wait_until("the queue is sent", || h.waiting() == 0);
+        assert_eq!(h.execs(), vec![mv("INBOX", &[1]), mv("INBOX", &[2])]);
+        assert!(h.failures().is_empty());
+        wait_until("the queue is reported empty", || {
+            h.last_queue_event() == Some((0, None))
+        });
+    }
+
+    #[test]
+    fn a_new_worker_sends_what_an_earlier_one_left() {
+        let h = Harness::new("w-replay");
+        h.offline.store(true, Ordering::SeqCst);
+        h.queue(mv("INBOX", &[1]));
+        let first = h.spawn(fast_opts());
+        wait_until("the queue is reported stalled", || {
+            matches!(h.last_queue_event(), Some((1, Some(_))))
+        });
+        drop(first);
+        h.queue(flags("INBOX", &[4], true, false));
+        h.offline.store(false, Ordering::SeqCst);
+        // As after a restart: the next worker starts with the queue.
+        let _second = h.spawn(fast_opts());
+        wait_until("the queue is sent", || h.waiting() == 0);
+        assert_eq!(
+            h.execs(),
+            vec![mv("INBOX", &[1]), flags("INBOX", &[4], true, false)]
+        );
     }
 
     #[test]
     fn disconnects_when_idle_and_reconnects_lazily() {
-        let (backend, log, sink, _events) = harness(vec![], 0);
-        let worker =
-            ImapWorker::spawn_with_backend("acc".into(), backend, sink, fast_opts()).unwrap();
-        assert!(worker.submit(flags("INBOX", &[1], false, false)));
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(worker.submit(flags("INBOX", &[2], false, false)));
-        std::thread::sleep(Duration::from_millis(30));
+        let h = Harness::new("w-idle");
+        let worker = h.spawn(fast_opts());
+        h.queue(flags("INBOX", &[1], false, false));
+        assert!(worker.wake());
+        wait_until("the idle logout", || h.log.lock().unwrap().len() == 3);
+        h.queue(flags("INBOX", &[2], false, false));
+        assert!(worker.wake());
+        wait_until("the second op is sent", || h.waiting() == 0);
         drop(worker);
-        std::thread::sleep(Duration::from_millis(100));
+        wait_until("the worker logs out", || h.log.lock().unwrap().len() == 6);
         assert_eq!(
-            *log.lock().unwrap(),
+            *h.log.lock().unwrap(),
             vec![
                 Call::Connect,
                 Call::Exec(flags("INBOX", &[1], false, false)),

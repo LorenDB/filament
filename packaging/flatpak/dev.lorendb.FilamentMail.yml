@@ -24,6 +24,8 @@ finish-args:
   - --talk-name=org.freedesktop.Notifications
   # The tray icon (StatusNotifierItem), for running with the window closed.
   - --talk-name=org.kde.StatusNotifierWatcher
+  # Waking from sleep (logind's PrepareForSleep), to fetch mail that came meanwhile.
+  - --system-talk-name=org.freedesktop.login1
 build-options:
   no-debuginfo: true
   strip: true

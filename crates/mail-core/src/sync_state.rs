@@ -153,7 +153,8 @@ impl MailDb {
     }
 
     /// Removes every local row (messages, FTS, attachments) for one server
-    /// mailbox and forgets its sync state. Returns the number of messages.
+    /// mailbox and forgets its sync state and the changes waiting to reach it by
+    /// UID. Returns the number of messages.
     pub fn purge_mailbox(&mut self, account_id: &str, mailbox: &str) -> anyhow::Result<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -179,6 +180,7 @@ impl MailDb {
             "DELETE FROM mailbox_sync_state WHERE account_id = ?1 AND mailbox = ?2",
             params![account_id, mailbox],
         )?;
+        crate::pending_ops::forget_ops_in_mailbox(&tx, account_id, mailbox)?;
         tx.commit()?;
         Ok(removed)
     }
@@ -243,6 +245,45 @@ impl MailDb {
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// [`Self::apply_server_flags`] for a sync that began reading the server at
+    /// `since` (Unix seconds), except on messages that local changes still
+    /// waiting for the server act on, or that changes finished since then acted
+    /// on: the cache already shows those changes, and what the server said may
+    /// predate them. Returns how many rows changed and whether any update was
+    /// held back (the caller then reads those messages again next time).
+    pub fn merge_server_flags(
+        &mut self,
+        account_id: &str,
+        mailbox: &str,
+        updates: &[ServerFlags],
+        since: i64,
+    ) -> anyhow::Result<(usize, bool)> {
+        let held = self.held_changes(account_id, mailbox, since)?;
+        let kept: Vec<ServerFlags> = updates
+            .iter()
+            .copied()
+            .filter(|u| !held.holds_flags(u.uid))
+            .collect();
+        let changed = self.apply_server_flags(account_id, mailbox, &kept)?;
+        Ok((changed, kept.len() < updates.len()))
+    }
+
+    /// Which of `uids` in `mailbox` a sync may download: not the messages
+    /// deleted or moved away here while that change waits for the server.
+    pub fn downloadable_uids(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> anyhow::Result<Vec<u32>> {
+        let held = self.held_changes(account_id, mailbox, crate::storage::now_epoch_secs())?;
+        Ok(uids
+            .iter()
+            .copied()
+            .filter(|u| !held.removed.contains(u))
+            .collect())
     }
 
     /// Deletes cached messages (with FTS rows and attachment blobs) of
@@ -548,6 +589,116 @@ pub(crate) mod tests {
         assert_eq!(flags_of(&t.db, "a", "INBOX", 1), (false, false));
         assert_eq!(flags_of(&t.db, "a", "INBOX", 2), (true, false));
         assert_eq!(flags_of(&t.db, "a", "INBOX", 3), (false, false));
+    }
+
+    #[test]
+    fn sync_leaves_alone_what_local_changes_are_still_sending() {
+        use crate::imap_worker::ImapCommand;
+        let mut t = temp_db();
+        for uid in 1..=3 {
+            insert_msg(&mut t.db, "acc", "INBOX", uid, true, false);
+        }
+        // Read here (1), archived here (2), still waiting for the server.
+        t.db.conn
+            .execute(
+                "UPDATE messages SET unread = 0 WHERE imap_uid IN (1, 2)",
+                [],
+            )
+            .unwrap();
+        let read =
+            t.db.enqueue_op(
+                "acc",
+                &ImapCommand::SetFlags {
+                    mailbox: "INBOX".into(),
+                    uids: vec![1],
+                    unread: false,
+                    flagged: false,
+                },
+            )
+            .unwrap();
+        t.db.enqueue_op(
+            "acc",
+            &ImapCommand::Move {
+                mailbox: "INBOX".into(),
+                uids: vec![2],
+                target: FolderRole::Archive,
+            },
+        )
+        .unwrap();
+        t.db.enqueue_op(
+            "acc",
+            &ImapCommand::Delete {
+                mailbox: "INBOX".into(),
+                uids: vec![7],
+            },
+        )
+        .unwrap();
+
+        // The server hasn't heard yet: all three still unread there, 3 flagged.
+        let server = [
+            ServerFlags {
+                uid: 1,
+                unread: true,
+                flagged: false,
+            },
+            ServerFlags {
+                uid: 2,
+                unread: true,
+                flagged: false,
+            },
+            ServerFlags {
+                uid: 3,
+                unread: true,
+                flagged: true,
+            },
+        ];
+        let started = crate::storage::now_epoch_secs();
+        let merged =
+            t.db.merge_server_flags("acc", "INBOX", &server, started)
+                .unwrap();
+        assert_eq!(merged, (1, true));
+        assert_eq!(
+            flags_of(&t.db, "acc", "INBOX", 1),
+            (false, false),
+            "the read stays read"
+        );
+        assert_eq!(flags_of(&t.db, "acc", "INBOX", 2), (false, false));
+        assert_eq!(
+            flags_of(&t.db, "acc", "INBOX", 3),
+            (true, true),
+            "the rest follow the server"
+        );
+        // Nothing is held in another mailbox.
+        assert_eq!(
+            t.db.merge_server_flags("acc", "Archive", &server, started)
+                .unwrap(),
+            (0, false)
+        );
+
+        // A message deleted here is not downloaded again while the delete waits.
+        assert_eq!(
+            t.db.downloadable_uids("acc", "INBOX", &[6, 7, 8]).unwrap(),
+            vec![6, 8]
+        );
+        assert_eq!(
+            t.db.downloadable_uids("acc", "Sent", &[7]).unwrap(),
+            vec![7]
+        );
+
+        // Once the server has the read, a sync that read the server before that
+        // still doesn't apply its stale flags; one that read after does.
+        t.db.finish_ops(&[read]).unwrap();
+        assert!(
+            t.db.merge_server_flags("acc", "INBOX", &server[..1], started)
+                .unwrap()
+                .1
+        );
+        assert_eq!(flags_of(&t.db, "acc", "INBOX", 1), (false, false));
+        let merged =
+            t.db.merge_server_flags("acc", "INBOX", &server[..1], started + 60)
+                .unwrap();
+        assert_eq!(merged, (1, false));
+        assert_eq!(flags_of(&t.db, "acc", "INBOX", 1), (true, false));
     }
 
     #[test]

@@ -11,6 +11,8 @@
 #[cfg(target_os = "linux")]
 mod autostart;
 #[cfg(target_os = "linux")]
+mod connectivity;
+#[cfg(target_os = "linux")]
 mod instance;
 #[cfg(target_os = "linux")]
 mod notify;
@@ -41,6 +43,12 @@ pub enum DesktopEvent {
     Compose(String),
     About,
     Quit,
+    /// The network went away (`false`), or came back or changed (`true`).
+    Network {
+        online: bool,
+    },
+    /// The computer woke from sleep.
+    Resumed,
 }
 
 /// The background options from `config.toml`.
@@ -126,6 +134,15 @@ pub fn start(
     })
     .detach();
 
+    #[cfg(target_os = "linux")]
+    {
+        // Also in demo mode, whose sample inbox shows the offline line too.
+        let desktop = cx.global::<Desktop>();
+        connectivity::watch_network(desktop.bus.clone(), desktop.events.clone());
+        if enabled {
+            connectivity::watch_sleep(desktop.events.clone());
+        }
+    }
     apply_settings(cx, settings);
     let unread = cx.global::<Desktop>().app.read(cx).inbox_unread();
     set_unread_count(cx, unread);
@@ -157,6 +174,10 @@ fn handle_event(event: DesktopEvent, cx: &mut App) {
             app.update(cx, |app, cx| app.open_about(cx));
         }
         DesktopEvent::Quit => quit(cx),
+        DesktopEvent::Network { online } => {
+            app.update(cx, |app, cx| app.network_changed(online, cx))
+        }
+        DesktopEvent::Resumed => app.update(cx, |app, cx| app.resumed(cx)),
     }
 }
 

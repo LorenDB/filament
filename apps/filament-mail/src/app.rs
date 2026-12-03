@@ -9,6 +9,7 @@ mod ime;
 mod links;
 mod mobile;
 mod moving;
+mod offline;
 mod suggest;
 mod panes;
 mod plain_select;
@@ -1078,6 +1079,8 @@ pub struct MailApp {
     pending_syncs: PendingSyncs,
     /// One INBOX watcher per connected account (IDLE, or polling).
     inbox_watchers: HashMap<String, InboxWatcher>,
+    /// The network, and the changes still waiting for the servers.
+    connectivity: offline::Connectivity,
     /// Scrollback fetch in progress.
     older_loading: bool,
     /// (account, mailbox) pairs with nothing older left on the server.
@@ -1544,6 +1547,7 @@ impl MailApp {
             sync_running: false,
             pending_syncs: PendingSyncs::default(),
             inbox_watchers: HashMap::new(),
+            connectivity: offline::Connectivity::default(),
             older_loading: false,
             older_exhausted: HashSet::new(),
             older_error: None,
@@ -1589,6 +1593,8 @@ impl MailApp {
         crate::html_view::prewarm();
 
         if !app.demo_mode && !app.config.accounts.is_empty() {
+            // What the last run could not send goes first.
+            app.send_queued_changes(None, false);
             app.trigger_sync(cx);
         }
         if !app.demo_mode {
@@ -1619,9 +1625,9 @@ impl MailApp {
             window.refresh();
         })
         .detach();
-        self.window_focused = window.is_window_active();
-        cx.observe_window_activation(window, |this, window, _| {
-            this.window_focused = window.is_window_active();
+        self.window_activity_changed(window.is_window_active(), cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_activity_changed(window.is_window_active(), cx);
         })
         .detach();
         self.track_window_state(window, cx);
@@ -1733,7 +1739,7 @@ impl MailApp {
                     return false;
                 }
                 app.save_window_state_now(window);
-                app.window_focused = false;
+                app.window_activity_changed(false, cx);
                 true
             })
             .unwrap_or(true)
@@ -2786,30 +2792,10 @@ impl MailApp {
         }
     }
 
-    /// Queues `cmd` on the account's persistent IMAP worker, starting the
-    /// worker on first use (or after it exited).
+    /// Queues `cmd` for the account's server, where it waits out being offline,
+    /// and wakes the account's IMAP worker (see `offline.rs`).
     fn submit_imap(&self, account_id: &str, cmd: ImapCommand) {
-        let mut workers = self.imap_workers.borrow_mut();
-        if let Some(worker) = workers.get(account_id)
-            && worker.submit(cmd.clone())
-        {
-            return;
-        }
-        workers.remove(account_id);
-        let Some(cfg) = self.config.accounts.iter().find(|a| a.id == account_id) else {
-            return;
-        };
-        match ImapWorker::spawn(cfg.clone(), MailDb::db_path(), self.worker_events.clone()) {
-            Ok(worker) => {
-                worker.submit(cmd);
-                workers.insert(account_id.to_string(), worker);
-            }
-            Err(err) => (self.worker_events)(WorkerEvent::Failed {
-                account_id: account_id.to_string(),
-                action: cmd.describe(),
-                detail: format!("could not start the IMAP worker: {err}"),
-            }),
-        }
+        self.queue_for_server(account_id, cmd);
     }
 
     fn handle_worker_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
@@ -2825,6 +2811,8 @@ impl MailApp {
                 action,
                 detail,
             } => {
+                // The server refused it for good (changes it couldn't reach wait
+                // in the queue and show above the list instead).
                 let label = label_of(self, &account_id);
                 self.moving_threads.clear();
                 // A rejected sign-in is the account banner's to explain.
@@ -2832,8 +2820,13 @@ impl MailApp {
                     cx.notify();
                     return;
                 }
-                self.set_error(format!("Server update failed ({label}) · {action}: {detail}"));
+                self.set_error(format!("Couldn't {action} on {label}: {detail}"));
             }
+            WorkerEvent::Queue {
+                account_id,
+                waiting,
+                stalled,
+            } => self.queue_changed(account_id, waiting, stalled),
             WorkerEvent::Warning { account_id, detail } => {
                 let label = label_of(self, &account_id);
                 self.set_error(format!("{label}: {detail}"));
@@ -3109,11 +3102,18 @@ impl MailApp {
                 if first_err.is_none() {
                     self.last_synced = Some(std::time::SystemTime::now());
                 }
+                // The servers that answered can take what is queued for them now.
+                let reached: Vec<String> = statuses
+                    .iter()
+                    .filter(|(_, status)| *status == AccountStatus::Connected)
+                    .map(|(id, _)| id.clone())
+                    .collect();
                 for (acc_id, status) in statuses {
                     if let Some(acc) = self.store.accounts.iter_mut().find(|a| a.id == acc_id) {
                         acc.status = status;
                     }
                 }
+                self.send_queued_changes(Some(&reached), true);
                 if report.uidvalidity_resets > 0 {
                     // Purged caches start scrollback over.
                     self.older_exhausted.clear();
@@ -8692,6 +8692,7 @@ impl MailApp {
                 .on_scroll_wheel(cx.listener(|this, event, _, cx| {
                     this.handle_mobile_pull_scroll(event, cx);
                 }));
+            container = container.children(self.render_sync_status(theme, true, cx));
             if let Some(pull) = self.render_mobile_pull_indicator(theme, width) {
                 container = container.child(pull);
             }
@@ -8703,7 +8704,8 @@ impl MailApp {
                 .border_r_1()
                 .border_color(theme.line)
                 .child(search_bar)
-                .children(self.render_error_banner(ErrorScope::List, theme, cx));
+                .children(self.render_error_banner(ErrorScope::List, theme, cx))
+                .children(self.render_sync_status(theme, false, cx));
         }
         container.child(list_body)
     }

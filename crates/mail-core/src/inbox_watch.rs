@@ -28,6 +28,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
 /// a stopped watcher's last wait can still arrive and should be ignored.
 pub struct InboxWatcher {
     stop: Arc<AtomicBool>,
+    /// Watching INBOX on an open connection (not connecting or backing off).
+    connected: Arc<AtomicBool>,
 }
 
 impl Drop for InboxWatcher {
@@ -39,23 +41,32 @@ impl Drop for InboxWatcher {
 impl InboxWatcher {
     pub fn spawn(cfg: AccountConfig, sink: EventSink) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
+        let connected = Arc::new(AtomicBool::new(false));
+        let (thread_stop, thread_connected) = (stop.clone(), connected.clone());
         thread::Builder::new()
             .name(format!("inbox-watch-{}", cfg.id))
-            .spawn(move || run(&cfg, &thread_stop, &sink))?;
-        Ok(Self { stop })
+            .spawn(move || run(&cfg, &thread_stop, &thread_connected, &sink))?;
+        Ok(Self { stop, connected })
+    }
+
+    /// Whether the watcher is on an open connection, as far as it knows: a
+    /// connection that died silently (sleep, a dropped NAT) still looks open
+    /// until its next read fails.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 }
 
-fn run(cfg: &AccountConfig, stop: &AtomicBool, sink: &EventSink) {
+fn run(cfg: &AccountConfig, stop: &AtomicBool, connected: &AtomicBool, sink: &EventSink) {
     let mut failures = 0u32;
     while !stop.load(Ordering::Acquire) {
         // The imap crate panics if a server answers IDLE with NO or BAD; treat
         // that like any other failure instead of losing the watcher.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            watch(cfg, stop, sink)
+            watch(cfg, stop, connected, sink)
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("IDLE failed")));
+        connected.store(false, Ordering::Release);
         match outcome {
             Ok(()) => failures = 0,
             Err(err) => {
@@ -102,13 +113,19 @@ fn is_mailbox_change(response: &UnsolicitedResponse) -> bool {
 
 /// One connection's worth of watching. Returns `Ok` to reconnect (or when
 /// stopped) and `Err` on a connection or server failure.
-fn watch(cfg: &AccountConfig, stop: &AtomicBool, sink: &EventSink) -> anyhow::Result<()> {
+fn watch(
+    cfg: &AccountConfig,
+    stop: &AtomicBool,
+    connected: &AtomicBool,
+    sink: &EventSink,
+) -> anyhow::Result<()> {
     let secret =
         crate::oauth::load_session_secret(cfg).map_err(|err| anyhow::anyhow!("{err}"))?;
     let mut session = imap_smtp::connect_imap(cfg, &secret)?;
     let idle = session.capabilities()?.has_str("IDLE");
     // Read-only: watching must not clear \Recent or touch flags.
     session.examine("INBOX")?;
+    connected.store(true, Ordering::Release);
     let opened = Instant::now();
     let changed = || {
         sink(WorkerEvent::InboxChanged {

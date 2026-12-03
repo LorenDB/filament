@@ -1104,6 +1104,10 @@ impl MailDb {
             "DELETE FROM mailbox_sync_state WHERE account_id = ?1",
             params![account_id],
         )?;
+        tx.execute(
+            "DELETE FROM pending_ops WHERE account_id = ?1",
+            params![account_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1144,6 +1148,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (4, "messages in user folders are not archived", migrate_v4_custom_folders),
     (5, "bcc recipients and unsent quick-reply drafts", migrate_v5_bcc_reply_drafts),
     (6, "full-composer fields kept with a quick reply", migrate_v6_reply_compose),
+    (7, "changes waiting for the server", crate::pending_ops::create_table),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -2698,6 +2703,7 @@ PDF\r\n\
             )
             .unwrap();
         assert_eq!(compose_col, 1, "reply drafts keep full-composer fields");
+        assert_eq!(db.pending_op_count("acc").unwrap(), 0, "an empty queue of changes");
         // Bcc and the typed draft text are new columns, empty for old rows.
         let bcc: String = db
             .conn
@@ -2838,6 +2844,42 @@ PDF\r\n\
         let names: Vec<String> = db.load_mailboxes().unwrap().into_iter().map(|m| m.name).collect();
         assert_eq!(names, vec!["Workshop"]);
         assert!(db.load_threads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_7_adds_the_queue_of_changes_for_the_server() {
+        let tmp = TempDir::new("migrate-v7");
+        let path = tmp.0.join("mail.db");
+        {
+            let mut db = tmp.db();
+            db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 20))
+                .unwrap();
+            // Back to how version 6 left a cache.
+            db.conn
+                .execute_batch("DROP TABLE pending_ops; PRAGMA user_version = 6;")
+                .unwrap();
+        }
+        // Filament MCP and bug reports wait for the app to migrate it.
+        let err = MailDb::open_read_only(&path).err().unwrap().to_string();
+        assert!(err.contains("schema version 6"), "{err}");
+
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 7);
+        assert_eq!(latest_schema_version(), 7);
+        assert_eq!(db.load_threads().unwrap().len(), 1);
+        let cmd = crate::ImapCommand::MarkAllRead {
+            mailbox: "INBOX".into(),
+        };
+        db.enqueue_op(ACC, &cmd).unwrap();
+        drop(db);
+
+        let ro = MailDb::open_read_only(&path).unwrap();
+        assert_eq!(ro.load_threads().unwrap().len(), 1);
+        assert_eq!(ro.pending_op_count(ACC).unwrap(), 1);
+        drop(ro);
+        // Reopening changes nothing.
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.pending_ops(ACC).unwrap()[0].cmd, cmd);
     }
 
     #[test]
