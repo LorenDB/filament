@@ -9,9 +9,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Smallest size a saved window is restored at, so a bad file cannot open a
-/// sliver of a window.
-pub const MIN_WINDOW_WIDTH: f32 = 640.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 400.0;
+/// sliver of a window. Also the window's minimum size: the phone layout fits a
+/// phone held upright (360 wide) or on its side (294 tall under a Linux phone
+/// shell's bars).
+pub const MIN_WINDOW_WIDTH: f32 = 360.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 294.0;
 
 /// `$XDG_STATE_HOME/filamentmail`, else `~/.local/state/filamentmail`;
 /// `None` when neither variable is set.

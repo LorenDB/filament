@@ -1,5 +1,6 @@
-//! Pane layout: the saved widths of the folder rail and thread list, the dividers
-//! that resize them, and collapsing the rail.
+//! Pane layout: how many panes the window has room for, the saved widths of the
+//! folder rail and thread list, the dividers that resize them, and collapsing the
+//! rail (or, without room for it, opening it as a drawer).
 
 use super::*;
 
@@ -9,13 +10,65 @@ const RAIL_MAX_WIDTH: f32 = 420.0;
 const LIST_MIN_WIDTH: f32 = 240.0;
 const LIST_MAX_WIDTH: f32 = 640.0;
 const READER_MIN_WIDTH: f32 = 360.0;
+
+/// From this width (at 100% zoom) the folder rail fits beside the list and the
+/// reader: a 240px rail, a list of about 310px and a reader of about 550px, in
+/// which Reply, Reply all and Forward share a row and a line of a message holds
+/// about 60 characters.
+pub(super) const WIDE_LAYOUT_WIDTH: f32 = 1100.0;
+/// Below this height (a phone on its side) one pane at a time beats two short
+/// ones, unless the window is wide enough for all three.
+pub(super) const SHORT_LAYOUT_HEIGHT: f32 = 480.0;
+/// With two panes the list takes 40% of the window within these widths, and the
+/// reader keeps at least `MEDIUM_READER_MIN_WIDTH`: together they need the phone
+/// layout's breakpoint, `MOBILE_BREAKPOINT_WIDTH`.
+const MEDIUM_LIST_WIDTH: (f32, f32) = (300.0, 400.0);
+const MEDIUM_READER_MIN_WIDTH: f32 = 420.0;
+/// Default width of the folder rail when it opens as a drawer.
+const RAIL_DRAWER_WIDTH: f32 = 260.0;
+
+/// How many panes the window has room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LayoutClass {
+    /// One pane at a time under the phone top bar; the folders are in a drawer.
+    Phone,
+    /// The list and the reader; the folder rail opens as a drawer over the list.
+    Medium,
+    /// The folder rail, the list and the reader.
+    Wide,
+}
+
+impl LayoutClass {
+    /// `width` and `height` are the window's, less any safe-area insets (but not
+    /// the on-screen keyboard). Zooming scales the breakpoints with the panes.
+    pub(super) fn for_size(width: f32, height: f32, scale: f32) -> Self {
+        let factor = scale.clamp(0.9, 1.25);
+        let wide = width >= WIDE_LAYOUT_WIDTH * factor;
+        if width < MOBILE_BREAKPOINT_WIDTH * factor || (height < SHORT_LAYOUT_HEIGHT && !wide) {
+            Self::Phone
+        } else if wide {
+            Self::Wide
+        } else {
+            Self::Medium
+        }
+    }
+}
+
+/// The list's default width in the two-pane layout.
+pub(super) fn medium_list_width(width: f32, factor: f32) -> f32 {
+    (width * 0.4)
+        .clamp(MEDIUM_LIST_WIDTH.0 * factor, MEDIUM_LIST_WIDTH.1 * factor)
+        .min(width - MEDIUM_READER_MIN_WIDTH * factor)
+        .max(LIST_MIN_WIDTH * factor)
+}
 /// Width of the invisible grab strip over a divider.
 const DIVIDER_GRAB: f32 = 7.0;
 /// Pane state is written this long after the last drag.
 const PANE_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// The widths a layout uses once the person's saved choices are applied to the
-/// defaults for this window width. `rail_w` is 0 while the rail is collapsed.
+/// defaults for this window width. `rail_w` is 0 while the rail is collapsed or
+/// in a drawer; its saved width and collapse wait for the next wide window.
 pub(super) fn resolve_layout(
     base: PaneLayout,
     state: &PaneState,
@@ -26,14 +79,20 @@ pub(super) fn resolve_layout(
         return base;
     }
     let factor = scale.clamp(0.9, 1.25);
-    let rail_w = if state.rail_collapsed {
+    let two_panes = base.class == LayoutClass::Medium;
+    let rail_w = if state.rail_collapsed || two_panes {
         0.0
     } else {
         state.rail_width.map_or(base.rail_w, |w| {
             w.clamp(RAIL_MIN_WIDTH * factor, RAIL_MAX_WIDTH * factor)
         })
     };
-    let list_max = (width - rail_w - READER_MIN_WIDTH * factor).max(LIST_MIN_WIDTH * factor);
+    let reader_min = if two_panes {
+        MEDIUM_READER_MIN_WIDTH
+    } else {
+        READER_MIN_WIDTH
+    };
+    let list_max = (width - rail_w - reader_min * factor).max(LIST_MIN_WIDTH * factor);
     let list_w = state
         .list_width
         .map_or(base.list_w, |w| w.clamp(LIST_MIN_WIDTH * factor, LIST_MAX_WIDTH * factor))
@@ -46,10 +105,88 @@ pub(super) fn resolve_layout(
 }
 
 impl MailApp {
+    /// Shows or hides the folders: the rail beside the list in a wide window, the
+    /// drawer otherwise (leaving the wide layout's choice alone).
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.layout_class != LayoutClass::Wide {
+            let open = !self.mobile_drawer_open;
+            self.set_mobile_drawer(open, cx);
+            return;
+        }
         self.pane_state.rail_collapsed = !self.pane_state.rail_collapsed;
         self.save_pane_state();
         cx.notify();
+    }
+
+    /// Closes the folder drawer, if it is open.
+    pub(super) fn close_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.mobile_drawer_open {
+            self.set_mobile_drawer(false, cx);
+        }
+    }
+
+    /// The folder rail as a drawer over the list, for the two-pane layout. It
+    /// slides with the phone drawer's animation, and choosing a folder, an
+    /// account or Compose closes it.
+    pub(super) fn render_rail_drawer(
+        &self,
+        theme: &FilamentTheme,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let factor = theme.scale.clamp(0.9, 1.25);
+        let width = self
+            .pane_state
+            .rail_width
+            .map_or(RAIL_DRAWER_WIDTH * factor, |w| {
+                w.clamp(RAIL_MIN_WIDTH * factor, RAIL_MAX_WIDTH * factor)
+            })
+            .min(viewport_w - 56.0);
+        let progress = self.mobile_drawer_anim.value().clamp(0.0, 1.0);
+        let scrim = gpui::Hsla {
+            a: theme.scrim.a * progress,
+            ..theme.scrim
+        };
+        div()
+            .id("rail-drawer")
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .occlude()
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                // A swipe to the left puts the drawer away.
+                if this.mobile_drawer_open && !matches!(event.touch_phase, gpui::TouchPhase::Ended)
+                {
+                    let delta = event.delta.pixel_delta(px(20.0));
+                    let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                    if dx < -24.0 && dx.abs() > dy.abs() * 1.4 {
+                        this.set_mobile_drawer(false, cx);
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .id("rail-drawer-scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(scrim)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.set_mobile_drawer(false, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rail-drawer-panel")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-width * (1.0 - progress)))
+                    .w(px(width))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_left_rail(theme, width, cx)),
+            )
+            .into_any_element()
     }
 
     /// Writes the pane state now. Failing to is not worth interrupting anyone over.
@@ -207,8 +344,72 @@ mod tests {
             list_width: Some(600.0),
             rail_collapsed: false,
         };
+        let layout = resolve_layout(base(1150.0), &state, 1150.0, 1.0);
+        assert_eq!(layout.rail_w, 300.0);
+        assert!(1150.0 - layout.rail_w - layout.list_w >= READER_MIN_WIDTH);
+
+        // Two panes leave the reader more room.
         let layout = resolve_layout(base(1000.0), &state, 1000.0, 1.0);
-        assert!(1000.0 - layout.rail_w - layout.list_w >= READER_MIN_WIDTH);
+        assert_eq!(layout.rail_w, 0.0);
+        assert!(1000.0 - layout.list_w >= MEDIUM_READER_MIN_WIDTH);
+    }
+
+    #[test]
+    fn the_window_size_picks_how_many_panes_show() {
+        let class = |w, h| LayoutClass::for_size(w, h, 1.0);
+        assert_eq!(class(360.0, 720.0), LayoutClass::Phone);
+        assert_eq!(class(719.0, 1280.0), LayoutClass::Phone);
+        assert_eq!(class(720.0, 1280.0), LayoutClass::Medium);
+        assert_eq!(class(1024.0, 768.0), LayoutClass::Medium);
+        assert_eq!(class(1100.0, 768.0), LayoutClass::Wide);
+        assert_eq!(class(1920.0, 1200.0), LayoutClass::Wide);
+        // A phone on its side reads one pane at a time; a short wide window keeps three.
+        assert_eq!(class(915.0, 412.0), LayoutClass::Phone);
+        assert_eq!(class(1280.0, 400.0), LayoutClass::Wide);
+        // Zooming in moves the breakpoints with the panes.
+        let zoomed = |w| LayoutClass::for_size(w, 900.0, 1.25);
+        assert_eq!(zoomed(1100.0), LayoutClass::Medium);
+        assert_eq!(zoomed(800.0), LayoutClass::Phone);
+    }
+
+    #[test]
+    fn two_panes_fit_from_the_phone_breakpoint_up() {
+        for width in [720.0, 800.0, 1024.0, 1099.0] {
+            let layout = base(width);
+            assert_eq!(layout.class, LayoutClass::Medium, "{width}");
+            assert_eq!(layout.rail_w, 0.0);
+            assert!(
+                layout.list_w >= MEDIUM_LIST_WIDTH.0,
+                "list {} at {width}",
+                layout.list_w
+            );
+            assert!(
+                width - layout.list_w >= MEDIUM_READER_MIN_WIDTH,
+                "reader {} at {width}",
+                width - layout.list_w
+            );
+        }
+        let wide = base(WIDE_LAYOUT_WIDTH);
+        assert!(WIDE_LAYOUT_WIDTH - wide.rail_w - wide.list_w >= 520.0);
+    }
+
+    #[test]
+    fn two_panes_keep_the_wide_layouts_rail_for_later() {
+        let state = PaneState {
+            rail_width: Some(300.0),
+            list_width: Some(340.0),
+            rail_collapsed: true,
+        };
+        let medium = resolve_layout(base(900.0), &state, 900.0, 1.0);
+        assert_eq!((medium.rail_w, medium.list_w), (0.0, 340.0));
+        let state = PaneState {
+            rail_collapsed: false,
+            ..state
+        };
+        let medium = resolve_layout(base(900.0), &state, 900.0, 1.0);
+        assert_eq!(medium.rail_w, 0.0);
+        let wide = resolve_layout(base(1400.0), &state, 1400.0, 1.0);
+        assert_eq!((wide.rail_w, wide.list_w), (300.0, 340.0));
     }
 
     #[test]
@@ -229,6 +430,7 @@ mod tests {
         assert_eq!(layout, base(1400.0));
         let phone = base(400.0);
         assert!(phone.mobile);
+        assert_eq!(phone.class, LayoutClass::Phone);
         let state = PaneState {
             rail_width: Some(300.0),
             list_width: Some(300.0),

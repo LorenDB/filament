@@ -16,9 +16,10 @@ mod shortcuts;
 mod source;
 
 use mobile::{
-    MOBILE_BREAKPOINT_WIDTH, SafeInsets, UiTransition, responsive_modal_width, sync_soft_keyboard,
-    sync_system_bars,
+    MOBILE_BREAKPOINT_WIDTH, MOBILE_TOP_BAR_HEIGHT, SafeInsets, UiTransition,
+    responsive_modal_width, sync_soft_keyboard, sync_system_bars,
 };
+use panes::LayoutClass;
 
 use crate::background::run_blocking;
 use crate::new_mail::NewMailTracker;
@@ -38,9 +39,9 @@ use filament_ui::{
     ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent, clamped_scroll_offset,
     fl_button, fl_button_with_icon, fl_chip, fl_divider_h, fl_icon,
     fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped,
-    fl_icon_button_untipped_hover, fl_kbd, fl_notice, fl_panel, fl_scrollbar, fl_spinner,
-    fl_square_button, fl_status_square, fl_tooltip, fl_window_maximize_glyph, fl_yscroll,
-    fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
+    fl_icon_button_untipped_hover, fl_kbd, fl_notice, fl_notice_stacked, fl_panel, fl_scrollbar,
+    fl_spinner, fl_square_button, fl_status_square, fl_tooltip, fl_window_maximize_glyph,
+    fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
 };
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Decorations,
@@ -325,9 +326,12 @@ const CLOSE_PRESSED_BG: u32 = 0xf1707a;
 const TITLEBAR_HEIGHT: f32 = 44.0;
 /// Window size on first launch, before any size has been saved.
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (1360.0, 860.0);
-/// Smallest window the three panes fit in: the narrow rail and list leave the
-/// reading pane about 380px.
-pub const MIN_WINDOW_SIZE: (f32, f32) = (860.0, 560.0);
+/// Smallest window: the phone layout's, so a window can be as narrow as a phone,
+/// share half of a small screen, or be tiled.
+pub const MIN_WINDOW_SIZE: (f32, f32) = (
+    mail_core::ui_state::MIN_WINDOW_WIDTH,
+    mail_core::ui_state::MIN_WINDOW_HEIGHT,
+);
 
 /// Top edge of a modal dialog. Dialogs hang from a fixed line instead of being
 /// centered, so a dialog that grows (a provider notice, Cc fields, another
@@ -760,14 +764,17 @@ fn home_relative(path: &std::path::Path) -> String {
     }
 }
 
-/// Pane widths and top-bar mode for one window width.
+/// Pane widths and top-bar mode for one window size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PaneLayout {
+    /// How many panes there is room for.
+    class: LayoutClass,
+    /// 0 while the folder rail is not beside the list (collapsed, or in a drawer).
     rail_w: f32,
     list_w: f32,
     /// Top-bar Sync and Settings show icons only.
     compact_top_bar: bool,
-    /// Single-pane mobile navigation layout (phone / narrow viewports).
+    /// Single-pane mobile navigation layout (`LayoutClass::Phone`).
     mobile: bool,
 }
 
@@ -777,18 +784,32 @@ impl PaneLayout {
         Self::for_width_scaled(width, 1.0)
     }
 
+    /// The layout for a window this wide that is not unusually short.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn for_width_scaled(width: f32, scale: f32) -> Self {
-        let mobile = width < MOBILE_BREAKPOINT_WIDTH;
+        Self::for_size(width, f32::INFINITY, scale)
+    }
+
+    fn for_size(width: f32, height: f32, scale: f32) -> Self {
         let factor = scale.clamp(0.9, 1.25);
-        let rail_w = if width >= 1100.0 { 240.0 } else { 200.0 } * factor;
-        let list_w = ((width - rail_w) * 0.36)
-            .clamp(280.0 * factor, 370.0 * factor)
-            .min((width - rail_w - 360.0).max(240.0));
+        let class = LayoutClass::for_size(width, height, scale);
+        let (rail_w, list_w) = match class {
+            LayoutClass::Phone => (0.0, width),
+            LayoutClass::Medium => (0.0, panes::medium_list_width(width, factor)),
+            LayoutClass::Wide => {
+                let rail_w = 240.0 * factor;
+                let list_w = ((width - rail_w) * 0.36)
+                    .clamp(280.0 * factor, 370.0 * factor)
+                    .min((width - rail_w - 360.0).max(240.0));
+                (rail_w, list_w)
+            }
+        };
         Self {
+            class,
             rail_w,
             list_w,
             compact_top_bar: width < 1040.0,
-            mobile,
+            mobile: class == LayoutClass::Phone,
         }
     }
 }
@@ -992,6 +1013,11 @@ pub struct MailApp {
     expanded_headers: HashSet<String>,
     /// The last frame used the single-pane phone layout.
     mobile_layout: bool,
+    /// How many panes the last frame had room for.
+    layout_class: LayoutClass,
+    /// Width of the reading pane in the last frame (counting any resize border),
+    /// which decides how its rows wrap.
+    reader_width: f32,
     is_syncing: bool,
     spinner_frame: usize,
     thread_list_scroll: UniformListScrollHandle,
@@ -1471,6 +1497,8 @@ impl MailApp {
             source_scroll: ScrollHandle::new(),
             expanded_headers: HashSet::new(),
             mobile_layout: false,
+            layout_class: LayoutClass::Wide,
+            reader_width: 0.0,
             is_syncing: false,
             spinner_frame: 0,
             thread_list_scroll: UniformListScrollHandle::new(),
@@ -3539,10 +3567,9 @@ impl MailApp {
 
     /// On the desktop layout, opens the next conversation when the open one was the
     /// one deleted; the mobile layout returns to the list, as for any delete.
-    fn confirm_permanent_delete(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn confirm_permanent_delete(&mut self, cx: &mut Context<Self>) {
         if let Some((id, source)) = self.pending_permanent_delete.take() {
-            let mobile = f32::from(window.viewport_size().width) < MOBILE_BREAKPOINT_WIDTH;
-            if mobile {
+            if self.mobile_layout {
                 self.delete_thread_now(&id, &source, cx);
             } else {
                 self.act_and_advance(cx, |this, cx| this.delete_thread_now(&id, &source, cx));
@@ -3644,9 +3671,7 @@ impl MailApp {
                             ButtonVariant::Danger,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_permanent_delete(window, cx)
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_permanent_delete(cx))),
                     ),
             )
             .into_any_element()
@@ -4208,6 +4233,7 @@ impl MailApp {
     }
 
     fn open_compose(&mut self, cx: &mut Context<Self>) {
+        self.close_drawer(cx);
         self.palette_open = false;
         self.add_account_open = false;
         self.about_open = false;
@@ -6434,7 +6460,7 @@ impl MailApp {
         // "Delete permanently?" takes every key: Enter deletes, Esc keeps it.
         if self.pending_permanent_delete.is_some() {
             match key {
-                "enter" => self.confirm_permanent_delete(window, cx),
+                "enter" => self.confirm_permanent_delete(cx),
                 "escape" => self.close_dialogs(cx),
                 _ => {}
             }
@@ -6727,12 +6753,23 @@ impl MailApp {
         }
     }
 
+    /// Minimize, maximize and close. `phone_width` is the window's width when they
+    /// sit in the phone top bar, where they are touch-sized and, in a very narrow
+    /// window, only Close is left.
     fn render_window_controls(
         &self,
         theme: &FilamentTheme,
         is_maximized: bool,
+        phone_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let touch_w = mobile::MOBILE_WINDOW_CONTROL_WIDTH;
+        let (button_w, close_w) = match phone_width {
+            Some(_) => (touch_w, touch_w),
+            None => (38.0, 40.0),
+        };
+        let all_controls =
+            phone_width.is_none_or(|w| w >= mobile::MOBILE_ALL_WINDOW_CONTROLS_WIDTH);
         let hover_bg = theme.hover;
         // The close button turns the usual window-manager red, in both themes.
         let close_hover_bg = rgb(CLOSE_HOVER_BG);
@@ -6742,7 +6779,7 @@ impl MailApp {
 
         let min_btn = div()
             .id("win-min")
-            .w(px(38.0))
+            .w(px(button_w))
             .h_full()
             .flex()
             .items_center()
@@ -6756,7 +6793,7 @@ impl MailApp {
 
         let max_btn = div()
             .id("win-max")
-            .w(px(38.0))
+            .w(px(button_w))
             .h_full()
             .flex()
             .items_center()
@@ -6768,7 +6805,7 @@ impl MailApp {
 
         let close_btn = div()
             .id("win-close")
-            .w(px(40.0))
+            .w(px(close_w))
             .h_full()
             .flex()
             .items_center()
@@ -6827,8 +6864,7 @@ impl MailApp {
             .flex()
             .flex_row()
             .items_center()
-            .child(min_btn)
-            .child(max_btn)
+            .when(all_controls, |d| d.child(min_btn).child(max_btn))
             .child(close_btn)
     }
 
@@ -6898,7 +6934,39 @@ impl MailApp {
             if app_menu_open {
                 menu_btn = menu_btn.bg(theme.selected);
             }
+            // While the folder rail (and its Compose button) is off screen, Compose
+            // is here.
+            let rail_hidden =
+                self.layout_class != LayoutClass::Wide || self.pane_state.rail_collapsed;
             right_cluster = right_cluster
+                .when(rail_hidden, |d| {
+                    d.child(
+                        if compact {
+                            fl_icon_button_untipped(
+                                "btn-compose-bar",
+                                Icon::Compose,
+                                ButtonVariant::Signal,
+                                None,
+                                theme,
+                            )
+                        } else {
+                            fl_button_with_icon(
+                                "btn-compose-bar",
+                                Icon::Compose,
+                                "Compose",
+                                None,
+                                ButtonVariant::Signal,
+                                theme,
+                            )
+                        }
+                        .tooltip(fl_tooltip(
+                            "Compose new message",
+                            self.hint(Command::Compose),
+                            theme,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_compose(cx))),
+                    )
+                })
                 .child(sync_button)
                 .child(
                     if compact {
@@ -6963,10 +7031,15 @@ impl MailApp {
 
         if is_csd {
             right_cluster =
-                right_cluster.child(self.render_window_controls(theme, is_maximized, cx));
+                right_cluster.child(self.render_window_controls(theme, is_maximized, None, cx));
         }
 
-        let sidebar_hidden = self.pane_state.rail_collapsed;
+        // Without room for the rail beside the list, this button opens it as a drawer.
+        let sidebar_hidden = if self.layout_class == LayoutClass::Wide {
+            self.pane_state.rail_collapsed
+        } else {
+            !self.mobile_drawer_open
+        };
         let mut left_cluster = div()
             .pl(px(12.0))
             .pr(px(12.0))
@@ -7339,6 +7412,10 @@ impl MailApp {
             );
 
         if matches!(window.window_decorations(), Decorations::Client { .. }) {
+            // Over the phone top bar, the strip and its controls match that bar's.
+            let phone_width = self
+                .mobile_layout
+                .then(|| f32::from(window.viewport_size().width));
             layer = layer.child(
                 div()
                     .id(SharedString::from(format!("{id}-titlebar")))
@@ -7346,7 +7423,11 @@ impl MailApp {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(TITLEBAR_HEIGHT))
+                    .h(px(if phone_width.is_some() {
+                        MOBILE_TOP_BAR_HEIGHT
+                    } else {
+                        TITLEBAR_HEIGHT
+                    }))
                     .flex()
                     .flex_row()
                     .justify_end()
@@ -7370,6 +7451,7 @@ impl MailApp {
                             .child(self.render_window_controls(
                                 theme,
                                 window.is_maximized(),
+                                phone_width,
                                 cx,
                             )),
                     ),
@@ -7468,6 +7550,7 @@ impl MailApp {
     }
 
     fn open_folder(&mut self, selection: FolderSelection, cx: &mut Context<Self>) {
+        self.close_drawer(cx);
         match selection {
             FolderSelection::Custom {
                 account_id,
@@ -7485,6 +7568,7 @@ impl MailApp {
 
     /// Scopes the app to one account (`Some`) or the unified view (`None`).
     fn open_account(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+        self.close_drawer(cx);
         match &self.folder_selection {
             FolderSelection::Custom { account_id: owner, .. }
                 if account_id.as_deref() != Some(owner.as_str()) =>
@@ -9208,16 +9292,24 @@ impl MailApp {
                 .context_menu(ContextTarget::ForwardButton, cx),
             );
 
+        // The icon buttons wrap as one group, so a narrow reader puts them on a row
+        // of their own instead of scattering them over three. The divider is only
+        // drawn when the reader is wide enough to keep them beside the replies.
+        let factor = theme.scale.clamp(0.9, 1.25);
+        let actions_one_row = self.reader_width >= 620.0 * factor;
+        let mut icon_group = div().flex().flex_row().items_center().gap(px(6.0));
         if !mobile {
-            action_bar = action_bar
-                .child(
+            if actions_one_row {
+                icon_group = icon_group.child(
                     div()
                         .w(px(1.0))
                         .h(theme.sp(20.0))
                         .mx(px(4.0))
                         .flex_shrink_0()
                         .bg(theme.line),
-                )
+                );
+            }
+            icon_group = icon_group
                 .child(
                     fl_icon_button(
                         "act-archive",
@@ -9291,7 +9383,7 @@ impl MailApp {
 
         if let Some(message_id) = latest_message_id {
             let target = ContextTarget::MessageMenu(message_id);
-            action_bar = action_bar.child(
+            icon_group = icon_group.child(
                 fl_icon_button_untipped("act-more", Icon::More, ButtonVariant::Ghost, None, theme)
                     .when(more_menu_open, |b| b.bg(theme.selected))
                     .when(!more_menu_open, |b| b.tooltip(fl_tooltip("More actions", None, theme)))
@@ -9300,6 +9392,7 @@ impl MailApp {
                     })),
             );
         }
+        action_bar = action_bar.child(icon_group);
 
         let reader_pad_x = if mobile { 12.0 } else { READER_PAD_X };
         let header_panel = fl_panel(theme, false, false)
@@ -9391,6 +9484,7 @@ impl MailApp {
             let notice_actions = div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -9422,15 +9516,16 @@ impl MailApp {
                 )
                 .into_any_element();
 
-            thread_scroll = thread_scroll.child(
-                div().pb(px(16.0)).child(fl_notice(
-                    NoticeKind::Info,
-                    "Remote tracking images blocked",
-                    "Inline data/cid images render here; external URLs are withheld for privacy.",
-                    Some(notice_actions),
-                    theme,
-                )),
-            );
+            let title = "Remote tracking images blocked";
+            let detail =
+                "Inline data/cid images render here; external URLs are withheld for privacy.";
+            // Too narrow for the text beside its buttons, they go under it.
+            let notice = if self.reader_width >= 800.0 * factor {
+                fl_notice(NoticeKind::Info, title, detail, Some(notice_actions), theme)
+            } else {
+                fl_notice_stacked(NoticeKind::Info, title, detail, notice_actions, theme)
+            };
+            thread_scroll = thread_scroll.child(div().pb(px(16.0)).child(notice));
             child_ix += 1;
         }
 
@@ -10572,13 +10667,16 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mobile = viewport_w < MOBILE_BREAKPOINT_WIDTH;
+        // A narrow dialog scrolls its tabs sideways rather than stacking two rows.
         let mut tabs_row = div()
+            .id("settings-tabs")
             .px(px(if mobile { 14.0 } else { 20.0 }))
             .border_b_1()
             .border_color(theme.line.opacity(0.45))
             .flex()
             .flex_row()
-            .flex_wrap()
+            .when(mobile, |row| row.overflow_x_scroll())
+            .when(!mobile, |row| row.flex_wrap())
             .gap_x(px(if mobile { 14.0 } else { 16.0 }));
 
         for tab in SettingsTab::ALL {
@@ -10586,6 +10684,8 @@ impl MailApp {
             tabs_row = tabs_row.child(
                 div()
                     .id(SharedString::from(format!("set-tab-{}", tab.label())))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .py(px(10.0))
                     .border_b_2()
                     .border_color(if active {
@@ -10998,7 +11098,12 @@ impl MailApp {
                     ))
                     .child(setting_row(
                         "Text size",
-                        "Scale interface and message text (Ctrl+= / Ctrl+- / Ctrl+0).",
+                        // The phone layout leaves out keyboard shortcuts.
+                        if mobile {
+                            "Scale interface and message text."
+                        } else {
+                            "Scale interface and message text (Ctrl+= / Ctrl+- / Ctrl+0)."
+                        },
                         zoom_btns.into_any_element(),
                     ))
                     .child(setting_row(
@@ -11769,18 +11874,31 @@ impl Render for MailApp {
         let viewport_w = f32::from(viewport_size.width) - insets.left - insets.right;
         let viewport_h = (viewport_size.height - px(insets.top + insets.effective_bottom()))
             .max(px(200.0));
+        // The on-screen keyboard is left out, so typing never changes the layout.
+        let layout_h = f32::from(viewport_size.height) - insets.top - insets.bottom;
         let layout = panes::resolve_layout(
-            PaneLayout::for_width_scaled(viewport_w, theme.scale),
+            PaneLayout::for_size(viewport_w, layout_h, theme.scale),
             &self.pane_state,
             viewport_w,
             theme.scale,
         );
         self.mobile_layout = layout.mobile;
+        self.reader_width = if layout.mobile {
+            viewport_w
+        } else {
+            viewport_w - layout.rail_w - layout.list_w
+        };
+        if self.layout_class != layout.class {
+            // A drawer opened in one layout does not carry over to another.
+            self.mobile_drawer_open = false;
+            self.mobile_drawer_anim.jump_to(0.0);
+            self.layout_class = layout.class;
+        }
         let decorations = window.window_decorations();
         let resize_inset = RESIZE_INSET;
 
         let top_bar: AnyElement = if layout.mobile {
-            self.render_mobile_top_bar(&theme, visible.len(), cx)
+            self.render_mobile_top_bar(&theme, visible.len(), window, cx)
         } else {
             self.render_top_bar(&theme, layout.compact_top_bar, window, cx)
                 .into_any_element()
@@ -11874,6 +11992,13 @@ impl Render for MailApp {
                 &theme,
                 cx,
             ));
+            // With two panes the folder rail slides over the list as a drawer.
+            if layout.class == LayoutClass::Medium
+                && self.mobile_drawer_visible()
+                && !self.show_onboarding
+            {
+                row = row.child(self.render_rail_drawer(&theme, viewport_w, cx));
+            }
             row.into_any_element()
         };
 
@@ -12186,15 +12311,26 @@ mod ui_tests {
         let wide = PaneLayout::for_width(1360.0);
         assert_eq!((wide.rail_w, wide.list_w, wide.compact_top_bar), (240.0, 370.0, false));
 
-        let min = PaneLayout::for_width(MIN_WINDOW_SIZE.0);
-        assert!(min.compact_top_bar);
-        assert!(!min.mobile);
-        let reading = MIN_WINDOW_SIZE.0 - min.rail_w - min.list_w;
-        assert!(reading >= 360.0, "reading pane {reading}px at the minimum width");
+        // The narrowest three-pane window still leaves the reader room.
+        let three = PaneLayout::for_width(panes::WIDE_LAYOUT_WIDTH);
+        assert_eq!(three.class, LayoutClass::Wide);
+        let reading = panes::WIDE_LAYOUT_WIDTH - three.rail_w - three.list_w;
+        assert!(reading >= 360.0, "reading pane {reading}px");
+
+        // Narrower, the rail goes into a drawer and the list and reader share the width.
+        let two = PaneLayout::for_width(MOBILE_BREAKPOINT_WIDTH);
+        assert_eq!((two.class, two.rail_w), (LayoutClass::Medium, 0.0));
+        assert!(two.compact_top_bar);
+        assert!(!two.mobile);
 
         let phone = PaneLayout::for_width(412.0);
         assert!(phone.mobile);
         assert!(phone.compact_top_bar);
+
+        // The smallest window gets the phone layout, upright or on its side.
+        let (w, h) = MIN_WINDOW_SIZE;
+        assert!(PaneLayout::for_size(w, h, 1.0).mobile);
+        assert!(PaneLayout::for_size(h.max(MOBILE_BREAKPOINT_WIDTH), h, 1.0).mobile);
     }
 
     #[test]

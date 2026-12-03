@@ -67,6 +67,12 @@ pub(super) fn trigger_haptic() {
 /// layout to the single-pane mobile navigation layout.
 pub(super) const MOBILE_BREAKPOINT_WIDTH: f32 = 720.0;
 pub(super) const MOBILE_TOP_BAR_HEIGHT: f32 = 52.0;
+/// Width of each window control in the phone top bar: a full touch target.
+pub(super) const MOBILE_WINDOW_CONTROL_WIDTH: f32 = 44.0;
+/// Narrower than this the phone top bar keeps only Close of the window controls,
+/// leaving its own buttons room; the window menu (right-click or long press on
+/// the bar) and a double-click still minimize and maximize.
+pub(super) const MOBILE_ALL_WINDOW_CONTROLS_WIDTH: f32 = 480.0;
 pub(super) const PULL_REFRESH_THRESHOLD_PX: f32 = 56.0;
 pub(super) const PULL_REFRESH_MAX_PX: f32 = 88.0;
 const DRAWER_OPEN_DURATION: Duration = Duration::from_millis(210);
@@ -292,7 +298,61 @@ impl MailApp {
         cx.notify();
     }
 
+    /// The phone top bar. When the app draws the window's decorations (a narrow
+    /// desktop window, a Linux phone), the bar also moves the window and ends in
+    /// its controls, as the desktop title bar does.
     pub(super) fn render_mobile_top_bar(
+        &self,
+        theme: &FilamentTheme,
+        visible_count: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bar = self.render_mobile_bar_content(theme, visible_count, cx);
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            return bar;
+        }
+        let viewport_w = f32::from(window.viewport_size().width);
+        div()
+            .id("mobile-titlebar")
+            .h(px(MOBILE_TOP_BAR_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_row()
+            // Touch drags on a window-drag area move the window.
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |e, window, cx| {
+                cx.stop_propagation();
+                if e.click_count >= 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                cx.stop_propagation();
+                window.show_window_menu(e.position);
+            })
+            .child(div().flex_1().min_w_0().h_full().child(bar))
+            .child(
+                div()
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(theme.surf)
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_window_controls(
+                        theme,
+                        window.is_maximized(),
+                        Some(viewport_w),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_mobile_bar_content(
         &self,
         theme: &FilamentTheme,
         visible_count: usize,
@@ -331,6 +391,7 @@ impl MailApp {
                         ButtonVariant::Ghost,
                         theme,
                     )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
                 )
                 .into_any_element();
@@ -366,6 +427,7 @@ impl MailApp {
                     )
                     .w(px(40.0))
                     .h(px(40.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.close_selected_thread(cx))),
                 )
                 .child(
@@ -374,6 +436,7 @@ impl MailApp {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             fl_icon_button_untipped(
                                 "mobile-act-archive",
@@ -472,6 +535,7 @@ impl MailApp {
                     )
                     .w(px(40.0))
                     .h(px(40.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mobile_search_open = false;
                         this.clear_search(cx);
@@ -512,6 +576,7 @@ impl MailApp {
                         )
                         .w(px(36.0))
                         .h(px(36.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.search_query.clear();
                             this.fts_hits = None;
@@ -572,6 +637,7 @@ impl MailApp {
                         )
                         .w(px(40.0))
                         .h(px(40.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_mobile_drawer(true, cx);
                         })),
@@ -592,8 +658,10 @@ impl MailApp {
                                             .text_color(theme.ink)
                                             .text_size(px(16.0))
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .min_w_0()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .child(folder_label),
                                     )
                                     .child(
@@ -620,6 +688,7 @@ impl MailApp {
                     .flex_row()
                     .items_center()
                     .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         fl_icon_button_untipped(
                             "mobile-btn-open-search",

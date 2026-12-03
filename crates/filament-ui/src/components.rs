@@ -510,6 +510,29 @@ pub fn fl_notice(
     action: Option<AnyElement>,
     theme: &FilamentTheme,
 ) -> Div {
+    notice(kind, title.into(), detail.into(), action, false, theme)
+}
+
+/// `fl_notice` with its action under the text, for a space too narrow to put
+/// them side by side.
+pub fn fl_notice_stacked(
+    kind: NoticeKind,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    action: AnyElement,
+    theme: &FilamentTheme,
+) -> Div {
+    notice(kind, title.into(), detail.into(), Some(action), true, theme)
+}
+
+fn notice(
+    kind: NoticeKind,
+    title: SharedString,
+    detail: SharedString,
+    action: Option<AnyElement>,
+    stacked: bool,
+    theme: &FilamentTheme,
+) -> Div {
     let mark_color = match kind {
         NoticeKind::Info => theme.ink,
         NoticeKind::Error => theme.danger,
@@ -519,47 +542,53 @@ pub fn fl_notice(
         NoticeKind::Error => theme.danger.opacity(0.6),
     };
 
-    let mut row = div()
+    let frame = div()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
         .gap(px(SPACE_12))
         .px(px(SPACE_16))
         .py(px(SPACE_12))
         .bg(theme.surf)
         .border_1()
-        .border_color(border_color)
+        .border_color(border_color);
+    let mut row = if stacked {
+        frame.flex_col().items_start()
+    } else {
+        frame.flex_row().items_center().justify_between()
+    };
+    let text = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_12))
+        .min_w_0();
+    row = row.child(
+        if stacked {
+            text.w_full()
+        } else {
+            text.flex_1()
+        }
+        .child(div().w(px(MARK)).h(px(MARK)).bg(mark_color).flex_shrink_0())
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_12))
-                .flex_1()
+                .flex_col()
+                .gap(px(SPACE_4))
                 .min_w_0()
-                .child(div().w(px(MARK)).h(px(MARK)).bg(mark_color).flex_shrink_0())
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_4))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_color(theme.ink)
-                                .text_size(theme.sz(13.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(title.into()),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.mute)
-                                .text_size(theme.sz(13.0))
-                                .child(detail.into()),
-                        ),
+                        .text_color(theme.ink)
+                        .text_size(theme.sz(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(theme.sz(13.0))
+                        .child(detail),
                 ),
-        );
+        ),
+    );
 
     if let Some(el) = action {
         row = row.child(el);
