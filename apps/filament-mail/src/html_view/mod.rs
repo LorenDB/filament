@@ -22,13 +22,16 @@ pub use worker::prewarm;
 use blitz_dom::{BaseDocument, DocumentConfig, UserAgentStylesheet};
 use blitz_html::DocumentHtmlParser;
 use blitz_traits::events::{MouseEventButton, MouseEventButtons};
-use filament_ui::{FilamentTheme, ThemeMode};
+use filament_ui::{
+    FilamentTheme, SCROLLBAR_SIZE, ThemeMode,
+    scrollbar::{offset_for_thumb_origin, thumb_drag_origin, thumb_metrics},
+};
 use gpui::{
-    Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, EventEmitter, Hsla,
-    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, Task,
-    Window, canvas, div, point, px, size,
+    Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, EventEmitter,
+    Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    RenderImage, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    canvas, div, point, px, size,
 };
 use std::{
     cell::RefCell,
@@ -227,11 +230,35 @@ struct TileStore {
     sent_viewport: Option<SentViewport>,
     created: Instant,
     first_tile_logged: bool,
+    /// How far an email wider than the pane is scrolled sideways, in logical px.
+    scroll_x: f32,
+    /// Where the sideways thumb was grabbed while it is dragged.
+    bar_grab: Option<Pixels>,
+    /// Whether the sideways thumb was last painted in its hover color.
+    bar_hot: bool,
 }
 
 impl TileStore {
     fn has_tiles(&self) -> bool {
         !self.tiles.is_empty() || !self.stale.is_empty()
+    }
+
+    /// How far the content can scroll sideways, in logical px.
+    fn max_scroll_x(&self) -> f32 {
+        match self.key {
+            Some(key) if key.raster_w > key.phys_w && self.has_tiles() => {
+                (key.raster_w_css() - f32::from(self.bounds.size.width)).max(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Scrolls sideways to `x` (clamped); returns whether that moved anything.
+    fn set_scroll_x(&mut self, x: f32) -> bool {
+        let x = x.clamp(0.0, self.max_scroll_x());
+        let moved = (x - self.scroll_x).abs() > 0.01;
+        self.scroll_x = x;
+        moved
     }
 
     fn send_viewport(
@@ -293,6 +320,8 @@ pub struct BlitzHtmlView {
     store: Rc<RefCell<TileStore>>,
     placeholder: SharedString,
     placeholder_color: Hsla,
+    /// The sideways scrollbar's thumb, and its color under the pointer.
+    bar_colors: (Hsla, Hsla),
     zoom: f32,
     cursor_style: CursorStyle,
     dragging: bool,
@@ -346,6 +375,9 @@ impl BlitzHtmlView {
             sent_viewport: None,
             created: Instant::now(),
             first_tile_logged: false,
+            scroll_x: 0.0,
+            bar_grab: None,
+            bar_hot: false,
         }));
 
         let events = cx.spawn(async move |this, cx| {
@@ -378,6 +410,14 @@ impl BlitzHtmlView {
         let zoom = opts.zoom.clamp(0.5, 3.0);
         let m = opts.palette.mute;
         let placeholder_color: Hsla = gpui::rgb(u32::from_be_bytes([0, m[0], m[1], m[2]])).into();
+        // The bar sits on the email, so it takes the colors of the email's
+        // background (light paper for original colors in the dark theme).
+        let bar_theme = FilamentTheme::from_mode(if opts.palette.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        });
+        let bar_colors = (bar_theme.line2.opacity(0.65), bar_theme.ink.opacity(0.85));
 
         Self {
             id,
@@ -387,6 +427,7 @@ impl BlitzHtmlView {
             store,
             placeholder: placeholder.into(),
             placeholder_color,
+            bar_colors,
             zoom,
             cursor_style: CursorStyle::Arrow,
             dragging: false,
@@ -501,9 +542,14 @@ impl BlitzHtmlView {
         cx.notify();
     }
 
+    /// `pos` relative to the document's top-left, in logical px.
     fn local_pos(&self, pos: Point<Pixels>) -> (f32, f32) {
-        let origin = self.store.borrow().bounds.origin;
-        (f32::from(pos.x - origin.x), f32::from(pos.y - origin.y))
+        let store = self.store.borrow();
+        let origin = store.bounds.origin;
+        (
+            f32::from(pos.x - origin.x) + store.scroll_x,
+            f32::from(pos.y - origin.y),
+        )
     }
 
     fn send_pointer(
@@ -570,6 +616,143 @@ fn snap(v: Pixels, scale: f32) -> Pixels {
     px((f32::from(v) * scale).round() / scale)
 }
 
+/// The sideways scrollbar painted this frame.
+struct SideBar {
+    track: Bounds<Pixels>,
+    thumb: Bounds<Pixels>,
+    hitbox: Hitbox,
+}
+
+/// Track and thumb of the sideways scrollbar, in window coordinates, or `None`
+/// when nothing scrolls sideways. The bar runs along the bottom of the part
+/// of the view on screen (`mask`), so it stays in sight on a tall email.
+fn side_bar(
+    bounds: Bounds<Pixels>,
+    mask: Bounds<Pixels>,
+    max_scroll: f32,
+    scroll_x: f32,
+) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    let thickness = px(SCROLLBAR_SIZE);
+    let top = bounds.top().max(mask.top());
+    let bottom = bounds.bottom().min(mask.bottom());
+    if bottom - top < thickness * 3.0 {
+        return None;
+    }
+    let (thumb_len, thumb_origin) =
+        thumb_metrics(bounds.size.width, px(max_scroll), px(-scroll_x))?;
+    let track = Bounds {
+        origin: point(bounds.left(), bottom - thickness),
+        size: size(bounds.size.width, thickness),
+    };
+    let inset = px(1.0);
+    let thumb = Bounds {
+        origin: point(track.left() + thumb_origin, track.top() + inset),
+        size: size(thumb_len, thickness - inset * 2.0),
+    };
+    Some((track, thumb))
+}
+
+/// Paints the sideways scrollbar's thumb and lets the pointer drag it, or
+/// click the track to jump there.
+fn paint_side_bar(
+    bar: SideBar,
+    store: &Rc<RefCell<TileStore>>,
+    (color, hot_color): (Hsla, Hsla),
+    window: &mut Window,
+) {
+    let hot = {
+        let mut store = store.borrow_mut();
+        store.bar_hot = store.bar_grab.is_some() || bar.thumb.contains(&window.mouse_position());
+        store.bar_hot
+    };
+    window.paint_quad(gpui::fill(bar.thumb, if hot { hot_color } else { color }));
+
+    let view = window.current_view();
+    let SideBar {
+        track,
+        thumb,
+        hitbox,
+    } = bar;
+    let (track_len, thumb_len) = (track.size.width, thumb.size.width);
+    // The sideways scroll for a thumb `origin` px along the track.
+    let scroll_for = move |store: &TileStore, origin: Pixels| {
+        -f32::from(offset_for_thumb_origin(
+            track_len,
+            px(store.max_scroll_x()),
+            thumb_len,
+            origin,
+        ))
+    };
+
+    let down = store.clone();
+    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble
+            || ev.button != MouseButton::Left
+            || !hitbox.is_hovered(window)
+        {
+            return;
+        }
+        let (origin, grab) = thumb_drag_origin(
+            track.left(),
+            thumb.left(),
+            thumb_len,
+            track_len,
+            ev.position.x,
+            thumb.contains(&ev.position),
+            false,
+        );
+        let mut store = down.borrow_mut();
+        let x = scroll_for(&store, origin);
+        store.set_scroll_x(x);
+        store.bar_grab = Some(grab);
+        cx.stop_propagation();
+        cx.notify(view);
+    });
+
+    let drag = store.clone();
+    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        let mut store = drag.borrow_mut();
+        match store.bar_grab {
+            Some(_) if ev.pressed_button != Some(MouseButton::Left) => {
+                // Released where this view didn't see it.
+                store.bar_grab = None;
+                cx.notify(view);
+            }
+            Some(grab) => {
+                let travel = (track_len - thumb_len).max(px(0.0));
+                let origin = (ev.position.x - track.left() - grab)
+                    .max(px(0.0))
+                    .min(travel);
+                let x = scroll_for(&store, origin);
+                if store.set_scroll_x(x) {
+                    cx.notify(view);
+                }
+                // A thumb drag, not a text selection in the email.
+                cx.stop_propagation();
+            }
+            None => {
+                if thumb.contains(&ev.position) != store.bar_hot {
+                    cx.notify(view);
+                }
+            }
+        }
+    });
+
+    let up = store.clone();
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+        if phase == DispatchPhase::Capture
+            && ev.button == MouseButton::Left
+            && up.borrow_mut().bar_grab.take().is_some()
+        {
+            cx.stop_propagation();
+            cx.notify(view);
+        }
+    });
+}
+
 impl Render for BlitzHtmlView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (has_tiles, content_h) = {
@@ -580,6 +763,7 @@ impl Render for BlitzHtmlView {
         let paint_store = self.store.clone();
 
         let view_zoom = self.zoom;
+        let bar_colors = self.bar_colors;
         let surface = canvas(
             move |bounds, window, _cx| {
                 let mut store = prepaint_store.borrow_mut();
@@ -599,11 +783,21 @@ impl Render for BlitzHtmlView {
                     view_zoom,
                     visible,
                 );
+                // Keep the sideways scroll in range as the pane or the layout changes.
+                let x = store.scroll_x;
+                store.set_scroll_x(x);
+                side_bar(bounds, mask, store.max_scroll_x(), store.scroll_x).map(
+                    |(track, thumb)| SideBar {
+                        track,
+                        thumb,
+                        hitbox: window.insert_hitbox(track, HitboxBehavior::BlockMouseExceptScroll),
+                    },
+                )
             },
-            move |bounds, _, window, _cx| {
+            move |bounds, bar, window, _cx| {
                 let store = paint_store.borrow();
                 let scale = window.scale_factor();
-                let ox = snap(bounds.origin.x, scale);
+                let ox = snap(bounds.origin.x - px(store.scroll_x), scale);
                 let oy = snap(bounds.origin.y, scale);
                 let mask = window.content_mask().bounds;
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -624,6 +818,10 @@ impl Render for BlitzHtmlView {
                         );
                     }
                 });
+                drop(store);
+                if let Some(bar) = bar {
+                    paint_side_bar(bar, &paint_store, bar_colors, window);
+                }
             },
         )
         .absolute()
@@ -645,6 +843,25 @@ impl Render for BlitzHtmlView {
                     }
                 }
             })
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
+                let delta = ev.delta.pixel_delta(window.line_height());
+                let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                // Mostly vertical motion scrolls the conversation as before.
+                if dx.abs() <= dy.abs() {
+                    return;
+                }
+                let mut store = this.store.borrow_mut();
+                if store.max_scroll_x() <= 0.0 {
+                    return;
+                }
+                // Mostly sideways motion pans an email wider than the pane, and
+                // the conversation doesn't turn it into vertical scrolling.
+                cx.stop_propagation();
+                let x = store.scroll_x - dx;
+                if store.set_scroll_x(x) {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {

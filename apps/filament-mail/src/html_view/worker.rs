@@ -63,6 +63,13 @@ const SELECTION_SLOP: f32 = 48.0;
 const KEEP_SCREENS: f32 = 3.0;
 /// Tiles pre-rendered around the visible range, in screens.
 const MARGIN_SCREENS: f32 = 1.0;
+/// Smallest fit for an email wider than the pane: much smaller text is
+/// unreadable, so what still overflows scrolls sideways instead.
+const MIN_FIT: f32 = 0.4;
+/// Overflow, in CSS px, that still counts as fitting.
+const FIT_SLOP: f32 = 0.5;
+/// Widest tiles for content that scrolls sideways, in pane widths.
+const MAX_RASTER_PANES: u32 = 4;
 
 pub struct CreateArgs {
     pub id: ViewId,
@@ -541,12 +548,12 @@ impl DocSlot {
         let Some((width, scale, zoom)) = self.want else {
             return false;
         };
-        let key = LayoutKey::new(width, scale, zoom);
-        if self.key != Some(key) {
+        let want = LayoutKey::new(width, scale, zoom);
+        if self.key.map(LayoutKey::requested) != Some(want) {
             if self.key.is_none() && !self.ready_for_first_layout(now) {
                 return false;
             }
-            self.layout(key, now);
+            self.layout(want, now);
             return true;
         }
         if let Some(due) = self.resource_due
@@ -590,26 +597,40 @@ impl DocSlot {
             .max(MIN_CONTENT_H)
     }
 
+    /// Width of the content in CSS px, overflow included.
+    fn content_w(&self) -> f32 {
+        let root = self.doc.root_element();
+        root.scroll_width().max(root.final_layout().size.width)
+    }
+
+    /// Whether the current layout, at `key`, has no content past its width.
+    fn fits(&self, key: LayoutKey) -> bool {
+        self.content_w() <= key.layout_w() + FIT_SLOP
+    }
+
+    /// Lays out at `key`'s width, scale and zoom with a viewport `vh` CSS px tall.
+    fn resolve_at(&mut self, key: LayoutKey, vh: f32) {
+        let scale = key.scale();
+        let zoom = key.zoom();
+        let mut vp = Viewport::new(
+            key.phys_w,
+            (vh * scale * zoom).ceil().max(1.0) as u32,
+            scale,
+            color_scheme(&self.opts),
+        );
+        vp.set_zoom(zoom);
+        self.doc.set_viewport(vp);
+        self.doc.resolve(0.0);
+    }
+
     /// Resolve with the viewport height converged on the content height (the
     /// way webmail sizes an email iframe), so `height: 100%` / `vh` content
     /// neither collapses nor clips.
     fn resolve_converged(&mut self, key: LayoutKey) -> f32 {
-        let scale = key.scale();
-        let zoom = key.zoom();
-        let total_scale = scale * zoom;
-        let scheme = color_scheme(&self.opts);
         let mut vh = self.viewport_h.max(MIN_VIEWPORT_H);
         let mut h = MIN_CONTENT_H;
         for _ in 0..3 {
-            let mut vp = Viewport::new(
-                key.phys_w,
-                (vh * total_scale).ceil().max(1.0) as u32,
-                scale,
-                scheme,
-            );
-            vp.set_zoom(zoom);
-            self.doc.set_viewport(vp);
-            self.doc.resolve(0.0);
+            self.resolve_at(key, vh);
             h = self.measure();
             let target = h.max(MIN_VIEWPORT_H);
             if (target - vh).abs() <= 2.0 {
@@ -618,15 +639,77 @@ impl DocSlot {
             vh = target;
         }
         self.viewport_h = vh;
-        h * zoom
+        h * key.zoom()
     }
 
-    fn layout(&mut self, key: LayoutKey, now: Instant) {
+    /// Lays the document out for `want` (the pane, the window's scale and the
+    /// user's zoom) and returns the key it was laid out at.
+    ///
+    /// An email wider than the pane at 100% (a fixed 600-800 px newsletter or
+    /// receipt on a phone or in a narrow pane) is laid out as wide as its
+    /// content and shrunk to fit, as a phone browser shows a desktop page. The
+    /// user's zoom applies on top of the fit, so zooming in enlarges a fitted
+    /// email like any other; whatever then overflows scrolls sideways. An
+    /// email that fits keeps a fit of 1 and lays out exactly as it would
+    /// without this.
+    fn layout_fitted(&mut self, want: LayoutKey) -> LayoutKey {
+        let vh = self.viewport_h.max(MIN_VIEWPORT_H);
+        self.resolve_at(want, vh);
+        // The fit is measured at 100%.
+        let mut fitted = LayoutKey {
+            zoom_milli: 1000,
+            ..want
+        };
+        // Zoomed in, an email that fits the zoomed pane fits it at 100% too.
+        if !(want.zoom_milli >= 1000 && self.fits(want)) {
+            if want.zoom_milli != 1000 {
+                self.resolve_at(fitted, vh);
+            }
+            // The fit only ever shrinks, so this can't oscillate. Content as
+            // wide as its layout (`width: 120%`) never fits: it keeps the
+            // second fit and scrolls sideways.
+            for _ in 0..2 {
+                if self.fits(fitted) {
+                    break;
+                }
+                let pane = fitted.requested().layout_w();
+                let next = fitted.with_fit((pane / self.content_w()).max(MIN_FIT));
+                if next.fit_milli >= fitted.fit_milli {
+                    break;
+                }
+                fitted = next;
+                self.resolve_at(fitted, vh);
+            }
+        }
+        let key = LayoutKey {
+            fit_milli: fitted.fit_milli,
+            ..want
+        };
+        self.content_h = self.resolve_converged(key);
+        key.with_raster_w(self.raster_w_for(key))
+    }
+
+    /// Tile width for the current layout at `key`: the pane's, or the
+    /// content's (up to a limit) when it overflows the pane.
+    fn raster_w_for(&self, key: LayoutKey) -> u32 {
+        if self.fits(key) {
+            return key.phys_w;
+        }
+        // `phys_w` is at most `u16::MAX`, the renderer's limit.
+        let max = key
+            .phys_w
+            .saturating_mul(MAX_RASTER_PANES)
+            .min(u16::MAX as u32);
+        ((self.content_w() * key.zoom() * key.scale()).ceil() as u32).clamp(key.phys_w, max)
+    }
+
+    fn layout(&mut self, want: LayoutKey, now: Instant) {
         let started = Instant::now();
         let first = self.key.is_none();
         let arrivals = self.net.arrivals.load(Ordering::Acquire);
         let _ = self.net.take_arrived();
-        self.content_h = self.resolve_converged(key);
+        // Sets `content_h`.
+        let key = self.layout_fitted(want);
         if first && let Some(support) = self.adapt_pending.take() {
             let p = &self.opts.palette;
             let palette = html_dark::DarkPalette {
@@ -654,10 +737,11 @@ impl DocSlot {
         });
         if self.timing {
             eprintln!(
-                "[html] layout {}x{:.0} css @{}x in {:.1} ms ({} since create)",
+                "[html] layout {}x{:.0} css @{}x fit {} in {:.1} ms ({} since create)",
                 key.phys_w as f32 / key.scale(),
                 self.content_h,
                 key.scale(),
+                key.fit(),
                 started.elapsed().as_secs_f64() * 1000.0,
                 fmt_ms(self.created.elapsed()),
             );
@@ -673,6 +757,11 @@ impl DocSlot {
         let urls = self.net.take_arrived();
         let before = self.content_h;
         self.content_h = self.resolve_converged(key);
+        if self.raster_w_for(key) != key.raster_w {
+            // What loaded changed how wide the email is: fit it again.
+            self.layout(key.requested(), now);
+            return;
+        }
         let damage = if (self.content_h - before).abs() > 0.5 {
             self.send(ViewEvent::Layout {
                 key,
@@ -829,7 +918,7 @@ impl DocSlot {
                 key,
                 index,
                 y_css: geom.y_css(scale),
-                w_css: key.phys_w as f32 / scale,
+                w_css: key.raster_w_css(),
                 h_css: geom.h_css(scale),
                 image,
             }));
@@ -837,7 +926,7 @@ impl DocSlot {
         if self.timing {
             eprintln!(
                 "[html] tile {index} ({}x{} px) in {:.1} ms ({} since create)",
-                key.phys_w,
+                key.raster_w,
                 geom.h_px,
                 started.elapsed().as_secs_f64() * 1000.0,
                 fmt_ms(self.created.elapsed()),
@@ -847,8 +936,9 @@ impl DocSlot {
 
     fn raster(&mut self, key: LayoutKey, geom: TileGeom) -> Option<Arc<RenderImage>> {
         let total_scale = key.scale() * key.zoom();
-        if !matches!(&self.renderer, Some((w, _)) if *w == key.phys_w) {
-            self.renderer = Some((key.phys_w, VelloCpuImageRenderer::new(key.phys_w, TILE_PX)));
+        let width = key.raster_w;
+        if !matches!(&self.renderer, Some((w, _)) if *w == width) {
+            self.renderer = Some((width, VelloCpuImageRenderer::new(width, TILE_PX)));
         }
         let (_, renderer) = self.renderer.as_mut()?;
         renderer.reset();
@@ -860,15 +950,15 @@ impl DocSlot {
         let mut buf = Vec::new();
         renderer.render_to_vec(
             |scene| {
-                blitz_paint::paint_scene(scene, doc, total_scale as f64, key.phys_w, TILE_PX, 0, 0);
+                blitz_paint::paint_scene(scene, doc, total_scale as f64, width, TILE_PX, 0, 0);
             },
             &mut buf,
         );
         // Events and hit-testing assume an unscrolled viewport.
         doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
-        buf.truncate(key.phys_w as usize * geom.h_px as usize * 4);
+        buf.truncate(width as usize * geom.h_px as usize * 4);
         rgba_premul_to_bgra(&mut buf);
-        let img = RgbaImage::from_raw(key.phys_w, geom.h_px, buf)?;
+        let img = RgbaImage::from_raw(width, geom.h_px, buf)?;
         Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
     }
 

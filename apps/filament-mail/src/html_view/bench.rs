@@ -48,6 +48,7 @@ struct Harness {
     content_h: Option<f32>,
     tiles: HashMap<u32, LayoutKey>,
     tile_pixels: HashMap<u32, [u8; 4]>,
+    tile_images: HashMap<u32, Arc<gpui::RenderImage>>,
     links: Vec<String>,
     menus: Vec<Option<String>>,
 }
@@ -85,6 +86,7 @@ impl Harness {
                 content_h: None,
                 tiles: HashMap::new(),
                 tile_pixels: HashMap::new(),
+                tile_images: HashMap::new(),
                 links: Vec::new(),
                 menus: Vec::new(),
             },
@@ -125,6 +127,7 @@ impl Harness {
                 if self.key != Some(key) {
                     self.tiles.clear();
                     self.tile_pixels.clear();
+                    self.tile_images.clear();
                     self.key = Some(key);
                 }
                 self.content_h = Some(content_h);
@@ -139,12 +142,14 @@ impl Harness {
                             .insert(t.index, [bytes[2], bytes[1], bytes[0], bytes[3]]);
                     }
                     self.tiles.insert(t.index, t.key);
+                    self.tile_images.insert(t.index, t.image);
                 }
             }
             ViewEvent::Evict(idx) => {
                 for i in idx {
                     self.tiles.remove(&i);
                     self.tile_pixels.remove(&i);
+                    self.tile_images.remove(&i);
                 }
             }
             ViewEvent::OpenLink(url) => self.links.push(url),
@@ -153,12 +158,13 @@ impl Harness {
         }
     }
 
-    /// Whether every tile intersecting `visible` exists for `key`.
+    /// Whether every tile intersecting `visible` exists for `key` (as
+    /// requested: any fit).
     fn covered(&self, key: LayoutKey, visible: (f32, f32)) -> bool {
         let (Some(k), Some(h)) = (self.key, self.content_h) else {
             return false;
         };
-        if k != key {
+        if k.requested() != key.requested() {
             return false;
         }
         let total = total_px(h, key.scale());
@@ -175,6 +181,33 @@ impl Harness {
             self.pump(left);
         }
         Some(start.elapsed())
+    }
+
+    /// RGBA of device pixel (`x`, `y`) of tile `index`.
+    fn pixel(&self, index: u32, x: u32, y: u32) -> [u8; 4] {
+        let image = &self.tile_images[&index];
+        let width = image.size(0).width.0 as usize;
+        let bytes = image.as_bytes(0).unwrap();
+        let at = (y as usize * width + x as usize) * 4;
+        // BGRA -> RGBA.
+        [bytes[at + 2], bytes[at + 1], bytes[at], bytes[at + 3]]
+    }
+
+    /// The link a right-click at (`x`, `y`) logical px from the document's
+    /// top-left finds.
+    fn link_at(&mut self, x: f32, y: f32) -> Option<String> {
+        self.menus.clear();
+        let _ = self.tx.send(Cmd::ContextMenu {
+            id: self.id,
+            x,
+            y,
+            position: gpui::point(gpui::px(1.0), gpui::px(2.0)),
+        });
+        let start = Instant::now();
+        while self.menus.is_empty() && start.elapsed() < Duration::from_secs(30) {
+            self.pump(Duration::from_millis(200));
+        }
+        self.menus.pop().flatten()
     }
 
     /// Drain events until the worker has been quiet for `quiet`.
@@ -253,6 +286,120 @@ fn worker_scales_height_and_hit_coordinates_with_zoom() {
         h.pump(Duration::from_millis(200));
     }
     assert_eq!(h.menus, vec![Some("https://example.com/zoomed".to_string())]);
+}
+
+/// A fixed 640 px newsletter: a white 600 px cell and a red 40 px one, with a
+/// link, at its right edge.
+const WIDE_EMAIL: &str = r#"<html><body style="margin:0;background:#ffffff">
+    <table width="640" cellpadding="0" cellspacing="0" style="width:640px">
+      <tr>
+        <td style="width:600px;height:100px;background:#ffffff">This week's deals</td>
+        <td style="width:40px;height:100px;background:#ff0000"><a href="https://example.com/edge"
+          style="display:block;height:100px;color:#ff0000">&gt;</a></td>
+      </tr>
+      <tr><td colspan="2" style="height:400px">Order summary</td></tr>
+    </table></body></html>"#;
+
+fn is_red(p: [u8; 4]) -> bool {
+    p[0] > 220 && p[1] < 40 && p[2] < 40
+}
+
+fn is_white(p: [u8; 4]) -> bool {
+    p[0] > 220 && p[1] > 220 && p[2] > 220
+}
+
+#[test]
+fn worker_shrinks_a_wide_email_to_fit_the_pane() {
+    let (mut h, _) = Harness::new(WIDE_EMAIL.to_string());
+    let want = LayoutKey::new(360.0, 1.0, 1.0);
+    h.viewport(360.0, 1.0, (0.0, 600.0));
+    assert!(h.wait_covered(want, (0.0, 600.0), Duration::from_secs(60)).is_some());
+    let key = h.key.unwrap();
+    // 360 / 640, rounded down.
+    assert_eq!(key.fit_milli, 562, "{key:?}");
+    assert_eq!(key.requested(), want);
+    // Laid out as wide as the table, which no longer overflows: the tiles are
+    // as wide as the pane.
+    assert!(key.layout_w() >= 640.0, "{key:?}");
+    assert_eq!(key.raster_w, key.phys_w);
+    // The height the UI gets is scaled too: 500 css px at 0.562.
+    let content_h = h.content_h.unwrap();
+    assert!((content_h - 281.0).abs() < 4.0, "content height {content_h}");
+    // The red cell at the table's right edge is on screen, at the pane's edge.
+    assert!(is_red(h.pixel(0, 350, 30)), "{:?}", h.pixel(0, 350, 30));
+    assert!(is_white(h.pixel(0, 300, 30)), "{:?}", h.pixel(0, 300, 30));
+    // Hit-testing follows the fit: the link is under the pointer where it is painted.
+    assert_eq!(h.link_at(350.0, 30.0).as_deref(), Some("https://example.com/edge"));
+    assert_eq!(h.link_at(300.0, 30.0), None);
+
+    // A pane wide enough for the table lays it out unshrunk again.
+    let wide = LayoutKey::new(800.0, 1.0, 1.0);
+    h.viewport(800.0, 1.0, (0.0, 600.0));
+    assert!(h.wait_covered(wide, (0.0, 600.0), Duration::from_secs(60)).is_some());
+    assert_eq!(h.key, Some(wide));
+    let content_h = h.content_h.unwrap();
+    assert!((content_h - 500.0).abs() < 4.0, "content height {content_h}");
+
+    // At 2x the fit is the same, and the tiles are sharp.
+    let hidpi = LayoutKey::new(360.0, 2.0, 1.0);
+    h.viewport(360.0, 2.0, (0.0, 600.0));
+    assert!(h.wait_covered(hidpi, (0.0, 600.0), Duration::from_secs(60)).is_some());
+    let key = h.key.unwrap();
+    assert_eq!((key.fit_milli, key.raster_w, key.phys_w), (562, 720, 720));
+    assert!(is_red(h.pixel(0, 700, 60)));
+}
+
+#[test]
+fn worker_zooms_a_fitted_email_and_scrolls_the_rest_sideways() {
+    let (mut h, _) = Harness::new(WIDE_EMAIL.to_string());
+    let want = LayoutKey::new(360.0, 1.0, 1.5);
+    h.viewport_zoom(360.0, 1.0, 1.5, (0.0, 600.0));
+    assert!(h.wait_covered(want, (0.0, 600.0), Duration::from_secs(60)).is_some());
+    let key = h.key.unwrap();
+    // The user's zoom applies on top of the fit to the pane at 100%.
+    assert_eq!(key.fit_milli, 562, "{key:?}");
+    assert!((key.zoom() - 0.843).abs() < 0.001, "{key:?}");
+    // 640 css px at 0.843: wider than the pane, so the tiles cover all of it.
+    assert_eq!(key.raster_w, 540, "{key:?}");
+    let content_h = h.content_h.unwrap();
+    assert!((content_h - 500.0 * 0.843).abs() < 4.0, "content height {content_h}");
+    // The red cell is past the pane's edge, in the part scrolled to sideways,
+    // and its link is hit there.
+    assert!(is_red(h.pixel(0, 530, 40)), "{:?}", h.pixel(0, 530, 40));
+    assert!(is_white(h.pixel(0, 350, 40)), "{:?}", h.pixel(0, 350, 40));
+    assert_eq!(h.link_at(530.0, 40.0).as_deref(), Some("https://example.com/edge"));
+
+    // Far too wide to fit readably: shrunk no further than 0.4, the rest scrolls.
+    let very_wide = WIDE_EMAIL.replace("640", "2000").replace("600px", "1960px");
+    let (mut h, _) = Harness::new(very_wide);
+    let want = LayoutKey::new(360.0, 1.0, 1.0);
+    h.viewport(360.0, 1.0, (0.0, 600.0));
+    assert!(h.wait_covered(want, (0.0, 600.0), Duration::from_secs(60)).is_some());
+    let key = h.key.unwrap();
+    assert_eq!((key.fit_milli, key.raster_w), (400, 800), "{key:?}");
+    assert!(is_red(h.pixel(0, 795, 20)), "{:?}", h.pixel(0, 795, 20));
+}
+
+#[test]
+fn worker_keeps_a_responsive_email_unshrunk() {
+    // Fluid to 600 px, a long URL that wraps, and a big image limited to the pane.
+    let html = r#"<html><body style="margin:0">
+        <div style="max-width:600px;margin:0 auto">
+        <p>Welcome to the spring catalog. Everything in it ships free this week:
+          https://example.com/a-very-long-tracking-url-that-has-no-spaces-in-it-at-all-0123456789</p>
+        <table width="100%" cellpadding="0" cellspacing="0" style="width:100%">
+          <tr><td style="padding:8px">Lamp</td><td align="right">$40</td></tr>
+        </table>
+        <img width="1200" height="600" alt="">
+        </div></body></html>"#;
+    for zoom in [1.0, 1.5, 0.8] {
+        let (mut h, _) = Harness::new(html.to_string());
+        let want = LayoutKey::new(360.0, 1.0, zoom);
+        h.viewport_zoom(360.0, 1.0, zoom, (0.0, 600.0));
+        assert!(h.wait_covered(want, (0.0, 600.0), Duration::from_secs(60)).is_some());
+        // Exactly the key the UI asked for: no fit, tiles as wide as the pane.
+        assert_eq!(h.key, Some(want), "zoom {zoom}");
+    }
 }
 
 #[test]

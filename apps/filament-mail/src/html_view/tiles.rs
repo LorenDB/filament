@@ -8,20 +8,57 @@
 pub const TILE_PX: u32 = 512;
 
 /// Identifies one laid-out configuration of a document. Tiles rendered for one
-/// key are geometrically meaningless for another (different width or scale).
+/// key are geometrically meaningless for another (different width, scale,
+/// zoom or fit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LayoutKey {
+    /// Width of the pane, in device pixels.
     pub phys_w: u32,
     pub scale_milli: u32,
+    /// The user's zoom.
     pub zoom_milli: u32,
+    /// How much an email wider than the pane is shrunk to fit it (1000: not
+    /// at all). Applies on top of the user's zoom.
+    pub fit_milli: u32,
+    /// Width of the tiles in device pixels: the pane's, or the content's
+    /// when it still overflows the pane and scrolls sideways.
+    pub raster_w: u32,
 }
 
 impl LayoutKey {
     pub fn new(width_css: f32, scale: f32, zoom: f32) -> Self {
+        let phys_w = phys_width(width_css, scale);
         Self {
-            phys_w: phys_width(width_css, scale),
+            phys_w,
             scale_milli: (scale * 1000.0).round().max(1.0) as u32,
             zoom_milli: (zoom * 1000.0).round().max(1.0) as u32,
+            fit_milli: 1000,
+            raster_w: phys_w,
+        }
+    }
+
+    /// The key as the UI asked for it: no fit, tiles as wide as the pane.
+    pub fn requested(self) -> Self {
+        Self {
+            fit_milli: 1000,
+            raster_w: self.phys_w,
+            ..self
+        }
+    }
+
+    /// This key shrunk by `fit`, rounded down so the layout is never narrower
+    /// than the content the fit was measured from.
+    pub fn with_fit(self, fit: f32) -> Self {
+        Self {
+            fit_milli: (fit * 1000.0).floor().clamp(1.0, 1000.0) as u32,
+            ..self
+        }
+    }
+
+    pub fn with_raster_w(self, raster_w: u32) -> Self {
+        Self {
+            raster_w: raster_w.max(self.phys_w),
+            ..self
         }
     }
 
@@ -29,8 +66,23 @@ impl LayoutKey {
         self.scale_milli as f32 / 1000.0
     }
 
+    /// CSS px to logical px: the user's zoom times the fit.
     pub fn zoom(self) -> f32 {
-        self.zoom_milli as f32 / 1000.0
+        self.zoom_milli as f32 / 1000.0 * self.fit()
+    }
+
+    pub fn fit(self) -> f32 {
+        self.fit_milli as f32 / 1000.0
+    }
+
+    /// Width the document is laid out at, in CSS px.
+    pub fn layout_w(self) -> f32 {
+        self.phys_w as f32 / (self.scale() * self.zoom())
+    }
+
+    /// Width of the tiles in logical px.
+    pub fn raster_w_css(self) -> f32 {
+        self.raster_w as f32 / self.scale()
     }
 }
 
@@ -179,5 +231,26 @@ mod tests {
         assert_eq!(LayoutKey::new(1280.0, 1.5, 1.2).zoom(), 1.2);
         // Wide windows are no longer clamped to 2000 css px.
         assert_eq!(LayoutKey::new(3000.0, 1.0, 1.0).phys_w, 3000);
+    }
+
+    #[test]
+    fn fit_applies_on_top_of_the_user_zoom() {
+        let want = LayoutKey::new(360.0, 2.0, 1.5);
+        assert_eq!(want.fit(), 1.0);
+        assert_eq!(want.raster_w, want.phys_w);
+        assert_eq!(want.requested(), want);
+        // 360 / 640, rounded down: the layout is at least 640 css px wide.
+        let fitted = LayoutKey::new(360.0, 2.0, 1.0).with_fit(360.0 / 640.0);
+        assert_eq!(fitted.fit_milli, 562);
+        assert!(fitted.layout_w() >= 640.0);
+        let zoomed = want.with_fit(0.5).with_raster_w(1000);
+        assert_eq!(zoomed.zoom(), 0.75);
+        assert_eq!(zoomed.layout_w(), 480.0);
+        assert_eq!(zoomed.raster_w_css(), 500.0);
+        assert_ne!(zoomed, want);
+        assert_eq!(zoomed.requested(), want);
+        // Never narrower than the pane, never shrunk to nothing.
+        assert_eq!(want.with_raster_w(10).raster_w, want.phys_w);
+        assert_eq!(want.with_fit(0.0).fit_milli, 1);
     }
 }

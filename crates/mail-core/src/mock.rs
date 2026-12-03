@@ -259,8 +259,21 @@ pub fn seed_store() -> MailStore {
                         "Volunteer shift for the food pantry still has two open slots.".to_string(),
                     ]),
                 ],
+                // A fixed 600 px newsletter layout, as most are.
                 raw_html: Some(
-                    "<h1>Harbor Weekly</h1><p>Events for late November.</p>".to_string(),
+                    r#"<table role="presentation" width="600" align="center" cellpadding="0" cellspacing="0" style="width:600px;background:#ffffff;color:#1f2933">
+  <tr><td style="background:#0b3d5c;color:#ffffff;padding:24px 32px;font-size:28px;font-weight:bold">Harbor Weekly</td></tr>
+  <tr><td style="padding:24px 32px">
+    <h2 style="margin:0 0 12px">This week</h2>
+    <ul style="margin:0;padding-left:20px">
+      <li>Saturday night market on Pier 4, 17:00 to 21:00.</li>
+      <li>Library talk: city archives, Sunday at 14:00.</li>
+      <li>Volunteer shift for the food pantry still has two open slots.</li>
+    </ul>
+  </td></tr>
+  <tr><td style="padding:16px 32px;background:#eef2f5;color:#52606d;font-size:12px">Events for late November. You get Harbor Weekly because you signed up at the library.</td></tr>
+</table>"#
+                        .to_string(),
                 ),
                 has_remote_images: false,
                 attachments: vec![],
