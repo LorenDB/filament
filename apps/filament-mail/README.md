@@ -15,6 +15,7 @@ A fast, native email client for Linux written in Rust with GPUI. It syncs over I
 - **Keyboard shortcuts and command palette.** Standard shortcuts (`Ctrl+N`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+F`, `F5`, `Delete`) and a command palette (`Ctrl+K`) are built in. Every shortcut except `Esc` and `Ctrl+Enter` can be rebound or cleared in Settings, including optional single-key triage shortcuts.
 - **System keyring storage.** Account passwords and OAuth2 refresh tokens are stored in your desktop keyring (Secret Service / KWallet), never in plaintext config files.
 - **Thread view and composer.** Groups replies by standard `Message-ID` / `In-Reply-To` / `References` headers, collapses read messages in a thread, and supports inline quick reply, reply all, forward, forward as attachment, file attachments (picked or dropped, including into the Flatpak), and plain-text or Markdown composition. The composer is Filament Edit's live Markdown editor: formatting toolbar and shortcuts, smart lists, spell checking with suggestions, and HTML that matches what you wrote.
+- **Printing and PDF (Linux desktop).** Print a conversation (`Ctrl+P`) or one message (its `⋯` menu or right-click) through the desktop's print dialog, or save it as a PDF. Messages print as they read: the HTML with its inline images (remote images only if the reader would load them), or the plain text, under each message's sender, recipients, date, and attachments.
 - **Themes and layout.** Follows your system light/dark setting by default (with explicit Light and Dark overrides in Settings), includes adjustable UI and message text zoom, comfortable or compact thread-list density, right-click context menus, and saved window geometry.
 - **Touchscreens.** Tap to open and click, drag or flick to scroll with momentum, long-press for context menus, and (on Wayland) drag the title bar to move the window.
 - **Background mode (Linux desktop).** New-mail notifications (click one to open the conversation), plus optional **Close to tray**, **Start in tray**, and **Start at login** in **Settings → Sync**. With the window closed, the app keeps its `IDLE` connections and keeps notifying; launching it again, or clicking the tray icon, reopens the window. The tray icon uses StatusNotifierItem (KDE Plasma; GNOME needs the AppIndicator extension), and inside Flatpak, starting at login goes through the Background portal.
@@ -111,6 +112,7 @@ Inside Flatpak, config, cache, state, and downloaded attachments stay inside `~/
 | `Delete` | Move to Trash (asks before permanently deleting from Trash) |
 | `Ctrl+F` | Focus search |
 | `F5` | Sync all accounts |
+| `Ctrl+P` | Print the open conversation |
 | `Ctrl+K` | Open command palette |
 | `Ctrl+,` | Open settings |
 | `Ctrl+W` | Close dialog or conversation |

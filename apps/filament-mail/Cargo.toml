@@ -36,9 +36,11 @@ md-core.workspace = true
 smallvec.workspace = true
 ureq.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Printing and Save as PDF.
+filament-print.workspace = true
 # Background mode on the Linux desktop (tray, notifications, autostart). All three
 # are already built for gpui with these features, so they add no crates.
-[target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 resvg = { version = "0.45", default-features = false }
 zbus = "5"

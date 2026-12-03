@@ -55,6 +55,10 @@ pub(super) enum ContextTarget {
     },
 }
 
+/// Printing and Save as PDF are offered where the print service is (the
+/// Linux desktop).
+const PRINTING: bool = cfg!(target_os = "linux");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContextAction {
     OpenThread,
@@ -91,6 +95,10 @@ pub(super) enum ContextAction {
     CopyLink,
     ExportBugReport,
     ViewSource,
+    /// Print the conversation or message.
+    Print,
+    /// Save the conversation or message as PDF.
+    SavePdf,
     MoveTo,
     ToggleOriginalColors,
     FilterAll,
@@ -528,6 +536,11 @@ impl MailApp {
                     self.hint(Cmd::ToggleUnread),
                     A::ToggleRead,
                 );
+                if PRINTING {
+                    m.separator();
+                    m.item("Print…", None, A::Print);
+                    m.item("Save as PDF…", None, A::SavePdf);
+                }
                 m.separator();
                 m.danger(
                     if thread.folder == FolderRole::Trash {
@@ -618,6 +631,11 @@ impl MailApp {
                 let has_html = msg.is_some_and(|m| m.raw_html.is_some());
                 m.item_enabled("Copy text", None, A::CopyMessageText, msg.is_some());
                 m.item("View source", None, A::ViewSource);
+                if PRINTING {
+                    m.separator();
+                    m.item_enabled("Print message…", None, A::Print, msg.is_some());
+                    m.item_enabled("Save message as PDF…", None, A::SavePdf, msg.is_some());
+                }
                 m.separator();
                 m.item_enabled(
                     if self.html_original_colors.contains(message_id) {
@@ -723,6 +741,21 @@ impl MailApp {
             self.find_message(message_id).is_some(),
         );
         m.item("View source", None, A::ViewSource);
+        if PRINTING {
+            m.separator();
+            m.item_enabled(
+                "Print message…",
+                None,
+                A::Print,
+                self.find_message(message_id).is_some(),
+            );
+            m.item_enabled(
+                "Save message as PDF…",
+                None,
+                A::SavePdf,
+                self.find_message(message_id).is_some(),
+            );
+        }
         m.separator();
         m.item("Reply", self.hint(Cmd::Reply), A::Reply);
         m.item("Forward", self.hint(Cmd::Forward), A::Forward);
@@ -831,6 +864,20 @@ impl MailApp {
                 | T::MessageMenu(message_id) = target
                 {
                     self.export_bug_report(Some(message_id), cx);
+                }
+            }
+            A::Print | A::SavePdf => {
+                let (thread_id, message_id) = match &target {
+                    T::Thread(id) => (Some(id.clone()), None),
+                    T::Message { message_id, .. }
+                    | T::HtmlBody { message_id, .. }
+                    | T::MessageMenu(message_id) => (None, Some(message_id.clone())),
+                    _ => (None, None),
+                };
+                if action == A::Print {
+                    self.print_mail(thread_id, message_id, cx);
+                } else {
+                    self.save_mail_pdf(thread_id, message_id, cx);
                 }
             }
             A::ViewSource => {

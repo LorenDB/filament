@@ -89,6 +89,40 @@ pub struct HtmlRenderOptions {
     pub zoom: f32,
 }
 
+#[cfg(target_os = "linux")]
+impl HtmlPalette {
+    /// Colors for printing: near-black text and blue links on white paper.
+    pub fn print() -> Self {
+        Self {
+            dark: false,
+            bg: [0xff, 0xff, 0xff],
+            fg: [0x1b, 0x1b, 0x1b],
+            link: [0x1c, 0x5f, 0xb0],
+            mute: [0x70, 0x70, 0x70],
+        }
+    }
+}
+
+/// Loads a message's images for printing the way its view does: `cid:`
+/// parts from the cache when `load_cid_parts`, and remote images only when
+/// `allow_remote`. Setting the returned flag stops loads still running.
+#[cfg(target_os = "linux")]
+pub fn print_net_provider(
+    message_id: &str,
+    allow_remote: bool,
+    load_cid_parts: bool,
+) -> (Arc<dyn blitz_traits::net::NetProvider>, Arc<AtomicBool>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Printing waits on its own fetches instead of being woken.
+    let ctx = Arc::new(net::DocNet::new(cancel.clone(), Box::new(|| {})));
+    let provider = net::EmailNetProvider {
+        ctx,
+        allow_remote,
+        cid_message_id: load_cid_parts.then(|| message_id.to_string()),
+    };
+    (Arc::new(provider), cancel)
+}
+
 fn css_hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }

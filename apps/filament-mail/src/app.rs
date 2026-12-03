@@ -11,6 +11,7 @@ mod moving;
 mod suggest;
 mod panes;
 mod plain_select;
+mod print;
 mod shortcuts;
 mod source;
 
@@ -148,6 +149,14 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Find in conversation",
         command: Command::FindInMessage,
+    },
+    PaletteCommand {
+        label: "Print conversation",
+        command: Command::Print,
+    },
+    PaletteCommand {
+        label: "Save conversation as PDF",
+        command: Command::SavePdf,
     },
     PaletteCommand {
         label: "Close open conversation",
@@ -815,6 +824,9 @@ pub struct MailApp {
     config: AppConfig,
     db: Option<MailDb>,
     demo_mode: bool,
+    /// A print or PDF export is being prepared (one at a time).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    printing: bool,
     show_onboarding: bool,
     store: MailStore,
     /// Threads matching the search: the local index plus the server's matches.
@@ -1338,6 +1350,7 @@ impl MailApp {
             config,
             db,
             demo_mode,
+            printing: false,
             show_onboarding,
             store,
             fts_hits: None,
@@ -6085,6 +6098,8 @@ impl MailApp {
             Command::FilterUnread => self.set_filter(FilterMode::Unread, cx),
             Command::FilterFlagged => self.set_filter(FilterMode::Flagged, cx),
             Command::ExportBugReport => self.export_bug_report(None, cx),
+            Command::Print => self.print_mail(None, None, cx),
+            Command::SavePdf => self.save_mail_pdf(None, None, cx),
             Command::ZoomIn => self.adjust_zoom(ZOOM_STEP_PERCENT as i16, cx),
             Command::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             Command::ZoomReset => self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx),

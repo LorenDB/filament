@@ -67,6 +67,8 @@ enum PaletteAction {
     OpenFolder,
     Save,
     SaveAs,
+    Print,
+    ExportPdf,
     CloseDocument,
     NextDocument,
     PreviousDocument,
@@ -129,6 +131,16 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Save as…",
         shortcut: "Ctrl+Shift+S",
         action: PaletteAction::SaveAs,
+    },
+    PaletteEntry {
+        label: "Print…",
+        shortcut: "Ctrl+P",
+        action: PaletteAction::Print,
+    },
+    PaletteEntry {
+        label: "Export as PDF…",
+        shortcut: "",
+        action: PaletteAction::ExportPdf,
     },
     PaletteEntry {
         label: "Close document",
@@ -538,6 +550,8 @@ pub struct EditApp {
     spell: Option<SpellChecker>,
     spell_loading: bool,
     context_menu: Option<ContextMenu>,
+    /// A print dialog is open or a print job is being prepared.
+    printing: bool,
 
     status_notice: Option<(String, Instant)>,
 }
@@ -611,6 +625,7 @@ impl EditApp {
             spell: None,
             spell_loading: false,
             context_menu: None,
+            printing: false,
             status_notice: None,
         };
         app.load_spell_checker(cx);
@@ -1699,6 +1714,102 @@ impl EditApp {
         .detach();
     }
 
+    /// The print job for the active document, as it is in the editor (saved
+    /// or not).
+    fn print_job(&self) -> filament_print::PrintJob {
+        crate::print::job(
+            &self.doc.file_name(),
+            self.doc.editor.buffer.as_str(),
+            self.doc.path.as_deref(),
+        )
+    }
+
+    /// Opens the desktop's print dialog for the active document and prints it
+    /// on the paper chosen there.
+    fn print_document(&mut self, cx: &mut Context<Self>) {
+        if self.printing {
+            self.set_notice("Already printing", cx);
+            return;
+        }
+        let job = self.print_job();
+        self.printing = true;
+        self.set_notice("Opening the print dialog…", cx);
+        cx.spawn(async move |this, cx| {
+            // Blocks for as long as the dialog is open.
+            let result = cx
+                .background_executor()
+                .spawn(async move { filament_print::portal::print(&job, crate::print::MARGIN_MM) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.printing = false;
+                match result {
+                    Ok(Some(pages)) => this.set_notice(
+                        format!("Sent {} to the printer", crate::print::pages(pages)),
+                        cx,
+                    ),
+                    // Cancelled in the dialog.
+                    Ok(None) => this.set_notice("Printing cancelled", cx),
+                    Err(filament_print::portal::PrintError::NoPortal) => this.set_notice(
+                        "Printing needs the desktop's print service; use Export as PDF instead",
+                        cx,
+                    ),
+                    Err(err) => this.set_notice(format!("Could not print: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Saves the active document, laid out on the locale's paper, as a PDF
+    /// chosen in a save dialog.
+    fn export_pdf_dialog(&mut self, cx: &mut Context<Self>) {
+        let job = self.print_job();
+        let start_dir = self.dialog_start_dir();
+        let suggested = crate::print::pdf_file_name(&self.doc.file_name());
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_file_name(&suggested)
+                        .add_filter("PDF", &["pdf"]);
+                    if let Some(dir) = start_dir {
+                        dlg = dlg.set_directory(dir);
+                    }
+                    dlg.save_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let target = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let pdf = filament_print::render_pdf(&job, &crate::print::export_page())
+                        .map_err(|e| format!("{e:#}"))?;
+                    std::fs::write(&target, &pdf.bytes).map_err(|e| e.to_string())?;
+                    Ok::<usize, String>(pdf.pages)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(pages) => this.set_notice(
+                    format!(
+                        "Exported {} to {}",
+                        crate::print::pages(pages),
+                        display_name(&path)
+                    ),
+                    cx,
+                ),
+                Err(err) => this.set_notice(
+                    format!("Could not export {}: {err}", display_name(&path)),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.toggle();
         self.theme_pref = match self.theme_mode {
@@ -2020,6 +2131,8 @@ impl EditApp {
             PaletteAction::OpenFolder => self.open_folder_dialog(cx),
             PaletteAction::Save => self.save_current(cx),
             PaletteAction::SaveAs => self.save_as_dialog(AfterSave::Nothing, cx),
+            PaletteAction::Print => self.print_document(cx),
+            PaletteAction::ExportPdf => self.export_pdf_dialog(cx),
             PaletteAction::CloseDocument => self.close_doc(self.doc.id, cx),
             PaletteAction::NextDocument => self.cycle_doc(1, cx),
             PaletteAction::PreviousDocument => self.cycle_doc(-1, cx),
@@ -2327,6 +2440,10 @@ impl EditApp {
                 }
                 "n" => {
                     self.new_document(cx);
+                    return;
+                }
+                "p" if !shift => {
+                    self.print_document(cx);
                     return;
                 }
                 "w" => {

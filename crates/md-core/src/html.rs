@@ -1,4 +1,5 @@
-//! Markdown → HTML for the `text/html` part of outgoing email.
+//! Markdown → HTML: the `text/html` part of outgoing email
+//! ([`email_html`]), and a printable page for a document ([`document_html`]).
 //!
 //! Built on [`crate::syntax`]'s analysis, so the HTML agrees with what the live
 //! editor displays: the lines the editor styles as headings, quotes, list items
@@ -42,6 +43,8 @@ const TABLE_STYLE: &str = "border-collapse:collapse;margin:0 0 1em";
 const CELL_STYLE: &str = "border:1px solid #c8c8c8;padding:4px 8px";
 const HEADER_CELL_STYLE: &str = "border:1px solid #c8c8c8;padding:4px 8px;background-color:rgba(127,127,127,0.1);font-weight:bold";
 
+const IMG_STYLE: &str = "max-width:100%;height:auto";
+
 const UNCHECKED_BOX: &str = "\u{2610} ";
 const CHECKED_BOX: &str = "\u{2611} ";
 
@@ -58,14 +61,44 @@ pub fn email_html(markdown: &str) -> String {
     out.push_str("<div style=\"");
     out.push_str(DIV_STYLE);
     out.push_str("\">");
-    render_blocks(markdown, 0, &mut out);
+    render_blocks(markdown, 0, Ctx::EMAIL, &mut out);
     out.push_str("</div>");
     out
 }
 
+/// A Markdown document as a standalone HTML page, for printing or export:
+/// the same elements and inline styles as [`email_html`], except that the
+/// frontmatter is left out and images with a local source (a relative path,
+/// `file:` or `data:`) are shown, resolved against the page's base URL.
+/// Remote images stay links, so the page never needs the network. The page
+/// sets no fonts or colors beyond the inline styles: those are up to the
+/// stylesheet it is shown with.
+pub fn document_html(markdown: &str, title: &str) -> String {
+    let mut out = String::with_capacity(markdown.len() * 2 + 256);
+    out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>");
+    escape_text(title, &mut out);
+    out.push_str("</title></head><body>\n");
+    render_blocks(markdown, 0, Ctx::DOCUMENT, &mut out);
+    out.push_str("</body></html>\n");
+    out
+}
+
+/// What the HTML is rendered for.
+#[derive(Debug, Clone, Copy)]
+struct Ctx {
+    /// A document ([`document_html`]) rather than an email.
+    document: bool,
+}
+
+impl Ctx {
+    const EMAIL: Self = Self { document: false };
+    const DOCUMENT: Self = Self { document: true };
+}
+
 /// Renders `text` as a sequence of blocks. `depth` counts enclosing blockquotes.
-fn render_blocks(text: &str, depth: usize, out: &mut String) {
-    let doc = analyze_document_with(text, AnalyzeOptions { frontmatter: false });
+fn render_blocks(text: &str, depth: usize, ctx: Ctx, out: &mut String) {
+    let frontmatter = ctx.document && depth == 0;
+    let doc = analyze_document_with(text, AnalyzeOptions { frontmatter });
     let lines = &doc.lines;
     let mut i = 0;
     while i < lines.len() {
@@ -81,7 +114,7 @@ fn render_blocks(text: &str, depth: usize, out: &mut String) {
                 is_opening: false, ..
             } => i + 1,
             BlockKind::Heading { level, marker_len } => {
-                render_heading(*level, &raw[*marker_len..], out);
+                render_heading(*level, &raw[*marker_len..], ctx, out);
                 i + 1
             }
             BlockKind::ThematicBreak => {
@@ -90,11 +123,15 @@ fn render_blocks(text: &str, depth: usize, out: &mut String) {
                 out.push_str("\">\n");
                 i + 1
             }
-            BlockKind::Blockquote { .. } => render_blockquote(text, lines, i, depth, out),
+            BlockKind::Blockquote { .. } => render_blockquote(text, lines, i, depth, ctx, out),
             BlockKind::ListItem { .. } | BlockKind::TaskListItem { .. } => {
-                render_list(text, lines, i, out)
+                render_list(text, lines, i, ctx, out)
             }
-            BlockKind::TableRow { .. } => render_table(text, lines, i, out),
+            BlockKind::TableRow { .. } => render_table(text, lines, i, ctx, out),
+            // A document's frontmatter is metadata, not part of its text.
+            BlockKind::FrontmatterFence { .. } | BlockKind::FrontmatterLine if ctx.document => {
+                i + 1
+            }
             BlockKind::Paragraph
             | BlockKind::FrontmatterFence { .. }
             | BlockKind::FrontmatterLine
@@ -102,7 +139,7 @@ fn render_blocks(text: &str, depth: usize, out: &mut String) {
                 if raw.trim().is_empty() {
                     i + 1
                 } else {
-                    render_paragraph(text, lines, i, out)
+                    render_paragraph(text, lines, i, ctx, out)
                 }
             }
         };
@@ -130,7 +167,13 @@ fn is_blank(text: &str, line: &AnalyzedLine) -> bool {
 }
 
 /// Consecutive non-blank text lines form one paragraph, one line per `<br>`.
-fn render_paragraph(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut String) -> usize {
+fn render_paragraph(
+    text: &str,
+    lines: &[AnalyzedLine],
+    start: usize,
+    ctx: Ctx,
+    out: &mut String,
+) -> usize {
     out.push_str("<p style=\"");
     out.push_str(P_STYLE);
     out.push_str("\">");
@@ -139,14 +182,14 @@ fn render_paragraph(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut 
         if i > start {
             out.push_str("<br>\n");
         }
-        render_inline(line_text(text, &lines[i]).trim(), out);
+        render_inline(line_text(text, &lines[i]).trim(), ctx, out);
         i += 1;
     }
     out.push_str("</p>\n");
     i
 }
 
-fn render_heading(level: u8, content: &str, out: &mut String) {
+fn render_heading(level: u8, content: &str, ctx: Ctx, out: &mut String) {
     let level = level.clamp(1, 6);
     let digit = char::from(b'0' + level);
     out.push_str("<h");
@@ -154,7 +197,7 @@ fn render_heading(level: u8, content: &str, out: &mut String) {
     out.push_str(" style=\"");
     out.push_str(HEADING_STYLES[usize::from(level) - 1]);
     out.push_str("\">");
-    render_inline(strip_closing_hashes(content), out);
+    render_inline(strip_closing_hashes(content), ctx, out);
     out.push_str("</h");
     out.push(digit);
     out.push_str(">\n");
@@ -229,6 +272,7 @@ fn render_blockquote(
     lines: &[AnalyzedLine],
     start: usize,
     depth: usize,
+    ctx: Ctx,
     out: &mut String,
 ) -> usize {
     let mut inner = String::new();
@@ -246,7 +290,7 @@ fn render_blockquote(
     if depth + 1 >= MAX_QUOTE_DEPTH {
         render_plain_text(&inner, out);
     } else {
-        render_blocks(&inner, depth + 1, out);
+        render_blocks(&inner, depth + 1, ctx, out);
     }
     out.push_str("</blockquote>\n");
     i
@@ -298,7 +342,13 @@ struct ListLevel {
 /// List items (with their continuation lines and indented code blocks) from
 /// `start` on, nested by indent. Blank lines are skipped while another item
 /// or indented content follows them.
-fn render_list(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut String) -> usize {
+fn render_list(
+    text: &str,
+    lines: &[AnalyzedLine],
+    start: usize,
+    ctx: Ctx,
+    out: &mut String,
+) -> usize {
     let mut stack: Vec<ListLevel> = Vec::new();
     let mut i = start;
     let mut after_blank = false;
@@ -320,7 +370,7 @@ fn render_list(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut Strin
                     1
                 };
                 open_item(&mut stack, *indent, *ordered, number, None, out);
-                render_inline(raw[marker_range.end..].trim(), out);
+                render_inline(raw[marker_range.end..].trim(), ctx, out);
             }
             BlockKind::TaskListItem {
                 indent,
@@ -336,12 +386,12 @@ fn render_list(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut Strin
                         out.push_str("<span style=\"");
                         out.push_str(DONE_TASK_STYLE);
                         out.push_str("\">");
-                        render_inline(content, out);
+                        render_inline(content, ctx, out);
                         out.push_str("</span>");
                     }
                 } else {
                     out.push_str(UNCHECKED_BOX);
-                    render_inline(content, out);
+                    render_inline(content, ctx, out);
                 }
             }
             _ if is_blank(text, line) => {
@@ -367,7 +417,7 @@ fn render_list(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut Strin
                 if !after_block {
                     out.push_str(if after_blank { "<br><br>\n" } else { "<br>\n" });
                 }
-                render_inline(raw.trim(), out);
+                render_inline(raw.trim(), ctx, out);
             }
             _ if is_indented_fence(text, line) => {
                 // The analyzer sees a fence under an item as a code block of
@@ -500,7 +550,13 @@ fn close_list(ordered: bool, out: &mut String) {
 
 /// A run of table rows. A separator as the second row makes the first row a
 /// header and sets column alignment; separators anywhere else are skipped.
-fn render_table(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut String) -> usize {
+fn render_table(
+    text: &str,
+    lines: &[AnalyzedLine],
+    start: usize,
+    ctx: Ctx,
+    out: &mut String,
+) -> usize {
     let mut rows: Vec<(&str, bool)> = Vec::new();
     let mut i = start;
     while let Some(line) = lines.get(i) {
@@ -536,10 +592,10 @@ fn render_table(text: &str, lines: &[AnalyzedLine], start: usize, out: &mut Stri
     out.push_str(TABLE_STYLE);
     out.push_str("\">\n");
     if let Some(header) = &header {
-        render_table_row(header, columns, &alignments, true, out);
+        render_table_row(header, columns, &alignments, true, ctx, out);
     }
     for row in &body {
-        render_table_row(row, columns, &alignments, false, out);
+        render_table_row(row, columns, &alignments, false, ctx, out);
     }
     out.push_str("</table>\n");
     i
@@ -551,6 +607,7 @@ fn render_table_row(
     columns: usize,
     alignments: &[Option<&str>],
     header: bool,
+    ctx: Ctx,
     out: &mut String,
 ) {
     let tag = if header { "th" } else { "td" };
@@ -575,7 +632,7 @@ fn render_table_row(
         }
         out.push_str("\">");
         if let Some(cell) = cells.get(column) {
-            render_inline(cell.trim(), out);
+            render_inline(cell.trim(), ctx, out);
         }
         out.push_str("</");
         out.push_str(tag);
@@ -661,6 +718,9 @@ enum Tag {
 struct Run {
     tags: Vec<Tag>,
     text: String,
+    /// The source of an image shown in place of `text`, which becomes its
+    /// alternative text.
+    image: Option<String>,
 }
 
 fn tags_for(style: &SpanStyle, href: Option<String>) -> Vec<Tag> {
@@ -685,7 +745,7 @@ fn tags_for(style: &SpanStyle, href: Option<String>) -> Vec<Tag> {
 
 /// Renders a fragment of inline Markdown using md-core's inline spans:
 /// syntax markers are dropped, the rest is wrapped in the matching elements.
-fn render_inline(text: &str, out: &mut String) {
+fn render_inline(text: &str, ctx: Ctx, out: &mut String) {
     let segments = inline_segments(text);
     let mut runs: Vec<Run> = Vec::new();
     let mut k = 0;
@@ -693,7 +753,7 @@ fn render_inline(text: &str, out: &mut String) {
         let (range, style) = &segments[k];
         let piece = &text[range.clone()];
         if style.syntax && !style.link_url && (piece == "[" || piece == "![") {
-            if let Some((run, next)) = link_run(text, &segments, k) {
+            if let Some((run, next)) = link_run(text, &segments, k, ctx) {
                 runs.push(run);
                 k = next;
                 continue;
@@ -704,16 +764,19 @@ fn render_inline(text: &str, out: &mut String) {
             runs.push(Run {
                 tags: tags_for(style, href),
                 text: piece.to_string(),
+                image: None,
             });
         } else if style.code && !style.syntax {
             runs.push(Run {
                 tags: tags_for(style, None),
                 text: strip_code_padding(piece).to_string(),
+                image: None,
             });
         } else if !style.syntax {
             runs.push(Run {
                 tags: tags_for(style, None),
                 text: piece.to_string(),
+                image: None,
             });
         }
         k += 1;
@@ -741,14 +804,17 @@ fn inline_segments(text: &str) -> Vec<(Range<usize>, SpanStyle)> {
 
 /// A link or image starting at the `[`/`![` segment `open`: segments
 /// `[`, label?, `](`, url?, `)`. Images become links to the image, so
-/// outgoing mail never embeds remote content. Returns the run and the index
-/// of the segment after the link.
+/// outgoing mail never embeds remote content; in a document, images with a
+/// local source are shown. Returns the run and the index of the segment
+/// after the link.
 fn link_run(
     text: &str,
     segments: &[(Range<usize>, SpanStyle)],
     open: usize,
+    ctx: Ctx,
 ) -> Option<(Run, usize)> {
     let style = segments[open].1;
+    let is_image = &text[segments[open].0.clone()] == "![";
     let mut k = open + 1;
     let mut label = None;
     if let Some((range, s)) = segments.get(k)
@@ -776,6 +842,19 @@ fn link_run(
     k += 1;
 
     let label = label.map(unescape_backslashes).unwrap_or_default();
+    if is_image
+        && ctx.document
+        && let Some(src) = url.as_deref().filter(|url| local_source(url))
+    {
+        return Some((
+            Run {
+                tags: tags_for(&style, None),
+                text: label,
+                image: Some(src.to_string()),
+            },
+            k,
+        ));
+    }
     let href = url.clone().filter(|url| allowed_href(url));
     // With an empty label, show the destination rather than nothing.
     let text = if label.is_empty() {
@@ -787,9 +866,38 @@ fn link_run(
         Run {
             tags: tags_for(&style, href),
             text,
+            image: None,
         },
         k,
     ))
+}
+
+/// Whether an image source is on this machine: a relative path, a `file:`
+/// URL, a `data:` URL or a Windows drive path.
+fn local_source(url: &str) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    match scheme {
+        None => true,
+        Some(scheme) => {
+            scheme.len() == 1
+                || scheme.eq_ignore_ascii_case("file")
+                || scheme.eq_ignore_ascii_case("data")
+        }
+    }
 }
 
 /// The destination of `[label](url "title")` or `[label](<url>)`.
@@ -843,7 +951,7 @@ fn strip_code_padding(code: &str) -> &str {
 fn emit_runs(runs: &[Run], out: &mut String) {
     let mut open: Vec<&Tag> = Vec::new();
     for run in runs {
-        if run.text.is_empty() {
+        if run.text.is_empty() && run.image.is_none() {
             continue;
         }
         let shared = open
@@ -858,7 +966,18 @@ fn emit_runs(runs: &[Run], out: &mut String) {
             open_tag(tag, out);
             open.push(tag);
         }
-        escape_text(&run.text, out);
+        match &run.image {
+            Some(src) => {
+                out.push_str("<img src=\"");
+                escape_attr(src, out);
+                out.push_str("\" alt=\"");
+                escape_attr(&run.text, out);
+                out.push_str("\" style=\"");
+                out.push_str(IMG_STYLE);
+                out.push_str("\">");
+            }
+            None => escape_text(&run.text, out),
+        }
     }
     while let Some(tag) = open.pop() {
         close_tag(tag, out);
@@ -1262,5 +1381,49 @@ mod tests {
         assert!(
             html.contains("<a href=\"https://github.com/lorendb/filamentmail\">Filament Mail</a>")
         );
+    }
+
+    #[test]
+    fn documents_leave_out_frontmatter_and_show_local_images() {
+        let markdown = "---\ntitle: Notes\ndraft: true\n---\n# Notes\n\n\
+                        ![Diagram](img/flow.png \"Flow\") and ![](https://x.org/a.png)\n\n\
+                        ![inline](data:image/png;base64,AAAA)";
+        let html = document_html(markdown, "Notes <draft>");
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<title>Notes &lt;draft&gt;</title>"));
+        assert!(!html.contains("draft: true"));
+        assert!(html.contains(
+            "<img src=\"img/flow.png\" alt=\"Diagram\" style=\"max-width:100%;height:auto\">"
+        ));
+        // Remote images stay links, as in email.
+        assert!(html.contains("<a href=\"https://x.org/a.png\">https://x.org/a.png</a>"));
+        assert!(html.contains("<img src=\"data:image/png;base64,AAAA\" alt=\"inline\""));
+        // Email keeps the leading rule and turns every image into a link.
+        let email = email_html(markdown);
+        assert!(email.contains("<hr"));
+        assert!(!email.contains("<img"));
+    }
+
+    #[test]
+    fn local_image_sources() {
+        for local in [
+            "a.png",
+            "./img/a b.png",
+            "../x.jpg",
+            "file:///tmp/a.png",
+            "data:image/png;base64,AA",
+            "C:/pics/a.png",
+        ] {
+            assert!(local_source(local), "{local}");
+        }
+        for remote in [
+            "https://x.org/a.png",
+            "http://x",
+            "javascript:alert(1)",
+            "mailto:a@b",
+            "",
+        ] {
+            assert!(!local_source(remote), "{remote}");
+        }
     }
 }

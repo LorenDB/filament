@@ -1,5 +1,6 @@
 mod app;
 mod document;
+mod print;
 mod shell;
 mod watcher;
 mod workspace;

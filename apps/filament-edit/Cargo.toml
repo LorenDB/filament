@@ -8,6 +8,7 @@ license.workspace = true
 gpui.workspace = true
 filament-ui.workspace = true
 md-core.workspace = true
+filament-print.workspace = true
 anyhow.workspace = true
 rfd.workspace = true
 futures = "0.3"

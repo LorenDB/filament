@@ -17,7 +17,7 @@ pub use frontmatter::{
     FrontmatterBlock, FrontmatterField, FrontmatterFormat, FrontmatterValue,
     default_hugo_frontmatter, parse_frontmatter, serialize_frontmatter,
 };
-pub use html::email_html;
+pub use html::{document_html, email_html};
 pub use hugo::{HugoSite, detect_hugo_site};
 pub use spell::{SpellChecker, prose_words};
 pub use stats::{DocStats, compute_stats, find_matches, line_col_at};

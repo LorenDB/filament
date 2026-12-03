@@ -38,6 +38,8 @@ pub(super) enum Command {
     ToggleUnread,
     Search,
     FindInMessage,
+    Print,
+    SavePdf,
     Sync,
     ToggleHtml,
     AddAccount,
@@ -53,7 +55,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 30] = [
+    pub(super) const ALL: [Self; 32] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -76,6 +78,8 @@ impl Command {
         Self::ToggleUnread,
         Self::Search,
         Self::FindInMessage,
+        Self::Print,
+        Self::SavePdf,
         Self::Sync,
         Self::ToggleHtml,
         Self::AddAccount,
@@ -107,6 +111,8 @@ impl Command {
             Self::ToggleUnread => "toggle_unread",
             Self::Search => "search",
             Self::FindInMessage => "find_in_message",
+            Self::Print => "print",
+            Self::SavePdf => "save_pdf",
             Self::Sync => "sync",
             Self::ToggleHtml => "toggle_html",
             Self::AddAccount => "add_account",
@@ -143,6 +149,8 @@ impl Command {
             Self::ToggleUnread => "Mark read / unread",
             Self::Search => "Search",
             Self::FindInMessage => "Find in the open conversation",
+            Self::Print => "Print the open conversation",
+            Self::SavePdf => "Save the open conversation as PDF",
             Self::Sync => "Sync all accounts",
             Self::ToggleHtml => "Toggle HTML / plain text",
             Self::AddAccount => "Add mail account",
@@ -195,6 +203,8 @@ impl Command {
             Self::ToggleUnread => &[],
             Self::Search => &["ctrl-shift-f"],
             Self::FindInMessage => &["ctrl-f"],
+            Self::Print => &["ctrl-p"],
+            Self::SavePdf => &[],
             Self::Sync => &["f5"],
             Self::ToggleHtml => &[],
             Self::AddAccount => &[],

@@ -12,12 +12,13 @@ The shipped target is Linux (Wayland/X11, Vulkan). The apps share one `Cargo.loc
 
 - `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` (undo, IME marked text, word/line selection, text moves), `MarkdownEditor` (the live Markdown editor in `markdown_editor.rs`, used by Edit and Mail's composer), menus, scrollbars, the Braille field, the client-side window chrome (`window.rs`: title-bar buttons, resize handles), bundled fonts. No app logic.
 - `crates/mail-core` — Mail's UI-free protocol and storage layer: IMAP/SMTP, OAuth, MIME parsing, SQLite cache, sync state, bug-report bundles. Most of Mail's tests live here.
-- `crates/md-core` — the UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, folder scanning (`files.rs`, shared by Edit's sidebar and Filament MCP), Edit's config, and `email_html` (the HTML Mail sends for a Markdown message).
+- `crates/md-core` — the UI-free Markdown layer: syntax analysis, outline, stats, search, smart-editing transforms, frontmatter and Hugo detection, spell checking, folder scanning (`files.rs`, shared by Edit's sidebar and Filament MCP), Edit's config, `email_html` (the HTML Mail sends for a Markdown message) and `document_html` (what Edit prints).
+- `crates/filament-print` — printing for Mail and Edit, without GPUI: lays out HTML sections with Blitz on pages (`layout.rs`), paints them into a vector PDF with krilla (`pdf.rs`, an anyrender `PaintScene`), and prints through the XDG print portal (`portal.rs`).
 - `apps/filament-mail` — Mail's desktop binary and Android library. `app.rs` holds most app state and rendering; `app/{composer,shortcuts,context_menu,links}`, `html_view/{worker,tiles,net,cache,bench}`, `html_dark.rs`, `shell.rs`, `background.rs`.
 - `apps/filament-edit` — Edit's binary. `app.rs` holds app state and rendering; `document.rs` tracks each open document against the file on disk; `workspace.rs` scans folders; `watcher.rs` reports file changes.
 - `apps/filament-mcp` — Filament MCP's binary: with no arguments the settings window (`ui.rs`), with `serve <app>` that app's stdio MCP server (`server.rs`). `apps.rs` lists the apps; `mail.rs` and `edit.rs` are their tools; `locate.rs` finds each app's data on the host or in its Flatpak; `config.rs` is the settings file.
 
-Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic. `filament-ui` changes reach every app: build the whole workspace (`cargo build --workspace`), not just the app you are working on.
+Keep `mail-core`, `md-core` and `filament-print` free of GPUI, and `filament-ui` free of app logic. `filament-ui` changes reach every app: build the whole workspace (`cargo build --workspace`), not just the app you are working on.
 
 ## Build and run
 
@@ -32,6 +33,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 - `cargo test --workspace` — headless and fast; tests use temp dirs and loopback sockets, with no external network or keyring access.
 - `cargo test -p mail-core <filter>` — run one test.
 - `cargo test -p filament-mail html_view::bench -- --ignored --nocapture` — HTML renderer benchmark.
+- `cargo run -p filament-print --example html2pdf -- page.html out.pdf [a4|letter]` — lays out an HTML file the way the apps print it, to check pages and breaks (`pdftoppm`/`pdftotext` to inspect).
 - `cargo clippy --workspace --all-targets` passes with pre-existing warnings; don't chase unrelated ones.
 - There is no test/lint CI, only the Flatpak workflow.
 - Formatting: `filament-ui`, `md-core`, `filament-edit`, and `filament-mcp` are rustfmt-clean; keep them that way (`cargo fmt -p filament-ui -p md-core -p filament-edit -p filament-mcp`). `mail-core` and `filament-mail` are not, and `cargo fmt` would reformat much of them; there, format only code you touch.
@@ -43,6 +45,7 @@ Keep `mail-core` and `md-core` free of GPUI, and `filament-ui` free of app logic
 - Prefer `FilamentTheme` tokens and `fl_*` helpers over hardcoded styling; both light and dark themes must work. When two apps need the same widget, move it into `filament-ui` rather than copying it (the title bar's `fl_window_maximize_glyph` is an example).
 - Each app's `AppShell` paints `BrailleField` as a sibling of the app view. Nesting it inside would re-render the whole app on every animation tick — preserve this split.
 - Text editing lives in `filament-ui`'s `TextBuffer`, so improvements made for Edit's editor reach Mail's text fields too. Edit's document and Mail's message body are both a `MarkdownEditor`; Mail sends the body as `md_core::email_html`, rendered from the same analysis the editor styles, so the email looks like what was written.
+- Printing (`filament-print`): a `PrintJob` is HTML `Section`s stacked onto pages. `render_pdf` and `portal::print` block (the print dialog for as long as it is open), so run them off the UI thread; their Blitz documents are created and dropped on that thread. Pages break between lines and images, wide content shrinks to fit, and text stays text in embedded fonts. The PDF painter leaves out blurs and masks and approximates box shadows. The print dialog is the XDG portal's and isn't attached to the app's window. Edit prints `md_core::document_html` with its local images (`apps/filament-edit/src/print.rs`); Mail prints a header section and the HTML or plain-text body of each message (`app/print.rs`), loading images through the reader's own `EmailNetProvider`, so remote images follow the reader's choice.
 - Touchscreens are handled in `patches/gpui` (`platform/linux/touch.rs`; Android has its own): apps see a tap as a left click, a drag as pixel `ScrollWheelEvent`s with momentum, and a long press as a right click. Mark client-drawn title bars with `.window_control_area(WindowControlArea::Drag)` so a touch drag there moves the window on Wayland.
 
 ### Filament Mail

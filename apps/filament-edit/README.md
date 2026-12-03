@@ -18,6 +18,7 @@ A keyboard-first, syntax-preserving live Markdown editor built in Rust with GPUI
   - Middle-click paste: anything you select, with the mouse or the keyboard, becomes the primary selection, and a middle click pastes it in the editor, Find, the Command Palette, or a frontmatter field
   - `Page Up`/`Page Down` move by a screenful; `Home`/`End` stop at the edge of a wrapped row first, then at the edge of the whole line
   - Drag-and-drop `.md` files or folders onto the window (several at once)
+- **Printing and PDF**: **Print…** (`Ctrl+P`) opens the desktop's print dialog, and **Export as PDF…** (Command Palette) saves a PDF. The document is set on paper in the editor's fonts with its Markdown rendered: frontmatter is left out, and images stored with the document are included.
 - **Spell checking**: misspelled prose gets a wavy underline; code, link targets, URLs, HTML, shortcodes, frontmatter, acronyms, and identifiers are left alone. Right-click a word (or press `Ctrl+.` at the caret) for suggestions, **Add to dictionary**, or **Ignore**; `F7` / `Shift+F7` jump to the next / previous misspelling. Uses the system's Hunspell dictionaries (`/usr/share/hunspell`, `DICPATH`, or the Flatpak runtime's) for your locale; set `spell_language = "en_GB"` in `~/.config/filamentedit/config.toml` to choose another, or toggle it off from the Command Palette. Added words are kept in `~/.config/filamentedit/dictionary.txt`.
 
 ## Running
@@ -38,9 +39,9 @@ packaging/flatpak/build.sh edit --install
 
 ## Code
 
-- `crates/md-core` — UI-free Markdown syntax analyzer, outline extractor, statistics, search, smart editing transforms, spell checking, and config persistence.
+- `crates/md-core` — UI-free Markdown syntax analyzer, outline extractor, statistics, search, smart editing transforms, spell checking, config persistence, and the HTML used for email and printing.
 - `apps/filament-edit` — the desktop GPUI application and the per-line, live-rendered Markdown editor.
-- It is built on the shared `crates/filament-ui` design system (`FilamentTheme`, `fl_*` widgets, `TextBuffer`, `BrailleField`, bundled Geist fonts).
+- It is built on the shared `crates/filament-ui` design system (`FilamentTheme`, `fl_*` widgets, `TextBuffer`, `BrailleField`, bundled Geist fonts), and prints with `crates/filament-print`.
 
 ```bash
 cargo test -p md-core -p filament-edit

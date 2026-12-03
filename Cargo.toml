@@ -4,6 +4,7 @@ members = [
     "crates/filament-ui",
     "crates/mail-core",
     "crates/md-core",
+    "crates/filament-print",
     "apps/filament-mail",
     "apps/filament-mcp",
     "apps/filament-edit",
@@ -45,6 +46,7 @@ rfd = "0.17"
 filament-ui = { path = "crates/filament-ui" }
 mail-core = { path = "crates/mail-core" }
 md-core = { path = "crates/md-core" }
+filament-print = { path = "crates/filament-print" }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
