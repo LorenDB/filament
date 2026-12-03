@@ -3809,9 +3809,7 @@ impl MailApp {
         let Some(cfg) = cfg else {
             return;
         };
-        let split = |raw: &str| -> Vec<String> {
-            raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
-        };
+        let split = mail_core::drafts::split_recipients;
         let body_html = outgoing.rich_html.then(|| email_html(&outgoing.body));
         let draft = SendDraft {
             account_id: cfg.id.clone(),
@@ -4796,12 +4794,7 @@ impl MailApp {
             return;
         };
 
-        let split_addrs = |raw: &str| -> Vec<String> {
-            raw.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
+        let split_addrs = mail_core::drafts::split_recipients;
         let body_html = snapshot
             .rich_html
             .then(|| email_html(&body));
@@ -5050,22 +5043,17 @@ impl MailApp {
         let Some(db) = &mut self.db else {
             return false;
         };
-        let addrs = |list: &[String]| list.iter().map(|e| Address::from_email(e.clone())).collect();
         let draft_attachments: Vec<mail_core::ParsedAttachment> = draft
             .attachments
             .iter()
             .filter_map(|p| imap_smtp::read_attachments_from_paths(std::slice::from_ref(p)).ok())
             .flatten()
             .collect();
+        let from = Address::new(cfg.sender_name().unwrap_or(&cfg.label).to_string(), cfg.email.clone());
         let saved = db
-            .record_local_draft_with_attachments(
+            .record_local_draft_content(
                 &cfg.id,
-                Address::new(cfg.sender_name().unwrap_or(&cfg.label).to_string(), cfg.email.clone()),
-                addrs(&draft.to),
-                addrs(&draft.cc),
-                &draft.subject,
-                &draft.body_text,
-                draft_attachments,
+                mail_core::drafts::DraftContent::from_send_draft(from, draft, draft_attachments),
             )
             .is_ok();
         if saved && let Ok(threads) = db.load_threads() {

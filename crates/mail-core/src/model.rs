@@ -1333,12 +1333,7 @@ impl MailStore {
             .map(|a| Address::new(a.label.clone(), a.email.clone()))
             .unwrap_or_else(|| Address::from_email("me@local"));
 
-        let recipients: Vec<Address> = to_raw
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(Address::from_email)
-            .collect();
+        let recipients = crate::drafts::parse_address_list(to_raw);
 
         self.next_id += 1;
         let thread_id = format!("thr-{}", self.next_id);

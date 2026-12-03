@@ -873,9 +873,8 @@ impl MailDb {
         body_text: &str,
         attachments: Vec<ParsedAttachment>,
     ) -> anyhow::Result<String> {
-        let saved = self.save_local_draft(
+        self.record_local_draft_content(
             account_id,
-            None,
             crate::drafts::DraftContent {
                 from,
                 to,
@@ -887,8 +886,17 @@ impl MailDb {
                 in_reply_to: None,
                 references: Vec::new(),
             },
-        )?;
-        Ok(saved.id)
+        )
+    }
+
+    /// Records `content` as a new local draft (Bcc and threading headers included)
+    /// and returns its row id.
+    pub fn record_local_draft_content(
+        &mut self,
+        account_id: &str,
+        content: crate::drafts::DraftContent,
+    ) -> anyhow::Result<String> {
+        Ok(self.save_local_draft(account_id, None, content)?.id)
     }
 
     /// `{prefix}:{account}:{micros}-{seq}`, checked against existing rows, so

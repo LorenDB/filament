@@ -31,6 +31,25 @@ pub struct DraftContent {
     pub references: Vec<String>,
 }
 
+impl DraftContent {
+    /// A message that failed to send, as the draft it is kept as: recipients (Bcc
+    /// included), threading headers and all.
+    pub fn from_send_draft(from: Address, draft: &SendDraft, attachments: Vec<ParsedAttachment>) -> Self {
+        let list = |entries: &[String]| entries.iter().flat_map(|e| parse_address_list(e)).collect();
+        Self {
+            from,
+            to: list(&draft.to),
+            cc: list(&draft.cc),
+            bcc: list(&draft.bcc),
+            subject: draft.subject.clone(),
+            body_text: draft.body_text.clone(),
+            attachments,
+            in_reply_to: draft.in_reply_to.clone(),
+            references: draft.references.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedDraft {
     /// Row id of the new cached draft.
@@ -55,8 +74,18 @@ pub fn parse_address_list(field: &str) -> Vec<Address> {
     let mut parts = Vec::new();
     let (mut depth, mut quoted) = (0i32, false);
     let mut cur = String::new();
+    let mut escaped = false;
     for c in field.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match c {
+            '\\' if quoted => {
+                escaped = true;
+                cur.push(c);
+            }
             '"' => {
                 quoted = !quoted;
                 cur.push(c);
@@ -87,20 +116,60 @@ fn parse_one_address(entry: &str) -> Address {
         && let Some(addr) = rest.strip_suffix('>')
         && addr.contains('@')
     {
-        let name = name.trim().trim_matches('"').trim();
-        return Address::new(name, addr.trim());
+        return Address::new(unquote_name(name), addr.trim());
     }
     Address::from_email(entry)
 }
 
+/// A display name as typed (`"Doe, John"` or `John`) without its quotes and escapes.
+fn unquote_name(name: &str) -> String {
+    let name = name.trim();
+    let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
+        return name.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// One address as it goes in a recipient field or header: `Name <addr>`, with the name
+/// quoted when it holds characters that would split or end the address, or the bare
+/// address. [`parse_address_list`] reads it back.
+pub fn format_recipient(address: &Address) -> String {
+    match address.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) if name.contains([',', ';', '"', '<', '>', '(', ')', '[', ']', ':', '@', '\\']) => {
+            format!(
+                "\"{}\" <{}>",
+                name.replace('\\', "\\\\").replace('"', "\\\""),
+                address.email
+            )
+        }
+        Some(name) => format!("{name} <{}>", address.email),
+        None => address.email.clone(),
+    }
+}
+
 /// The composer text for a list of addresses; the inverse of [`parse_address_list`].
 pub fn format_address_list(list: &[Address]) -> String {
-    list.iter().map(Address::display_full).collect::<Vec<_>>().join(", ")
+    list.iter().map(format_recipient).collect::<Vec<_>>().join(", ")
+}
+
+/// The entries of a recipient field (commas or semicolons outside quotes), each as
+/// `Name <addr>` or a bare address, ready for [`SendDraft`] and SMTP. Entries that are
+/// not addresses are kept as typed, so validation can report them.
+pub fn split_recipients(field: &str) -> Vec<String> {
+    parse_address_list(field).iter().map(format_recipient).collect()
 }
 
 impl DraftContent {
     fn recipients(list: &[Address]) -> Vec<String> {
-        list.iter().map(Address::display_full).collect()
+        list.iter().map(format_recipient).collect()
     }
 
     /// The draft as an outgoing message for the server's Drafts folder. Recipients
@@ -503,6 +572,74 @@ mod tests {
         assert_eq!(list[0], Address::new("Doe, Jo", "jo@x.org"));
         assert_eq!(list[1], Address::from_email("b@y.org"));
         assert_eq!(list[2], Address::from_email("half-typed"));
+    }
+
+    #[test]
+    fn recipients_with_commas_in_names_validate_and_round_trip() {
+        let field = "\"Doe, John\" <j@x.com>, a@b.c; c@d.e";
+        assert!(imap_smtp::invalid_recipients(field).is_empty());
+        let parts = split_recipients(field);
+        assert_eq!(parts, vec!["\"Doe, John\" <j@x.com>", "a@b.c", "c@d.e"]);
+        // What SMTP gets keeps the name, quoted.
+        let mb: lettre::message::Mailbox = parts[0].parse().unwrap();
+        assert_eq!(mb.name.as_deref(), Some("Doe, John"));
+        assert_eq!(mb.email.to_string(), "j@x.com");
+        assert_eq!(mb.to_string(), "\"Doe, John\" <j@x.com>");
+        // Names with quotes, and plain names, survive format/parse.
+        let list = vec![
+            Address::new("Doe, \"JJ\" John", "j@x.com"),
+            Address::new("Sam Q. Public", "s@x.com"),
+            Address::from_email("a@b.c"),
+        ];
+        assert_eq!(parse_address_list(&format_address_list(&list)), list);
+        assert!(format_address_list(&list).contains("Sam Q. Public <s@x.com>"));
+        let _: lettre::message::Mailbox = format_recipient(&list[0]).parse().unwrap();
+        let _: lettre::message::Mailbox = format_recipient(&list[1]).parse().unwrap();
+    }
+
+    #[test]
+    fn invalid_recipients_still_rejects_garbage() {
+        assert_eq!(
+            imap_smtp::invalid_recipients("\"Doe, John\" <j@x.com>, nope; Sam <sam@x.com>, also nope"),
+            vec!["nope".to_string(), "also nope".to_string()]
+        );
+        assert_eq!(imap_smtp::invalid_recipients("\"Doe, John\" <j@x.com"), vec!["\"Doe, John\" <j@x.com"]);
+        assert!(imap_smtp::invalid_recipients(" , ; ").is_empty());
+    }
+
+    #[test]
+    fn a_failed_send_kept_as_a_draft_keeps_bcc_and_threading() {
+        let (mut db, dir) = db();
+        let sent = SendDraft {
+            account_id: "acc".into(),
+            to: vec!["\"Doe, John\" <j@x.com>".into()],
+            cc: vec!["c@x.com".into()],
+            bcc: vec!["\"Hid, Den\" <hidden@x.com>".into()],
+            subject: "Re: Plans".into(),
+            body_text: "hello".into(),
+            body_html: None,
+            attachments: Vec::new(),
+            in_reply_to: Some("<parent@x.com>".into()),
+            references: vec!["<root@x.com>".into(), "<parent@x.com>".into()],
+        };
+        let from = Address::new("Me", "me@example.com");
+        let id = db
+            .record_local_draft_content("acc", DraftContent::from_send_draft(from, &sent, Vec::new()))
+            .unwrap();
+        let threads = db.load_threads().unwrap();
+        let msg = threads
+            .iter()
+            .flat_map(|t| &t.messages)
+            .find(|m| m.id == id)
+            .expect("draft cached");
+        assert_eq!(msg.to, vec![Address::new("Doe, John", "j@x.com")]);
+        assert_eq!(msg.cc, vec![Address::from_email("c@x.com")]);
+        assert_eq!(msg.in_reply_to.as_deref(), Some("parent@x.com")); // stored without brackets
+        assert_eq!(msg.references, vec!["root@x.com".to_string(), "parent@x.com".to_string()]);
+        let text = db.draft_text(&id).unwrap().unwrap();
+        assert_eq!(text.bcc, vec![Address::new("Hid, Den", "hidden@x.com")]);
+        assert_eq!(text.body, "hello");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

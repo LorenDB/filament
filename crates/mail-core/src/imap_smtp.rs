@@ -1713,14 +1713,12 @@ pub fn generate_message_id(sender_email: &str) -> String {
 
 /// The From mailbox: `Name <addr>` when the account has a display name,
 /// otherwise the bare address.
-/// The entries of a comma-separated recipient field that sending would reject,
-/// trimmed, in the order typed.
+/// The entries of a recipient field (separated by commas or semicolons outside quotes)
+/// that sending would reject, in the order typed.
 pub fn invalid_recipients(field: &str) -> Vec<String> {
-    field
-        .split(',')
-        .map(str::trim)
-        .filter(|addr| !addr.is_empty() && addr.parse::<Mailbox>().is_err())
-        .map(str::to_string)
+    crate::drafts::split_recipients(field)
+        .into_iter()
+        .filter(|addr| addr.parse::<Mailbox>().is_err())
         .collect()
 }
 
