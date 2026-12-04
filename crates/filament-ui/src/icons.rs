@@ -50,8 +50,12 @@ pub enum Icon {
 pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut gpui::Window) {
     let size = f32::from(bounds.size.width.min(bounds.size.height));
     let s = size / 16.0;
-    let x0 = bounds.origin.x + (bounds.size.width - px(size)) * 0.5;
-    let y0 = bounds.origin.y + (bounds.size.height - px(size)) * 0.5;
+    // Start the drawing on a whole device pixel: at text sizes like 125% the
+    // layout puts icons between pixels, which blurs their 1px strokes.
+    let scale = window.scale_factor();
+    let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+    let x0 = snap(bounds.origin.x + (bounds.size.width - px(size)) * 0.5);
+    let y0 = snap(bounds.origin.y + (bounds.size.height - px(size)) * 0.5);
     let pt = |x: f32, y: f32| point(x0 + px(x * s), y0 + px(y * s));
     let stroke_w: Pixels = px((1.35 * s).max(1.0));
 

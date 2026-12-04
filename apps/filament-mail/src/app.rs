@@ -15,6 +15,7 @@ mod ime;
 mod keyboard;
 mod links;
 mod mobile;
+mod motion;
 mod moving;
 mod notices;
 mod offline;
@@ -1478,6 +1479,7 @@ impl MailApp {
         let theme_mode = theme_pref.resolve(system_appearance);
         let zoom_percent = clamp_zoom_percent(config.zoom);
         let braille_mode = BrailleMode::from_config_str(&config.braille_mode);
+        motion::apply_motion_setting(&config.motion, cx);
         // No conversation is open at launch, so the empty-state field runs.
         let initial_field_active = true;
 
@@ -6061,7 +6063,6 @@ impl MailApp {
                 .bg(theme.surf2)
                 .border_1()
                 .border_color(theme.line2)
-                .shadow_md()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -7020,8 +7021,12 @@ impl MailApp {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let cx_pt = bounds.origin.x + bounds.size.width * 0.5;
-                        let cy_pt = bounds.origin.y + bounds.size.height * 0.5;
+                        // Centred on a whole device pixel, the 1px strokes run
+                        // through pixel centres and stay sharp at any text size.
+                        let scale = window.scale_factor();
+                        let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+                        let cx_pt = snap(bounds.origin.x + bounds.size.width * 0.5);
+                        let cy_pt = snap(bounds.origin.y + bounds.size.height * 0.5);
                         let r = px(4.5);
                         let stroke_col = if bounds.contains(&window.mouse_position()) {
                             close_hover_fg
@@ -7220,8 +7225,15 @@ impl MailApp {
         }
 
         if is_csd {
-            right_cluster =
-                right_cluster.child(self.render_window_controls(theme, is_maximized, None, cx));
+            // A dialog's layer draws these over its scrim; hidden here, they don't
+            // show a second time beneath it.
+            right_cluster = right_cluster.child(
+                div()
+                    .h_full()
+                    .flex()
+                    .when(self.dialog_open(), |d| d.invisible())
+                    .child(self.render_window_controls(theme, is_maximized, None, cx)),
+            );
         }
 
         // Without room for the rail beside the list, this button opens it as a drawer.
@@ -7617,11 +7629,13 @@ impl MailApp {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(if phone_width.is_some() {
-                        MOBILE_TOP_BAR_HEIGHT
+                    // As tall as the bar beneath (which scales with text size), so
+                    // these buttons sit exactly over its own and don't show twice.
+                    .h(if phone_width.is_some() {
+                        px(MOBILE_TOP_BAR_HEIGHT)
                     } else {
-                        TITLEBAR_HEIGHT
-                    }))
+                        theme.sp(TITLEBAR_HEIGHT)
+                    })
                     .flex()
                     .flex_row()
                     .justify_end()
@@ -7978,21 +7992,21 @@ impl MailApp {
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
+                                    // Two 13px lines fit the row at the spec's leading.
+                                    .line_height(theme.text_leading(filament_ui::TextStep::Value))
                                     .child(
                                         div()
                                             .text_color(if active { theme.ink } else { theme.mute })
                                             .text_size(theme.sz(13.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .truncate()
                                             .child(acc.label.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_color(theme.mute)
                                             .text_size(theme.sz(11.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .truncate()
                                             .child(acc.email.clone()),
                                     ),
                             ),
@@ -11449,6 +11463,11 @@ impl MailApp {
                         "Braille dot field",
                         "Empty-state background dithering mode.",
                         braille_btns.into_any_element(),
+                    ))
+                    .child(setting_row(
+                        "Motion",
+                        "Reduced stills the dot field and skips transitions. System follows your desktop.",
+                        self.render_motion_setting(theme, cx),
                     ))
                     .child(setting_row(
                         "Message list density",

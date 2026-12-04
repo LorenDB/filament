@@ -1,4 +1,4 @@
-use gpui::{Hsla, Pixels, Rgba, WindowAppearance, px, rgb, rgba};
+use gpui::{FontWeight, Hsla, Pixels, Rgba, WindowAppearance, px, rgb, rgba};
 
 pub const SPACE_4: f32 = 4.0;
 pub const SPACE_8: f32 = 8.0;
@@ -24,6 +24,91 @@ pub const ZOOM_STEP_PERCENT: u16 = 10;
 
 pub const FONT_SANS: &str = "Geist";
 pub const FONT_MONO: &str = "Geist Mono";
+
+/// The smallest text in the system, in px at 100% text size: the spec's
+/// `fl-value`. [`FilamentTheme::sz`] never sets text smaller than this times the
+/// text-size setting.
+pub const TEXT_MIN: f32 = 13.0;
+/// [`TextStep::Display`] in a phone layout (the spec's clamp below 600px wide).
+pub const DISPLAY_PHONE: f32 = 32.0;
+
+/// The design system's type styles (`fl-display` … `fl-glyph`). Four sizes do
+/// almost all the work (display, title, body and value), with `ui` for the
+/// labels of controls. Size text with [`FilamentTheme::text`], which follows the
+/// text-size setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextStep {
+    /// 48px semibold page titles, one per view ([`DISPLAY_PHONE`] on phones).
+    Display,
+    /// 28px semibold section headings.
+    Title,
+    /// 16px paragraphs and text fields.
+    Body,
+    /// 14px medium labels of buttons, tabs, list items and panel headings.
+    Ui,
+    /// 13px Geist Mono values: keys, timestamps, paths, counts. The smallest size.
+    Value,
+    /// 16px Braille text (spinners, progress bars, sparklines).
+    Glyph,
+}
+
+impl TextStep {
+    pub const ALL: [Self; 6] = [
+        Self::Display,
+        Self::Title,
+        Self::Body,
+        Self::Ui,
+        Self::Value,
+        Self::Glyph,
+    ];
+
+    /// The spec's name for the style.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Display => "fl-display",
+            Self::Title => "fl-title",
+            Self::Body => "fl-body",
+            Self::Ui => "fl-ui",
+            Self::Value => "fl-value",
+            Self::Glyph => "fl-glyph",
+        }
+    }
+
+    /// Font size in px at 100% text size.
+    pub fn size(self) -> f32 {
+        match self {
+            Self::Display => 48.0,
+            Self::Title => 28.0,
+            Self::Body | Self::Glyph => 16.0,
+            Self::Ui => 14.0,
+            Self::Value => TEXT_MIN,
+        }
+    }
+
+    /// Line height as a multiple of the size.
+    pub fn leading(self) -> f32 {
+        match self {
+            Self::Display => 1.05,
+            Self::Title => 1.1,
+            Self::Body => 1.55,
+            Self::Ui | Self::Value => 1.4,
+            Self::Glyph => 1.0,
+        }
+    }
+
+    pub fn weight(self) -> FontWeight {
+        match self {
+            Self::Display | Self::Title => FontWeight::SEMIBOLD,
+            Self::Ui => FontWeight::MEDIUM,
+            Self::Body | Self::Value | Self::Glyph => FontWeight::NORMAL,
+        }
+    }
+
+    /// Whether the style is set in [`FONT_MONO`].
+    pub fn mono(self) -> bool {
+        self == Self::Value
+    }
+}
 
 pub fn clamp_zoom_percent(zoom: u16) -> u16 {
     if zoom == 0 {
@@ -186,9 +271,24 @@ impl FilamentTheme {
         px((size * self.scale).round())
     }
 
-    /// Scaled length for font sizes and line heights.
+    /// Scaled font size or line height, never under [`TEXT_MIN`] before scaling:
+    /// at 100% text size and above, no text is smaller than 13px. The floor
+    /// scales with the text-size setting like every other size, the way a
+    /// browser's zoom scales the spec's CSS pixels, so a person who chooses 80%
+    /// gets 13 × 0.8 = 10.4px. Use [`FilamentTheme::sf`] or [`FilamentTheme::sp`]
+    /// for anything that is not text.
     pub fn sz(&self, size: f32) -> Pixels {
-        px(size * self.scale)
+        px(size.max(TEXT_MIN) * self.scale)
+    }
+
+    /// The scaled font size of a type style.
+    pub fn text(&self, step: TextStep) -> Pixels {
+        self.sz(step.size())
+    }
+
+    /// The scaled line height of a type style.
+    pub fn text_leading(&self, step: TextStep) -> Pixels {
+        self.sz(step.size() * step.leading())
     }
 
     pub fn account_color(&self, index: usize) -> Hsla {
@@ -430,6 +530,80 @@ mod tests {
         );
         // Off unless asked for, so other apps keep their sizes.
         assert!(!FilamentTheme::from_mode(ThemeMode::Light).touch);
+    }
+
+    #[test]
+    fn type_steps_match_the_spec_at_100_percent() {
+        let theme = FilamentTheme::dark();
+        let (semibold, medium, normal) =
+            (FontWeight::SEMIBOLD, FontWeight::MEDIUM, FontWeight::NORMAL);
+        // tokens.css: `--text-fl-*`.
+        let spec = [
+            (TextStep::Display, "fl-display", 48.0, 1.05, semibold),
+            (TextStep::Title, "fl-title", 28.0, 1.1, semibold),
+            (TextStep::Body, "fl-body", 16.0, 1.55, normal),
+            (TextStep::Ui, "fl-ui", 14.0, 1.4, medium),
+            (TextStep::Value, "fl-value", 13.0, 1.4, normal),
+            (TextStep::Glyph, "fl-glyph", 16.0, 1.0, normal),
+        ];
+        assert_eq!(spec.len(), TextStep::ALL.len());
+        for (step, name, size, leading, weight) in spec {
+            assert_eq!(step.name(), name);
+            assert_eq!(theme.text(step), px(size), "{name}");
+            assert_eq!(theme.text_leading(step), px(size * leading), "{name}");
+            assert_eq!(step.weight(), weight, "{name}");
+            assert_eq!(step.mono(), step == TextStep::Value, "{name}");
+        }
+        // The value style is the smallest, and it is the floor.
+        let smallest = TextStep::ALL
+            .map(TextStep::size)
+            .into_iter()
+            .fold(f32::MAX, f32::min);
+        assert_eq!(smallest, TEXT_MIN);
+    }
+
+    #[test]
+    fn type_steps_follow_the_text_size_setting() {
+        for percent in [
+            MIN_ZOOM_PERCENT,
+            90,
+            DEFAULT_ZOOM_PERCENT,
+            125,
+            MAX_ZOOM_PERCENT,
+        ] {
+            let scale = f32::from(percent) / 100.0;
+            let theme = FilamentTheme::light().with_scale(scale);
+            for step in TextStep::ALL {
+                assert_eq!(
+                    theme.text(step),
+                    px(step.size() * scale),
+                    "{step:?} at {percent}%"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_text_is_set_under_the_floor() {
+        // At 100% and above nothing is under 13px, whatever size a caller asks for.
+        for scale in [1.0, 1.1, 1.25, 1.5] {
+            let theme = FilamentTheme::dark().with_scale(scale);
+            for asked in [0.0, 9.0, 10.5, 11.0, 11.5, 12.0, 12.5] {
+                assert!(theme.sz(asked) >= px(TEXT_MIN), "{asked} at {scale}");
+                assert_eq!(theme.sz(asked), px(TEXT_MIN * scale), "{asked} at {scale}");
+            }
+            // Sizes above the floor scale as they always did.
+            assert_eq!(theme.sz(14.0), px(14.0 * scale));
+            assert_eq!(theme.sz(20.0), px(20.0 * scale));
+        }
+        // Text the person shrinks (80%) shrinks with everything else: the floor
+        // is the spec's 13px, which scale like a browser's CSS pixels.
+        let small = FilamentTheme::dark().with_scale(0.8);
+        assert_eq!(small.sz(11.0), px(TEXT_MIN * 0.8));
+        assert_eq!(small.sz(16.0), px(16.0 * 0.8));
+        // Lengths that are not text are not floored.
+        assert_eq!(FilamentTheme::dark().sf(7.0), 7.0);
+        assert_eq!(FilamentTheme::dark().sp(9.0), px(9.0));
     }
 
     #[test]

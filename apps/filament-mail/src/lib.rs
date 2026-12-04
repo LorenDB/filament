@@ -53,6 +53,7 @@ pub fn run_desktop(demo_mode: bool, launch: Launch) {
     };
     Application::new().run(move |cx: &mut App| {
         let _ = filament_ui::register_bundled_fonts(cx);
+        filament_ui::watch_desktop_motion(cx);
         let app = cx.new(|cx| MailApp::new(cx, demo_mode));
         let settings = app.read(cx).background_settings();
         if let Some(url) = launch.compose {

@@ -60,7 +60,7 @@ impl MailApp {
                     .child(
                         div()
                             .text_color(theme.mute)
-                            .text_size(px(11.0))
+                            .text_size(theme.text(filament_ui::TextStep::Value))
                             .font_weight(FontWeight::MEDIUM)
                             .child("FOLDERS"),
                     ),

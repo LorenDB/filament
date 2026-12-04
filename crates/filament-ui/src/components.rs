@@ -1,7 +1,7 @@
 use crate::control::FlControl;
 use crate::icons::{ICON_SIZE, Icon, fl_icon, paint_icon};
 use crate::tokens::{
-    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16,
+    BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16, TextStep,
 };
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, HitboxBehavior, Hsla, PathBuilder, Pixels,
@@ -109,7 +109,7 @@ pub fn fl_kbd(key: impl Into<SharedString>, theme: &FilamentTheme) -> Div {
         .border_1()
         .border_color(theme.line)
         .text_color(theme.mute)
-        .text_size(theme.sz(12.0))
+        .text_size(theme.text(TextStep::Value))
         .line_height(theme.sz(14.0))
         .child(key.into())
 }
@@ -124,7 +124,7 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
         .px(px(SPACE_8))
         .bg(theme.surf2)
         .text_color(theme.mute)
-        .text_size(theme.sz(12.0))
+        .text_size(theme.text(TextStep::Value))
         .whitespace_nowrap();
 
     if live {
@@ -135,15 +135,17 @@ pub fn fl_chip(label: impl Into<SharedString>, live: bool, theme: &FilamentTheme
 }
 
 pub fn fl_status_square(kind: StatusKind, theme: &FilamentTheme) -> Div {
+    // A mark keeps its size when the text beside it runs out of room.
+    let mark = div().flex_shrink_0();
     match kind {
-        StatusKind::Idle => div()
+        StatusKind::Idle => mark
             .w(px(MARK))
             .h(px(MARK))
             .border_1()
             .border_color(theme.line2),
-        StatusKind::Active => div().w(px(MARK)).h(px(MARK)).bg(theme.ink),
-        StatusKind::Warning => div().w(px(MARK)).h(px(MARK)).bg(theme.warn),
-        StatusKind::Error => div().w(px(MARK)).h(px(MARK)).bg(theme.danger),
+        StatusKind::Active => mark.w(px(MARK)).h(px(MARK)).bg(theme.ink),
+        StatusKind::Warning => mark.w(px(MARK)).h(px(MARK)).bg(theme.warn),
+        StatusKind::Error => mark.w(px(MARK)).h(px(MARK)).bg(theme.danger),
     }
 }
 
@@ -160,7 +162,14 @@ pub fn fl_spinner(frame: usize, line_height: f32, theme: &FilamentTheme) -> Div 
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _| {
+                move |bounds, _, window, cx| {
+                    // Under reduced motion it holds its first frame; the label
+                    // beside it still says what is running.
+                    let frame = if crate::motion::reduced_motion(cx) {
+                        0
+                    } else {
+                        frame
+                    };
                     crate::braille::paint_spinner(bounds, frame, color, window)
                 },
             )
@@ -253,10 +262,11 @@ impl Render for FlTooltip {
             .py(px(SPACE_4))
             .bg(self.theme.surf)
             .border_1()
-            .border_color(self.theme.line)
+            // An overlay: no shadow, a `line2` edge sets it off what it covers.
+            .border_color(self.theme.line2)
             .text_color(self.theme.ink)
-            .text_size(self.theme.sz(12.0))
-            .line_height(self.theme.sz(16.0))
+            .text_size(self.theme.text(TextStep::Value))
+            .line_height(self.theme.sz(17.0))
             // Short labels stay on one line; a long message wraps instead of
             // running off the window.
             .child(div().max_w(px(TOOLTIP_MAX_W)).child(self.label.clone()));
@@ -536,8 +546,8 @@ pub fn fl_button_with_leading(
                 .border_1()
                 .border_color(hint_border)
                 .text_color(hint_fg)
-                .text_size(theme.sz(11.0))
-                .line_height(theme.sz(13.0))
+                .text_size(theme.text(TextStep::Value))
+                .line_height(theme.sz(15.0))
                 .child(hint),
         );
     }

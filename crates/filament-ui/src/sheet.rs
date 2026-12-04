@@ -67,9 +67,9 @@ pub fn fl_bottom_sheet(
         .flex()
         .flex_col()
         .bg(theme.surf)
+        // No shadow: a `line2` edge on `surf` over the scrim lifts the sheet.
         .border_t_1()
-        .border_color(theme.line)
-        .shadow_lg()
+        .border_color(theme.line2)
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .child(handle)

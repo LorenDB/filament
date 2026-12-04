@@ -591,8 +591,9 @@ impl MailApp {
         if self.mobile_layout {
             // A phone's menus rise from the bottom edge, full width, under the thumb.
             // The address fits on two lines of the sheet until it is tapped.
-            let chars =
-                ((self.reader_width - 40.0) / f32::from(theme.sz(7.3))).max(16.0) as usize * 2;
+            // A Geist Mono character is 0.61em wide, at the header's text size.
+            let char_w = f32::from(theme.sz(12.0)) * 0.61;
+            let chars = ((self.reader_width - 40.0) / char_w).max(16.0) as usize * 2;
             let header = self.render_menu_link_header(menu, chars, 20.0, theme, cx);
             let app = cx.entity().downgrade();
             let sheet = fl_bottom_sheet(

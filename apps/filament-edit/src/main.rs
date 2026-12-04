@@ -34,6 +34,7 @@ fn main() {
 
     Application::new().run(move |cx: &mut App| {
         let _ = filament_ui::register_bundled_fonts(cx);
+        filament_ui::watch_desktop_motion(cx);
         let Launch { demo, paths, .. } = launch;
         let app = cx.new(|cx| EditApp::new(paths, demo, cx));
         let window_bounds = app.read(cx).saved_window_bounds(cx);

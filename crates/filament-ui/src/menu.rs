@@ -1,4 +1,4 @@
-//! Filament `Menu`: a `surf` panel with a `line` edge holding 36px action rows (44px
+//! Filament `Menu`: a `surf` panel with a `line2` edge holding 36px action rows (44px
 //! for touch, with [`fl_menu_with_row_height`] or a touch theme).
 //!
 //! The highlighted row (pointer or keyboard) gets `surf2` plus a 1px `ink` inset, per the
@@ -10,7 +10,7 @@
 //! feeds keyboard input through [`menu_step`] / [`menu_first_selectable`] /
 //! [`menu_last_selectable`], and reacts to the `on_select` / `on_highlight` callbacks.
 
-use crate::tokens::{CONTROL_MD, FilamentTheme, SPACE_4, SPACE_8, SPACE_12, SPACE_16};
+use crate::tokens::{CONTROL_MD, FilamentTheme, SPACE_4, SPACE_8, SPACE_12, SPACE_16, TextStep};
 use gpui::{App, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
 use std::rc::Rc;
 
@@ -154,7 +154,8 @@ pub fn fl_menu_with_row_height(
         .gap(px(1.0))
         .bg(theme.surf)
         .border_1()
-        .border_color(theme.line)
+        // Overlays have no shadow: a `line2` edge sets the menu off what it covers.
+        .border_color(theme.line2)
         .occlude()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
 
@@ -216,7 +217,7 @@ pub fn fl_menu_with_row_height(
                     .border_1()
                     .border_color(theme.line)
                     .text_color(theme.mute)
-                    .text_size(theme.sz(12.0))
+                    .text_size(theme.text(TextStep::Value))
                     .line_height(theme.sz(14.0))
                     .child(kbd.clone()),
             );

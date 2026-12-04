@@ -4505,7 +4505,10 @@ impl EditApp {
                     .font_family(FONT_MONO)
                     .text_size(theme.sz(11.0))
                     .text_color(theme.mute)
-                    .whitespace_nowrap()
+                    // At 13px the counts outgrow a narrow window; they end in an
+                    // ellipsis rather than spill past its edge.
+                    .min_w_0()
+                    .truncate()
                     .child(right_text),
             )
             .into_any_element()

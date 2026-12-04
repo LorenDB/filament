@@ -194,6 +194,17 @@ impl BrailleMode {
             Self::Off => "Off",
         }
     }
+
+    /// The mode a field set to `self` runs in: under reduced motion
+    /// ([`crate::reduced_motion`]) an animated field holds a still frame, as a
+    /// Static one does.
+    pub fn under_reduced_motion(self, reduced: bool) -> Self {
+        if reduced && self == Self::Animated {
+            Self::Static
+        } else {
+            self
+        }
+    }
 }
 
 /// Seconds between the rings the Ripple pattern starts on its own.
@@ -1751,7 +1762,12 @@ pub struct BrailleField {
     pub theme_mode: ThemeMode,
     pub pattern: BraillePattern,
     pub mask: BrailleMask,
+    /// The mode the field runs in: the one the app chose, held still under
+    /// reduced motion ([`BrailleMode::under_reduced_motion`]).
     pub mode: BrailleMode,
+    /// The mode the app chose with [`BrailleField::set_mode`].
+    chosen_mode: BrailleMode,
+    reduced_motion: bool,
     pub active: bool,
     pub density: f32,
     pub speed: f32,
@@ -1788,6 +1804,8 @@ impl BrailleField {
             pattern,
             mask,
             mode: BrailleMode::Animated,
+            chosen_mode: BrailleMode::Animated,
+            reduced_motion: false,
             active: false,
             density: 0.5,
             speed: 1.0,
@@ -1826,8 +1844,22 @@ impl BrailleField {
     }
 
     /// Static and Off stop the animation timer immediately; switching back to Animated
-    /// restarts it on the next render. Returns `true` when the mode changed.
+    /// restarts it on the next render (still, under reduced motion). Returns `true`
+    /// when the mode the field runs in changed.
     pub fn set_mode(&mut self, mode: BrailleMode) -> bool {
+        self.chosen_mode = mode;
+        self.run_mode(mode.under_reduced_motion(self.reduced_motion))
+    }
+
+    /// Holds an animated field still while motion is reduced, and lets it move
+    /// again after. The field follows [`crate::reduced_motion`] on its own when it
+    /// renders. Returns `true` when the mode the field runs in changed.
+    pub fn set_reduced_motion(&mut self, reduced: bool) -> bool {
+        self.reduced_motion = reduced;
+        self.run_mode(self.chosen_mode.under_reduced_motion(reduced))
+    }
+
+    fn run_mode(&mut self, mode: BrailleMode) -> bool {
         if self.mode == mode {
             return false;
         }
@@ -2174,6 +2206,8 @@ fn listen_for_pointer(
 
 impl Render for BrailleField {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A change of the motion preference redraws every window.
+        self.set_reduced_motion(crate::motion::reduced_motion(cx));
         if self.mode == BrailleMode::Off {
             self.stop_ticking();
             return div().id("braille-field-off").into_any_element();
@@ -2907,6 +2941,17 @@ mod tests {
             let over = over_unlit(a);
             let composite = over + ALPHA_UNLIT * (1.0 - over);
             assert!((composite - a).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn reduced_motion_holds_an_animated_field_still() {
+        use BrailleMode::*;
+        assert_eq!(Animated.under_reduced_motion(true), Static);
+        assert_eq!(Animated.under_reduced_motion(false), Animated);
+        for mode in [Static, Off] {
+            assert_eq!(mode.under_reduced_motion(true), mode);
+            assert_eq!(mode.under_reduced_motion(false), mode);
         }
     }
 

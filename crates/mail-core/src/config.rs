@@ -175,6 +175,10 @@ pub struct AppConfig {
     /// 24-hour or 12-hour times, or the system's choice.
     #[serde(default)]
     pub clock: crate::when::ClockSetting,
+    /// Animation: `system` follows the desktop's reduced-motion setting,
+    /// `reduced` always holds things still, `full` always animates.
+    #[serde(default = "default_motion")]
+    pub motion: String,
     #[serde(default = "default_true")]
     pub prefer_html: bool,
     #[serde(default = "default_true")]
@@ -247,6 +251,10 @@ fn default_braille_mode() -> String {
     "animated".to_string()
 }
 
+fn default_motion() -> String {
+    "system".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -275,6 +283,7 @@ impl Default for AppConfig {
             braille_mode: default_braille_mode(),
             compact_list: false,
             clock: crate::when::ClockSetting::System,
+            motion: default_motion(),
             prefer_html: true,
             html_paper_bg: true,
             block_remote_images: true,
@@ -573,6 +582,15 @@ mod tests {
         assert!(old.single_key_shortcuts);
         assert!(old.shortcuts.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn motion_follows_the_system_unless_set() {
+        let old: AppConfig = toml::from_str("theme = \"light\"\n").unwrap();
+        assert_eq!(old.motion, "system");
+        assert_eq!(AppConfig::default().motion, "system");
+        let reduced: AppConfig = toml::from_str("motion = \"reduced\"\n").unwrap();
+        assert_eq!(reduced.motion, "reduced");
     }
 
     #[test]

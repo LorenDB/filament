@@ -1472,7 +1472,7 @@ impl TextBuffer {
         theme: &FilamentTheme,
         scroll: Option<ScrollHandle>,
     ) -> Stateful<Div> {
-        let font_size = theme.sf(font_size);
+        let font_size = f32::from(theme.sz(font_size));
         let line_height = theme.sf(line_height);
         let start = if masked { 0 } else { start };
         self.display_masked.set(masked);

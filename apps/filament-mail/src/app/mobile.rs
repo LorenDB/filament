@@ -122,6 +122,11 @@ impl UiTransition {
         self.duration = Duration::ZERO;
     }
 
+    /// Ends the transition where it was going.
+    pub fn finish(&mut self) {
+        self.jump_to(self.target);
+    }
+
     pub fn animate_to(&mut self, target: f32, duration: Duration) {
         self.animate_to_at(target, duration, Instant::now());
     }
@@ -279,6 +284,17 @@ impl MailApp {
     }
 
     pub(super) fn ensure_ui_anim_loop(&mut self, cx: &mut Context<Self>) {
+        if filament_ui::reduced_motion(cx) {
+            // Reduced motion: every transition jumps to its end, and a row swiped
+            // away runs its action at once.
+            self.mobile_drawer_anim.finish();
+            self.pull_refresh_anim.finish();
+            self.mobile_reader_anim.finish();
+            self.swipe.anim.finish();
+            self.step_swipe_anim(Instant::now(), cx);
+            cx.notify();
+            return;
+        }
         if self.ui_anim_running {
             return;
         }
@@ -755,9 +771,10 @@ impl MailApp {
                                 col.child(
                                     div()
                                         .text_color(theme.mute)
-                                        .text_size(px(11.0))
+                                        .text_size(theme.text(filament_ui::TextStep::Value))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .child(acc),
                                 )
                             }),
@@ -1217,7 +1234,7 @@ impl MailApp {
                     .pt(px(14.0))
                     .pb(px(6.0))
                     .text_color(theme.mute)
-                    .text_size(px(11.0))
+                    .text_size(theme.text(filament_ui::TextStep::Value))
                     .font_weight(FontWeight::MEDIUM)
                     .child("MAILBOXES"),
             )
@@ -1234,7 +1251,7 @@ impl MailApp {
                     .child(
                         div()
                             .text_color(theme.mute)
-                            .text_size(px(11.0))
+                            .text_size(theme.text(filament_ui::TextStep::Value))
                             .font_weight(FontWeight::MEDIUM)
                             .child(if self.demo_mode {
                                 "ACCOUNTS (SAMPLE)"

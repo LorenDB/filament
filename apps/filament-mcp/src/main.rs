@@ -116,6 +116,7 @@ fn serve(args: &[String]) -> anyhow::Result<()> {
 fn open_window() {
     Application::new().run(|cx: &mut App| {
         let _ = filament_ui::register_bundled_fonts(cx);
+        filament_ui::watch_desktop_motion(cx);
         let app = cx.new(McpApp::new);
         let bounds = Bounds::centered(
             None,

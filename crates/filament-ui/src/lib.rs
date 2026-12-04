@@ -6,6 +6,7 @@ pub mod icons;
 pub mod input;
 pub mod markdown_editor;
 pub mod menu;
+pub mod motion;
 pub mod scrollbar;
 pub mod selectable;
 pub mod sheet;
@@ -36,6 +37,7 @@ pub use menu::{
     MENU_MIN_WIDTH, MENU_TOUCH_ROW_HEIGHT, MenuItem, fl_menu, fl_menu_with_row_height,
     menu_first_selectable, menu_last_selectable, menu_step,
 };
+pub use motion::{MotionPreference, reduced_motion, set_motion_preference, watch_desktop_motion};
 pub use scrollbar::{
     SCROLLBAR_SIZE, clamped_scroll_offset, fl_scrollbar, fl_yscroll, fl_yscroll_max,
     fl_yscroll_overlay, scrollbar_geoms, sticky_header_translate, thumb_metrics,
@@ -43,8 +45,9 @@ pub use scrollbar::{
 pub use selectable::{SelectableEvent, SelectableText};
 pub use sheet::{SHEET_HANDLE_STRIP, fl_bottom_sheet, sheet_pulled_down};
 pub use tokens::{
-    DEFAULT_ZOOM_PERCENT, FONT_MONO, FONT_SANS, FilamentTheme, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
-    TOUCH_TARGET, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, clamp_zoom_percent, touch_target,
+    DEFAULT_ZOOM_PERCENT, DISPLAY_PHONE, FONT_MONO, FONT_SANS, FilamentTheme, MAX_ZOOM_PERCENT,
+    MIN_ZOOM_PERCENT, TEXT_MIN, TOUCH_TARGET, TextStep, ThemeMode, ThemePreference,
+    ZOOM_STEP_PERCENT, clamp_zoom_percent, touch_target,
 };
 pub use window::{
     RESIZE_INSET, app_frame_bounds, csd_edge_insets, fl_window_controls, fl_window_resize_frame,

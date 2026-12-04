@@ -3,8 +3,8 @@
 //! the editor styles the text in place as it is typed.
 
 use crate::{
-    FONT_MONO, FONT_SANS, FilamentTheme, InputKeyOutcome, SelectUnit, TextBuffer, canonical_key,
-    caret_bounds,
+    FONT_MONO, FONT_SANS, FilamentTheme, InputKeyOutcome, SelectUnit, TextBuffer, TextStep,
+    canonical_key, caret_bounds,
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, CursorStyle, Display, Element, ElementId, Font,
@@ -1642,14 +1642,14 @@ impl MarkdownEditor {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(theme.sz(12.0))
+                                    .text_size(theme.text(TextStep::Value))
                                     .text_color(theme.mute)
                                     .child(summary),
                             )
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(theme.sz(11.0))
+                                    .text_size(theme.text(TextStep::Value))
                                     .text_color(theme.sig)
                                     .child("Expand"),
                             )
@@ -2266,7 +2266,7 @@ fn render_line_row(
                     .border_color(theme.line)
                     .bg(theme.surf)
                     .font_family(FONT_MONO)
-                    .text_size(theme.sz(10.5))
+                    .text_size(theme.text(TextStep::Value))
                     .text_color(theme.mute)
                     .cursor_pointer()
                     .hover(|s| s.border_color(theme.sig).text_color(theme.ink))
