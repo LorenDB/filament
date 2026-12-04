@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::search_query::{IndexHits, SearchQuery};
 use anyhow::Context;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -111,12 +111,22 @@ impl MailDb {
         let db = Self {
             conn: Connection::open_in_memory()?,
         };
-        db.init_schema()?;
+        db.init_schema(&mut |_, _| {})?;
         db.init_sync_state_schema()?;
         Ok(db)
     }
 
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_progress(path, &mut |_, _| {})
+    }
+
+    /// [`Self::open`], calling `progress(step, steps)` before each migration it
+    /// runs (1-based, `steps` of them). Refuses with [`NewerCache`], before
+    /// writing anything, a cache a newer build has migrated past this one.
+    pub fn open_with_progress(
+        path: &Path,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -124,19 +134,24 @@ impl MailDb {
         // Syncs, the IMAP worker, scrollback and the UI each hold a connection;
         // wait out another writer instead of failing with "database is locked".
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(
+        let db = Self { conn };
+        let found = db.schema_version()?;
+        let supported = latest_schema_version();
+        if found > supported {
+            return Err(NewerCache { found, supported }.into());
+        }
+        db.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
-        let db = Self { conn };
-        db.init_schema()?;
+        db.init_schema(progress)?;
         db.init_sync_state_schema()?;
         Ok(db)
     }
 
     /// Creates the base (version 0) schema, then applies [`MIGRATIONS`].
-    fn init_schema(&self) -> anyhow::Result<()> {
+    fn init_schema(&self, progress: &mut dyn FnMut(usize, usize)) -> anyhow::Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -186,20 +201,23 @@ impl MailDb {
                 PRIMARY KEY(account_id, name)
             );",
         )?;
-        self.run_migrations()
+        self.run_migrations(progress)
     }
 
     /// Applies every migration newer than `PRAGMA user_version`, each in its
     /// own transaction (a failed step leaves the DB at the previous version).
-    fn run_migrations(&self) -> anyhow::Result<()> {
-        let current: i32 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        for &(version, name, step) in MIGRATIONS {
-            if version <= current {
+    /// Each takes the write lock first and reads the version again under it, so
+    /// two connections opening at once never run the same step twice.
+    fn run_migrations(&self, progress: &mut dyn FnMut(usize, usize)) -> anyhow::Result<()> {
+        let current = self.schema_version()?;
+        let pending: Vec<_> = MIGRATIONS.iter().filter(|m| m.0 > current).collect();
+        for (done, &&(version, name, step)) in pending.iter().enumerate() {
+            progress(done + 1, pending.len());
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let now: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if now >= version {
                 continue;
             }
-            let tx = self.conn.unchecked_transaction()?;
             step(&tx).with_context(|| format!("schema migration {version} ({name})"))?;
             tx.pragma_update(None, "user_version", version)?;
             tx.commit()?;
@@ -261,7 +279,7 @@ impl MailDb {
                 from_json, to_json, cc_json, reply_to_json,
                 timestamp, sort_epoch, unread, flagged,
                 body_blocks_json, raw_html, has_remote_images, attachments_json, bcc_json,
-                unsubscribe_json
+                unsubscribe_json, delivered_to
              FROM messages
              ORDER BY sort_epoch ASC, imap_uid ASC",
         )?;
@@ -295,6 +313,7 @@ impl MailDb {
                 att_json: row.get(22)?,
                 bcc_json: row.get(23)?,
                 unsubscribe_json: row.get(24)?,
+                delivered_to: row.get(25)?,
             })
         })?;
 
@@ -863,6 +882,7 @@ impl MailDb {
             has_remote_images: false,
             attachments,
             unsubscribe: None,
+            delivered_to: Vec::new(),
         };
         let tx = self.conn.transaction()?;
         let thread_key = match thread_key_override {
@@ -1163,6 +1183,28 @@ pub fn latest_schema_version() -> i32 {
     MIGRATIONS.last().map_or(0, |&(version, _, _)| version)
 }
 
+/// [`MailDb::open`] refused a cache a newer build has migrated: this one doesn't
+/// know what changed, so it leaves the cache as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewerCache {
+    /// The cache's schema version.
+    pub found: i32,
+    /// The newest this build knows.
+    pub supported: i32,
+}
+
+impl std::fmt::Display for NewerCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the mail cache is at schema version {}, newer than this build reads ({})",
+            self.found, self.supported
+        )
+    }
+}
+
+impl std::error::Error for NewerCache {}
+
 const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (1, "reply-to, full references and reference index", migrate_v1_headers),
     (2, "attachment parts keyed by part index, with content-id", migrate_v2_attachment_parts),
@@ -1174,6 +1216,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (8, "search recipients and attachment names", migrate_v8_search_recipients),
     (9, "list-unsubscribe headers and unsubscribed senders", migrate_v9_unsubscribe),
     (10, "outbox and snoozed conversations", migrate_v10_outbox_snooze),
+    (11, "where each message was delivered", migrate_v11_delivered_to),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1317,6 +1360,17 @@ fn migrate_v9_unsubscribe(tx: &Transaction<'_>) -> anyhow::Result<()> {
 fn migrate_v10_outbox_snooze(tx: &Transaction<'_>) -> anyhow::Result<()> {
     crate::outbox::create_table(tx)?;
     crate::snooze::create_table(tx)
+}
+
+/// Messages keep the addresses their `Delivered-To`, `X-Original-To` and
+/// `Envelope-To` headers name (a JSON list in header order, NULL for none), so a
+/// reply to mail that reached an alias by Bcc, a list or a forward goes out from
+/// that alias. Cached messages have none until a sync reads them again.
+fn migrate_v11_delivered_to(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    if !column_exists(tx, "messages", "delivered_to")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN delivered_to TEXT")?;
+    }
+    Ok(())
 }
 
 fn migrate_v1_headers(tx: &Transaction<'_>) -> anyhow::Result<()> {
@@ -1657,6 +1711,9 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
     let bcc_json = serde_json::to_string(&email.bcc)?;
     let reply_to_json = serde_json::to_string(&email.reply_to)?;
     let unsubscribe_json = email.unsubscribe.as_ref().map(serde_json::to_string).transpose()?;
+    let delivered_to = (!email.delivered_to.is_empty())
+        .then(|| serde_json::to_string(&email.delivered_to))
+        .transpose()?;
     let blocks_json = serde_json::to_string(&email.body_blocks)?;
     let att_metas: Vec<Attachment> = email.attachments.iter().map(|a| a.meta.clone()).collect();
     let att_json = serde_json::to_string(&att_metas)?;
@@ -1692,14 +1749,14 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
             subject, snippet, from_json, to_json, cc_json,
             timestamp, sort_epoch, unread, flagged,
             body_blocks_json, raw_html, has_remote_images, attachments_json,
-            reply_to_json, bcc_json, unsubscribe_json
+            reply_to_json, bcc_json, unsubscribe_json, delivered_to
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22,
-            ?23, ?24, ?25
+            ?23, ?24, ?25, ?26
         )
         ON CONFLICT(id) DO UPDATE SET
             folder = excluded.folder,
@@ -1713,6 +1770,7 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
             reply_to_json = excluded.reply_to_json,
             bcc_json = excluded.bcc_json,
             unsubscribe_json = excluded.unsubscribe_json,
+            delivered_to = excluded.delivered_to,
             body_blocks_json = excluded.body_blocks_json,
             raw_html = excluded.raw_html,
             has_remote_images = excluded.has_remote_images,
@@ -1743,6 +1801,7 @@ pub(crate) fn write_message_row(tx: &Transaction<'_>, email: &ParsedEmail, threa
             reply_to_json,
             bcc_json,
             unsubscribe_json,
+            delivered_to,
         ],
     )?;
 
@@ -1883,6 +1942,7 @@ struct StoredRow {
     has_remote_images: bool,
     att_json: String,
     unsubscribe_json: Option<String>,
+    delivered_to: Option<String>,
 }
 
 impl StoredRow {
@@ -2000,6 +2060,10 @@ fn build_message(mut group: Vec<StoredRow>, now: &jiff::Zoned) -> Message {
         unread,
         flagged,
         unsubscribe: best.unsubscribe_json.and_then(|j| serde_json::from_str(&j).ok()),
+        delivered_to: best
+            .delivered_to
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
         copies,
     }
 }
@@ -3016,7 +3080,7 @@ PDF\r\n\
         assert!(err.contains("schema version 9"), "{err}");
 
         let db = MailDb::open(&path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert!(db.schema_version().unwrap() >= 10);
         assert_eq!(db.schema_version().unwrap(), latest_schema_version());
         let threads = db.load_threads().unwrap();
         assert_eq!(threads.len(), 1);
@@ -3041,6 +3105,128 @@ PDF\r\n\
         let db = MailDb::open(&path).unwrap();
         assert_eq!(db.snoozes().unwrap().len(), 1);
         assert_eq!(db.outbox_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn migration_11_keeps_where_mail_was_delivered() {
+        let tmp = TempDir::new("migrate-v11");
+        let path = tmp.0.join("mail.db");
+        {
+            let mut db = tmp.db();
+            db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 20))
+                .unwrap();
+            // Back to how version 10 left a cache.
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE messages DROP COLUMN delivered_to; PRAGMA user_version = 10;",
+                )
+                .unwrap();
+        }
+        // Filament MCP and bug reports wait for the app to migrate it.
+        let err = MailDb::open_read_only(&path).err().unwrap().to_string();
+        assert!(err.contains("schema version 10"), "{err}");
+
+        let mut steps = Vec::new();
+        let mut db =
+            MailDb::open_with_progress(&path, &mut |step, of| steps.push((step, of))).unwrap();
+        assert_eq!(steps, [(1, 1)], "one step to go");
+        assert_eq!(db.schema_version().unwrap(), 11);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1, "cached mail survives");
+        assert!(
+            threads[0].messages[0].delivered_to.is_empty(),
+            "old rows have none"
+        );
+
+        // A message synced from now on keeps where it was delivered, in header
+        // order, and a re-sync updates it.
+        let forwarded = inbox(
+            2,
+            &[
+                ("Message-ID", "<b@x>"),
+                ("Delivered-To", "me@example.com"),
+                ("Delivered-To", "alias@example.com"),
+            ],
+            21,
+        );
+        db.upsert_parsed_email(&forwarded).unwrap();
+        let delivered = |db: &MailDb| {
+            db.load_threads()
+                .unwrap()
+                .into_iter()
+                .flat_map(|t| t.messages)
+                .find(|m| m.id == row(2))
+                .unwrap()
+                .delivered_to
+        };
+        assert_eq!(delivered(&db), ["me@example.com", "alias@example.com"]);
+        let stored: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT delivered_to FROM messages WHERE id = ?1",
+                [row(1)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, None, "NULL where there is none");
+        db.upsert_parsed_email(&inbox(2, &[("Message-ID", "<b@x>")], 21))
+            .unwrap();
+        assert!(delivered(&db).is_empty(), "a re-sync replaces it");
+        db.upsert_parsed_email(&forwarded).unwrap();
+        drop(db);
+
+        // Filament MCP and bug reports open it once the app has, and reopening
+        // changes nothing.
+        let ro = MailDb::open_read_only(&path).unwrap();
+        assert_eq!(ro.load_threads().unwrap().len(), 2);
+        drop(ro);
+        let mut steps = Vec::new();
+        let db = MailDb::open_with_progress(&path, &mut |step, of| steps.push((step, of))).unwrap();
+        assert!(steps.is_empty(), "nothing left to migrate");
+        assert_eq!(delivered(&db), ["me@example.com", "alias@example.com"]);
+    }
+
+    #[test]
+    fn opening_reports_each_migration_and_skips_what_another_connection_did() {
+        let tmp = TempDir::new("migrate-steps");
+        let path = tmp.0.join("mail.db");
+        let mut steps = Vec::new();
+        drop(MailDb::open_with_progress(&path, &mut |step, of| steps.push((step, of))).unwrap());
+        let all = MIGRATIONS.len();
+        assert_eq!(
+            steps,
+            (1..=all).map(|s| (s, all)).collect::<Vec<_>>(),
+            "a new cache runs them all"
+        );
+
+        // Back to version 9; another connection then updates it while this one is
+        // between reading the version and taking the lock.
+        {
+            let db = MailDb::open(&path).unwrap();
+            db.conn
+                .execute_batch(
+                    "DROP TABLE outbox; DROP TABLE snoozed;
+                     ALTER TABLE messages DROP COLUMN delivered_to;
+                     PRAGMA user_version = 9;",
+                )
+                .unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let db = MailDb { conn };
+        let mut steps = Vec::new();
+        db.run_migrations(&mut |step, of| {
+            steps.push((step, of));
+            if step == 1 {
+                drop(MailDb::open(&path).unwrap());
+            }
+        })
+        .unwrap();
+        assert_eq!(steps, [(1, 2), (2, 2)]);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        assert_eq!(db.outbox_count().unwrap(), 0);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod account_edit;
 mod account_problems;
 mod avatars;
+mod cache_open;
 mod composer;
 mod context_menu;
 mod drafts;
@@ -932,7 +933,9 @@ const READER_PAD_X: f32 = 24.0;
 pub struct MailApp {
     focus_handle: FocusHandle,
     config: AppConfig,
+    /// The cache, once `cache_open` has opened it (never in the sample inbox).
     db: Option<MailDb>,
+    cache: cache_open::CacheOpen,
     demo_mode: bool,
     /// A print or PDF export is being prepared (one at a time).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1427,11 +1430,6 @@ impl MailApp {
         // the app still starts, but nothing overwrites the user's file.
         let (config, config_error) =
             AppConfig::load_or_read_only_default(&AppConfig::config_path());
-        let db = MailDb::open_default().ok();
-        let db_unsubscribed = db
-            .as_ref()
-            .and_then(|db| db.unsubscribed_senders().ok())
-            .unwrap_or_default();
         // First run asks for an account. The sample inbox is only `--demo`.
         let show_onboarding = config.accounts.is_empty() && !demo_mode;
 
@@ -1446,18 +1444,9 @@ impl MailApp {
                 Some("Welcome · connect an account".to_string()),
             )
         } else {
+            // The conversations and folders come with the cache (`cache_open`).
             let accounts = build_accounts_from_config(&config);
-            let mailboxes = db
-                .as_ref()
-                .and_then(|d| d.load_mailboxes().ok())
-                .unwrap_or_default();
-            let threads = db
-                .as_ref()
-                .and_then(|d| d.load_threads().ok())
-                .unwrap_or_default();
-            let mut st = MailStore::new(accounts, threads);
-            st.mailboxes = mailboxes;
-            (st, None)
+            (MailStore::new(accounts, Vec::new()), None)
         };
         let (keymap, keymap_problems) = Keymap::from_config(&config);
         let launch_error = match &config_error {
@@ -1516,7 +1505,12 @@ impl MailApp {
         let mut app = Self {
             focus_handle,
             config,
-            db,
+            db: None,
+            cache: if demo_mode {
+                Default::default()
+            } else {
+                cache_open::CacheOpen::opening(Instant::now())
+            },
             demo_mode,
             printing: false,
             show_onboarding,
@@ -1650,7 +1644,7 @@ impl MailApp {
             source_view: None,
             source_scroll: ScrollHandle::new(),
             unsubscribe_dialog: None,
-            unsubscribed: db_unsubscribed,
+            unsubscribed: HashSet::new(),
             expanded_headers: HashSet::new(),
             mobile_layout: false,
             layout_class: LayoutClass::Wide,
@@ -1726,12 +1720,13 @@ impl MailApp {
             outbox: Default::default(),
             later: Default::default(),
         };
-        // What is cached at startup is not new mail.
-        app.new_mail.take(&app.store);
-        // Replies typed before the app last closed.
-        app.load_reply_drafts();
-        // Mail waiting to go, and conversations snoozed until later.
-        app.start_outbox_and_snoozes(cx);
+        // What needs the cache starts once it is open, off this thread; the
+        // sample inbox has none to wait for.
+        if app.demo_mode {
+            app.start_with_cache(cx);
+        } else {
+            app.start_cache_open(cx);
+        }
         cx.observe_self(|this, cx| {
             this.render_rev = this.render_rev.wrapping_add(1);
             // Every state change that shows or hides the empty state notifies, so the
@@ -1746,11 +1741,6 @@ impl MailApp {
         .detach();
         crate::html_view::prewarm();
 
-        if !app.demo_mode && !app.config.accounts.is_empty() {
-            // What the last run could not send goes first.
-            app.send_queued_changes(None, false);
-            app.trigger_sync(cx);
-        }
         if !app.demo_mode {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -3046,6 +3036,11 @@ impl MailApp {
                 })
                 .detach();
             }
+            return;
+        }
+        // Syncs write to the cache: none runs before it is open, and opening
+        // it starts the first.
+        if !self.cache.is_ready() {
             return;
         }
         if visible && self.is_syncing {
@@ -6581,6 +6576,14 @@ impl MailApp {
             return;
         }
 
+        // Until the cache is open, only the pane's buttons and window-wide keys work.
+        if !self.cache.is_ready() {
+            if self.cache_pane_key(ks, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         // An open context menu is modal and takes every key.
         if self.context_menu.is_some() {
             self.context_menu_key(ks, cx);
@@ -7146,7 +7149,7 @@ impl MailApp {
             .when(!is_csd, |d| d.pr(px(12.0)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        if !self.show_onboarding {
+        if !self.minimal_top_bar() {
             let app_menu_open = self
                 .context_menu
                 .as_ref()
@@ -7287,7 +7290,7 @@ impl MailApp {
             .flex_row()
             .items_center()
             .gap(px(12.0))
-            .when(!self.show_onboarding, |d| {
+            .when(!self.minimal_top_bar(), |d| {
                 d.child(
                     fl_icon_button(
                         "btn-sidebar",
@@ -7313,7 +7316,7 @@ impl MailApp {
                     .child("Filament Mail"),
             );
 
-        if !self.show_onboarding {
+        if !self.minimal_top_bar() {
             left_cluster = left_cluster
                 .child(
                     div()
@@ -12383,7 +12386,11 @@ impl Render for MailApp {
                 .into_any_element()
         };
 
-        let body_area: AnyElement = if self.show_onboarding {
+        let body_area: AnyElement = if let Some(pane) =
+            self.render_cache_pane(&theme, viewport_w, layout.mobile, cx)
+        {
+            pane
+        } else if self.show_onboarding {
             self.render_onboarding(&theme, viewport_w, viewport_h, cx)
         } else if layout.mobile && self.compose_open {
             // A phone writes on a page of its own, under the composer's top bar.

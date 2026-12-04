@@ -289,6 +289,7 @@ impl MailDb {
             has_remote_images: false,
             attachments: content.attachments,
             unsubscribe: None,
+            delivered_to: Vec::new(),
         };
         let thread_key = if threaded {
             assign_thread_key(&tx, &email)?

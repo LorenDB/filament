@@ -439,6 +439,10 @@ pub struct Message {
     pub flagged: bool,
     /// How the message says to leave its mailing list, when it does.
     pub unsubscribe: Option<crate::unsubscribe::ListUnsubscribe>,
+    /// The addresses it was delivered to (`Delivered-To` and the like), in header
+    /// order: which of the account's addresses mail that names none of them in
+    /// To or Cc (a Bcc, a list, a forward) reached.
+    pub delivered_to: Vec<String>,
     /// Every stored copy, including the preferred one. Empty means the message
     /// only exists where its top-level `folder`/`imap_mailbox` say.
     pub copies: Vec<MessageCopy>,
@@ -937,7 +941,22 @@ pub struct MailStore {
 
 impl MailStore {
     pub fn new(accounts: Vec<Account>, threads: Vec<Thread>) -> Self {
-        let next_id = (threads.len() as u64) + 100;
+        // Mail written here is `thr-N` / `msg-N`: numbered on from the largest such
+        // id already there, so it never takes a sample message's.
+        let numbered = |id: &str| -> Option<u64> {
+            id.strip_prefix("thr-")
+                .or_else(|| id.strip_prefix("msg-"))?
+                .parse()
+                .ok()
+        };
+        let next_id = threads
+            .iter()
+            .flat_map(|t| {
+                std::iter::once(t.id.as_str()).chain(t.messages.iter().map(|m| m.id.as_str()))
+            })
+            .filter_map(numbered)
+            .max()
+            .unwrap_or(0);
         Self {
             accounts,
             mailboxes: Vec::new(),

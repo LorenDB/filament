@@ -424,7 +424,7 @@ impl MailApp {
         visible_count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.show_onboarding {
+        if self.minimal_top_bar() {
             let toggle_icon = match theme.mode.toggle() {
                 ThemeMode::Light => Icon::Sun,
                 ThemeMode::Dark => Icon::Moon,

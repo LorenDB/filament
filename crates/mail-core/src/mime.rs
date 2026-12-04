@@ -40,6 +40,10 @@ pub struct ParsedEmail {
     pub attachments: Vec<ParsedAttachment>,
     /// How the message says to leave its list, when it does.
     pub unsubscribe: Option<ListUnsubscribe>,
+    /// Where the message was delivered: the addresses of its `Delivered-To`,
+    /// `X-Original-To` and `Envelope-To` headers, in header order (see
+    /// [`delivered_to`]).
+    pub delivered_to: Vec<String>,
 }
 
 fn mailbox_to_address(mb: Mailbox<'_>) -> Address {
@@ -266,6 +270,49 @@ fn list_unsubscribe(msg: &mail_parser::Message<'_>) -> Option<ListUnsubscribe> {
     )
 }
 
+/// The most delivery addresses a message keeps: a mail loop can stack hundreds.
+const MAX_DELIVERED_TO: usize = 16;
+
+/// The addresses the message's `Delivered-To`, `X-Original-To` and `Envelope-To`
+/// headers name, in header order, each once (compared without case). Servers add
+/// these as they deliver, newest on top: with several `Delivered-To` lines the
+/// first is the mailbox the message ended in, and the ones below it the
+/// addresses it was forwarded through. Values that aren't an address are left
+/// out.
+fn delivered_to(msg: &mail_parser::Message<'_>) -> Vec<String> {
+    const NAMES: [&str; 3] = ["Delivered-To", "X-Original-To", "Envelope-To"];
+    let mut out: Vec<String> = Vec::new();
+    for header in msg.headers().iter() {
+        if !NAMES
+            .iter()
+            .any(|n| header.raw_name().trim().eq_ignore_ascii_case(n))
+        {
+            continue;
+        }
+        let parsed = header.parse_as(HeaderForm::Addresses);
+        let Some(list) = parsed.value().as_address() else {
+            continue;
+        };
+        for mailbox in list.mailboxes() {
+            let Some(addr) = mailbox.address().map(str::trim) else {
+                continue;
+            };
+            let plausible = addr.len() <= 254
+                && addr.contains('@')
+                && !addr.starts_with('@')
+                && !addr.ends_with('@')
+                && !addr.chars().any(|c| c.is_whitespace() || c.is_control());
+            if plausible
+                && out.len() < MAX_DELIVERED_TO
+                && !out.iter().any(|seen| seen.eq_ignore_ascii_case(addr))
+            {
+                out.push(addr.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_rfc822(
     raw: &[u8],
     account_id: &str,
@@ -305,6 +352,7 @@ pub fn parse_rfc822(
             has_remote_images: false,
             attachments: Vec::new(),
             unsubscribe: None,
+            delivered_to: Vec::new(),
         };
     };
 
@@ -471,6 +519,7 @@ pub fn parse_rfc822(
         has_remote_images,
         attachments,
         unsubscribe: list_unsubscribe(&msg),
+        delivered_to: delivered_to(&msg),
     }
 }
 
@@ -650,5 +699,73 @@ YXR0YWNoZWQtYnl0ZXM=\r\n\
         assert_eq!(attached.meta.content_id, None);
         assert!(!attached.meta.inline);
         assert_eq!(attached.bytes, b"attached-bytes");
+        assert!(parsed.delivered_to.is_empty());
+    }
+
+    fn delivered(headers: &str) -> Vec<String> {
+        let raw = format!(
+            "{headers}From: ann@x.org\r\nTo: Team <team@lists.example>\r\n\
+             Subject: Hello\r\nMessage-ID: <d1@x.org>\r\n\r\nBody\r\n"
+        );
+        parse_rfc822(
+            raw.as_bytes(),
+            "acc",
+            FolderRole::Inbox,
+            "INBOX",
+            1,
+            true,
+            false,
+        )
+        .delivered_to
+    }
+
+    #[test]
+    fn keeps_where_the_message_was_delivered_in_header_order() {
+        // Forwarded from an alias to a mailbox: each delivery adds its line on top,
+        // so the first is the mailbox the message ended in.
+        assert_eq!(
+            delivered(
+                "Delivered-To: jordan@northwind.example\r\n\
+                 Received: by mx.northwind.example\r\n\
+                 Delivered-To: support@northwind.example\r\n"
+            ),
+            ["jordan@northwind.example", "support@northwind.example"]
+        );
+        // Postfix's original recipient and Exim's envelope, with the others, in
+        // the order they stand; brackets, a name and case are taken in stride,
+        // and an address twice is kept once.
+        assert_eq!(
+            delivered(
+                "X-Original-To: <Support@Northwind.example>\r\n\
+                 Delivered-To: jordan@northwind.example\r\n\
+                 envelope-to: Jordan <jordan@northwind.example>, old@mailbox.example\r\n\
+                 Delivered-To: support@northwind.example\r\n"
+            ),
+            [
+                "Support@Northwind.example",
+                "jordan@northwind.example",
+                "old@mailbox.example"
+            ]
+        );
+        // Values that aren't an address, empty ones and broken encodings are left out.
+        assert_eq!(
+            delivered(
+                "Delivered-To: \r\n\
+                 Delivered-To: not an address\r\n\
+                 X-Original-To: =?utf-8?q?=FF?=\r\n\
+                 Envelope-To: @\r\n\
+                 Delivered-To: me@\r\n\
+                 Delivered-To: real@example.org\r\n"
+            ),
+            ["real@example.org"]
+        );
+        // None at all; a mail loop's hundreds are cut short.
+        assert!(delivered("").is_empty());
+        let looped: String = (0..300)
+            .map(|i| format!("Delivered-To: hop{i}@example.org\r\n"))
+            .collect();
+        let kept = delivered(&looped);
+        assert_eq!(kept.len(), MAX_DELIVERED_TO);
+        assert_eq!(kept[0], "hop0@example.org");
     }
 }

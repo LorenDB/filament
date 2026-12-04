@@ -400,6 +400,43 @@ pub fn seed_store() -> MailStore {
                 ..Default::default()
             }],
         },
+        // Bcc'd to the support@ alias, which forwards to Jordan's mailbox: To names
+        // none of Jordan's addresses, and the reply goes out from the address it
+        // was delivered to.
+        Thread {
+            id: "thr-12".to_string(),
+            account_id: "mail".to_string(),
+            folder: FolderRole::Inbox,
+            imap_mailbox: None,
+            subject: "December pickups around the holidays".to_string(),
+            snippet: "Our depot is closed Dec 24–26. Pickups booked for those days move to Dec 23 or Dec 29."
+                .to_string(),
+            last_timestamp: "Yesterday".to_string(),
+            unread: true,
+            flagged: false,
+            messages: vec![Message {
+                id: "msg-114".to_string(),
+                from: Address::new("Halden Freight", "dispatch@haldenfreight.example"),
+                to: vec![Address::new("Halden Freight", "dispatch@haldenfreight.example")],
+                cc: vec![],
+                timestamp: "Yesterday 09:12".to_string(),
+                body_blocks: vec![
+                    BodyBlock::Paragraph("Hello,".to_string()),
+                    BodyBlock::Paragraph(
+                        "Our depot is closed Dec 24–26. Pickups booked for those days move to Dec 23 or Dec 29. Reply to this message with the day that suits you, and we'll confirm the time window."
+                            .to_string(),
+                    ),
+                    BodyBlock::Paragraph("Halden Freight dispatch".to_string()),
+                ],
+                message_id: Some("december-pickups@haldenfreight.example".to_string()),
+                delivered_to: vec![
+                    "jordan@northwind.example".to_string(),
+                    "support@northwind.example".to_string(),
+                ],
+                sort_epoch: 9,
+                ..Default::default()
+            }],
+        },
         Thread {
             id: "thr-5".to_string(),
             account_id: "gmail".to_string(),
@@ -1033,6 +1070,56 @@ fn draw_floor_plan(c: &mut Canvas) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_written_in_the_sample_inbox_takes_new_ids() {
+        let mut store = seed_store();
+        let taken: std::collections::HashSet<String> = store
+            .threads
+            .iter()
+            .flat_map(|t| {
+                std::iter::once(t.id.clone()).chain(t.messages.iter().map(|m| m.id.clone()))
+            })
+            .collect();
+        let thread = store
+            .create_sent_thread("mail", "ann@x.org", "Hello", "First")
+            .unwrap();
+        let reply = store.append_reply("thr-1", "Sounds good").unwrap();
+        let sent = store.threads.iter().find(|t| t.id == thread).unwrap();
+        for id in [&thread, &sent.messages[0].id, &reply] {
+            assert!(!taken.contains(id), "{id} is a sample's");
+        }
+        assert_ne!(sent.messages[0].id, reply);
+        // With nothing numbered, mail starts at 1.
+        let mut empty = MailStore::new(store.accounts.clone(), Vec::new());
+        assert_eq!(
+            empty
+                .create_sent_thread("mail", "ann@x.org", "Hi", "Text")
+                .as_deref(),
+            Some("thr-1")
+        );
+    }
+
+    #[test]
+    fn a_sample_bccd_to_an_alias_is_answered_from_it() {
+        let store = seed_store();
+        let thread = store.threads.iter().find(|t| t.id == "thr-12").unwrap();
+        let msg = &thread.messages[0];
+        let own = store.self_emails("mail");
+        assert!(
+            msg.to
+                .iter()
+                .chain(&msg.cc)
+                .all(|a| !own.iter().any(|o| o.eq_ignore_ascii_case(&a.email))),
+            "To and Cc name none of the account's addresses"
+        );
+        let account = store.account_by_id("mail").unwrap();
+        let mine: Vec<Identity> = std::iter::once(Identity::new(account.email.clone()))
+            .chain(account.identities.iter().cloned())
+            .collect();
+        let picked = crate::identity::reply_identity(msg, &mine).map(|i| i.email.as_str());
+        assert_eq!(picked, Some("support@northwind.example"));
+    }
 
     #[test]
     fn sample_pictures_match_their_attachments() {

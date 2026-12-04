@@ -147,8 +147,9 @@ impl MailApp {
         let mut in_use = self.attachments_in_use();
         let saving = run_blocking("paste-image", move || {
             // Unsent quick replies in the cache keep attachment paths too. If they
-            // cannot be read, nothing is purged.
-            let keep = MailDb::open_default()
+            // cannot be read, nothing is purged. Read-only: this never migrates the
+            // cache, which only startup does (`cache_open`).
+            let keep = MailDb::open_read_only(&MailDb::db_path())
                 .and_then(|db| db.load_reply_drafts())
                 .ok()
                 .map(|drafts| {

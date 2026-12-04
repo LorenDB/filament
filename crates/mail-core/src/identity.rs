@@ -222,14 +222,25 @@ pub fn validate_identity(
 
 /// Which of `mine` (one account's sending addresses, its own first) a reply to `msg`
 /// goes out from: for a message sent from one of them, that one; otherwise the first
-/// found in its To, then its Cc, in header order. `None` when none is there, and the
-/// reply goes out from the account's own address.
+/// found in its To, then its Cc, in header order. Mail that names none of them there
+/// (a Bcc, a mailing list, a forward) answers from the first alias it was delivered
+/// to (`Message::delivered_to`). `None` when none of that finds one, and the reply
+/// goes out from the account's own address.
 ///
 /// Addresses match whole and without case: `me+news@x` picks an alias only when
 /// exactly that address is set up, never `me@x` by guesswork.
 pub fn reply_identity<'a>(msg: &Message, mine: &'a [Identity]) -> Option<&'a Identity> {
     let find = |addr: &Address| mine.iter().find(|identity| identity.is(&addr.email));
-    find(&msg.from).or_else(|| msg.to.iter().chain(&msg.cc).find_map(find))
+    find(&msg.from)
+        .or_else(|| msg.to.iter().chain(&msg.cc).find_map(find))
+        .or_else(|| {
+            // Forwarded mail is delivered to the alias and then to the mailbox it
+            // ends in, usually the account's own address: the alias says more.
+            let aliases = mine.get(1..).unwrap_or_default();
+            msg.delivered_to
+                .iter()
+                .find_map(|addr| aliases.iter().find(|identity| identity.is(addr)))
+        })
 }
 
 /// The message a reply to the whole conversation answers: the newest one not from
@@ -352,6 +363,39 @@ mod tests {
         // Mail we sent from an alias: answered from it again.
         let m = msg("support@example.com", &["ann@x.org"], &["me@example.com"]);
         assert_eq!(picked(&acc, &m).as_deref(), Some("support@example.com"));
+    }
+
+    #[test]
+    fn mail_that_reached_an_alias_unnamed_is_answered_from_it() {
+        let acc = with_aliases(
+            "a",
+            "me@example.com",
+            &["support@example.com", "old@example.net"],
+        );
+        // By Bcc or through a list: To names others, and the message was delivered
+        // to the alias and then to the account's own mailbox.
+        let mut m = msg("ann@x.org", &["team@lists.x.org"], &[]);
+        m.delivered_to = vec!["me@example.com".into(), "Support@Example.com".into()];
+        assert_eq!(picked(&acc, &m).as_deref(), Some("support@example.com"));
+        // To and Cc still come first.
+        m.cc = vec![Address::from_email("old@example.net")];
+        assert_eq!(picked(&acc, &m).as_deref(), Some("old@example.net"));
+        m.cc = vec![Address::from_email("me@example.com")];
+        assert_eq!(picked(&acc, &m).as_deref(), Some("me@example.com"));
+        // The first alias in header order.
+        let mut m = msg("ann@x.org", &["team@lists.x.org"], &[]);
+        m.delivered_to = vec![
+            "me@example.com".into(),
+            "old@example.net".into(),
+            "support@example.com".into(),
+        ];
+        assert_eq!(picked(&acc, &m).as_deref(), Some("old@example.net"));
+        // Delivered only to the account's own address, or to addresses it doesn't
+        // send from (another account's, a +tag): from the account's own address.
+        m.delivered_to = vec!["me@example.com".into(), "me+shop@example.com".into()];
+        assert_eq!(picked(&acc, &m), None);
+        m.delivered_to = Vec::new();
+        assert_eq!(picked(&acc, &m), None);
     }
 
     #[test]

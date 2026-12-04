@@ -260,7 +260,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // A phone's composer has the window to itself; the banner waits for the list.
-        if self.show_onboarding || (mobile && self.compose_open) {
+        if self.show_onboarding || !self.cache.is_ready() || (mobile && self.compose_open) {
             return None;
         }
         let problems = self.banner_problems();

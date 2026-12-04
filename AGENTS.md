@@ -92,6 +92,7 @@ Keep `mail-core`, `md-core`, `wallpaper-core` and `filament-print` free of GPUI,
 ## Data and storage (Filament Mail)
 
 - SQLite schema is versioned with `PRAGMA user_version` and `MIGRATIONS` in `mail-core/src/storage.rs`. Append a new migration; never edit an applied one. Add a migration test when changing the schema.
+- The app opens and migrates the cache off the UI thread at startup (`app/cache_open.rs`), showing a loading pane meanwhile; syncs, the IMAP workers, the Outbox, snoozes and drafts start once it is open (`start_with_cache`), and other connections open it only after that. A cache that can't be opened (damaged, locked, or a newer build's, which `MailDb::open` refuses before writing) gets a full-pane explanation with Retry (`mail_core::cache_problem`). Nothing ever deletes or recreates the cache. `--demo` opens no cache.
 - `MailDb::open_read_only` (used by `filament-mcp` and bug reports) refuses a cache whose schema is not exactly this build's version. After a schema bump, open the app once to migrate before using the MCP server. It never writes, so it also opens a cache in a read-only folder.
 - Passwords and OAuth tokens live in the OS keyring (`mail-core/src/secrets.rs`); never write them to config or SQLite.
 - App IDs (`dev.lorendb.FilamentMail`, `dev.lorendb.FilamentEdit`, `dev.lorendb.FilamentMCP`, `dev.lorendb.FilamentWallpapers`) and config/data directory names (`filamentmail`, `filamentedit`, `filamentmcp`, `filamentwallpapers`) are what existing installs use; don't rename them.

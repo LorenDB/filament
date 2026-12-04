@@ -1,6 +1,7 @@
 pub mod account_problem;
 pub mod append_retry;
 pub mod autoconfig;
+pub mod cache_problem;
 pub mod compose_checks;
 pub mod config;
 pub mod contacts;
@@ -45,7 +46,7 @@ pub use inbox_watch::InboxWatcher;
 pub use pending_ops::{HeldChanges, PendingOp};
 pub use reply::{ReplyFields, format_forward_date};
 pub use provider::{MailProvider, SendDraft, SyncEvent};
-pub use storage::{MailDb, RowState};
+pub use storage::{MailDb, NewerCache, RowState};
 pub use unsubscribe::{ListUnsubscribe, UnsubscribeMethod};
 pub use sync_state::{MailboxSyncState, ServerFlags, UidValidityCheck};
 pub use ui_state::{PaneState, RecentSearches, WindowState};

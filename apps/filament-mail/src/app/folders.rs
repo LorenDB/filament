@@ -150,6 +150,11 @@ impl MailApp {
         account_id: String,
         cx: &mut Context<Self>,
     ) {
+        // Its change is written to the cache over a connection of its own, which
+        // must not open (and migrate) the cache before startup has.
+        if !self.cache.is_ready() {
+            return;
+        }
         self.folder_name.clear();
         if let FolderDialogKind::Rename { mailbox } = &kind {
             let delim = self.account_delimiter(&account_id).unwrap_or_else(|| "/".to_string());
