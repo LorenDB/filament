@@ -763,7 +763,8 @@ pub(super) fn reply_headers_differ(
     plain_subject: &str,
 ) -> bool {
     account != plain_account
-        || !to.trim().eq_ignore_ascii_case(plain_to.trim())
+        || !super::recipients::canonical(to)
+            .eq_ignore_ascii_case(super::recipients::canonical(plain_to))
         || !cc.trim().is_empty()
         || !bcc.trim().is_empty()
         || subject.trim() != plain_subject.trim()
@@ -817,6 +818,8 @@ mod tests {
     fn plain_reply_headers_notice_cc_subject_and_recipient() {
         assert!(!reply_headers_differ("a", "sam@x.com", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
         assert!(!reply_headers_differ("a", " Sam@X.com ", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
+        // The address made a chip (a separator after it) is the same reply.
+        assert!(!reply_headers_differ("a", "sam@x.com, ", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
         assert!(reply_headers_differ("a", "sam@x.com", "cc@x.com", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
         assert!(reply_headers_differ("a", "other@x.com", "", "", "Re: Hi", "a", "sam@x.com", "Re: Hi"));
         assert!(reply_headers_differ("a", "sam@x.com", "", "hidden@x.com", "Re: Hi", "a", "sam@x.com", "Re: Hi"));

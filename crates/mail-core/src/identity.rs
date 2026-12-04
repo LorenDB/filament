@@ -620,6 +620,14 @@ mod tests {
             swap(forward, None, Some(&new), Some(forward)).unwrap(),
             format!("\n\n{new}{forward}")
         );
+        // A signature of several lines goes in, and is swapped, whole.
+        let lines = signature_block("Jordan Reyes\nNorthwind Supply\n+1 555 0100");
+        assert_eq!(lines, "-- \nJordan Reyes\nNorthwind Supply\n+1 555 0100");
+        let signed = format!("Thanks\n\n{lines}{quote}");
+        assert_eq!(
+            swap(&signed, Some(&lines), Some(&new), Some(quote)).unwrap(),
+            format!("Thanks\n\n{new}{quote}")
+        );
         // No known place (a reopened draft), or nothing to change.
         assert_eq!(swap("Thanks", None, Some(&new), None), None);
         assert_eq!(swap(&body, Some(&old), Some(&old), Some(quote)), None);

@@ -311,7 +311,8 @@ impl MailApp {
         gutter: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let to = self.compose_to.as_str().trim();
+        let to = recipients::summary(self.compose_to.as_str());
+        let to = to.as_str();
         let subject = self.compose_subject.as_str().trim();
         let text = match (to.is_empty(), subject.is_empty()) {
             (true, true) => "No recipients yet".to_string(),

@@ -1388,6 +1388,12 @@ impl MailApp {
                     self.active_input = input;
                     let pasted_image =
                         matches!(action, A::Paste) && self.paste_image_from_clipboard(cx);
+                    if matches!(action, A::Paste)
+                        && !pasted_image
+                        && self.paste_recipients(input, cx)
+                    {
+                        return;
+                    }
                     let (multiline, masked) = (input.is_multiline(), input.is_masked());
                     let changed = match self.buffer_for_mut(input) {
                         Some(buf) => match action {

@@ -56,6 +56,7 @@ impl EntityInputHandler for MailApp {
     ) {
         let input = self.active_input;
         let text = clean(text, input.is_multiline());
+        self.recipient_before_ime(range.is_none());
         let Some(buf) = self.active_buffer_mut() else {
             return;
         };
@@ -76,6 +77,7 @@ impl EntityInputHandler for MailApp {
     ) {
         let input = self.active_input;
         let text = clean(new_text, input.is_multiline());
+        self.recipient_before_ime(range.is_none());
         let Some(buf) = self.active_buffer_mut() else {
             return;
         };

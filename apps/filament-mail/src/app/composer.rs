@@ -714,16 +714,21 @@ impl MailApp {
         let buffer = self
             .buffer_for(input)
             .expect("composer fields have buffers");
-        let text_field = div()
-            .id(SharedString::from(format!("compose-field-{label}")))
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .editor_pointer(input, cx)
-            .context_menu(ContextTarget::Input(input), cx)
-            .child(buffer.render_content(placeholder, active, false, false, 14.0, 20.0, theme));
+        let text_field = if recipients::is_recipient(input) {
+            self.render_recipient_field(input, placeholder, theme, cx)
+        } else {
+            div()
+                .id(SharedString::from(format!("compose-field-{label}")))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .editor_pointer(input, cx)
+                .context_menu(ContextTarget::Input(input), cx)
+                .child(buffer.render_content(placeholder, active, false, false, 14.0, 20.0, theme))
+                .into_any_element()
+        };
         let suggestions = self.render_suggestions(input, theme, cx).map(|list| {
             // Floats over the rows below instead of pushing them down.
             div()

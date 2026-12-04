@@ -116,6 +116,8 @@ pub struct TextBuffer {
     layout: RefCell<TextLayout>,
     layout_ready: Rc<Cell<bool>>,
     display_masked: Cell<bool>,
+    /// Byte offset where the painted text starts (`render_from`); 0 for the whole text.
+    display_start: Cell<usize>,
     /// Set when the caret moved by keyboard or an edit. A click does not set
     /// it: the pointer is already on the visible text, and scrolling to the
     /// caret on that frame is what makes the field jump after a wheel scroll.
@@ -139,6 +141,7 @@ impl Default for TextBuffer {
             layout: RefCell::new(TextLayout::default()),
             layout_ready: Rc::new(Cell::new(false)),
             display_masked: Cell::new(false),
+            display_start: Cell::new(0),
             needs_reveal: Rc::new(Cell::new(false)),
             h_scroll: ScrollHandle::new(),
         }
@@ -723,7 +726,7 @@ impl TextBuffer {
         if self.display_masked.get() {
             self.text[..buffer_ix].chars().count() * '•'.len_utf8()
         } else {
-            buffer_ix
+            buffer_ix.saturating_sub(self.display_start.get())
         }
     }
 
@@ -736,7 +739,7 @@ impl TextBuffer {
                 .map(|(i, _)| i)
                 .unwrap_or(self.text.len())
         } else {
-            self.clamp_boundary(display_ix)
+            self.clamp_boundary(display_ix + self.display_start.get())
         }
     }
 
@@ -1415,9 +1418,65 @@ impl TextBuffer {
         theme: &FilamentTheme,
         scroll: Option<ScrollHandle>,
     ) -> Stateful<Div> {
+        self.render_part(
+            0,
+            placeholder,
+            focused,
+            masked,
+            multiline,
+            font_size,
+            line_height,
+            theme,
+            scroll,
+        )
+    }
+
+    /// A single-line field that paints only the text from byte `start` on, for a
+    /// caller that shows what comes before it another way (Mail's recipient
+    /// chips). Clicks and the input method's bounds still map to offsets in the
+    /// whole text. The caret shows while it is at or after `start`, and the
+    /// placeholder only while the whole text is empty.
+    pub fn render_from(
+        &self,
+        start: usize,
+        placeholder: &str,
+        focused: bool,
+        font_size: f32,
+        line_height: f32,
+        theme: &FilamentTheme,
+    ) -> Stateful<Div> {
+        let start = self.clamp_boundary(start);
+        self.render_part(
+            start,
+            placeholder,
+            focused && self.cursor >= start,
+            false,
+            false,
+            font_size,
+            line_height,
+            theme,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_part(
+        &self,
+        start: usize,
+        placeholder: &str,
+        focused: bool,
+        masked: bool,
+        multiline: bool,
+        font_size: f32,
+        line_height: f32,
+        theme: &FilamentTheme,
+        scroll: Option<ScrollHandle>,
+    ) -> Stateful<Div> {
         let font_size = theme.sf(font_size);
         let line_height = theme.sf(line_height);
+        let start = if masked { 0 } else { start };
         self.display_masked.set(masked);
+        self.display_start.set(start);
         self.layout_ready.set(false);
         if self.text.is_empty() && !focused {
             return div()
@@ -1441,7 +1500,11 @@ impl TextBuffer {
                 a_idx * blen,
             )
         } else {
-            (self.text.clone(), self.cursor, self.anchor)
+            (
+                self.text[start..].to_string(),
+                self.cursor.saturating_sub(start),
+                self.anchor.saturating_sub(start),
+            )
         };
 
         let sel_range = if disp_cursor == disp_anchor {
@@ -1462,8 +1525,9 @@ impl TextBuffer {
             .marked
             .as_ref()
             .filter(|_| !masked)
-            .filter(|m| m.end <= display_text.len())
-            .cloned();
+            .filter(|m| m.start >= start)
+            .map(|m| m.start - start..m.end - start)
+            .filter(|m| m.end <= display_text.len());
         let mut styled = StyledText::new(display_text);
         let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         if let Some(m) = marked_range {
@@ -1678,6 +1742,20 @@ mod tests {
         assert_eq!(buf.as_str(), "abc");
         buf.undo();
         assert_eq!(buf.as_str(), "abcdef");
+    }
+
+    #[test]
+    fn text_painted_from_an_offset_maps_back_to_the_whole_text() {
+        let buf = TextBuffer::from_text("ann@x.org, bo");
+        buf.display_start.set(11);
+        assert_eq!(buf.display_index(13), 2);
+        assert_eq!(
+            buf.display_index(3),
+            0,
+            "before the painted part: its start"
+        );
+        assert_eq!(buf.buffer_index_from_display(1), 12);
+        assert_eq!(buf.buffer_index_from_display(40), 13);
     }
 
     #[test]

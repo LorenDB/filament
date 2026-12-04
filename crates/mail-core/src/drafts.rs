@@ -72,43 +72,40 @@ pub struct DraftText {
 /// addresses are kept as typed, so half-written drafts lose nothing.
 pub fn parse_address_list(field: &str) -> Vec<Address> {
     let mut parts = Vec::new();
-    let (mut depth, mut quoted) = (0i32, false);
-    let mut cur = String::new();
-    let mut escaped = false;
-    for c in field.chars() {
+    let mut start = 0;
+    for sep in address_separators(field) {
+        parts.push(&field[start..sep]);
+        start = sep + 1;
+    }
+    parts.push(&field[start..]);
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(parse_one_address)
+        .collect()
+}
+
+/// Byte offsets of the commas and semicolons in a recipient field that separate
+/// addresses: those outside quoted names and angle brackets.
+pub fn address_separators(field: &str) -> Vec<usize> {
+    let mut seps = Vec::new();
+    let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
+    for (i, c) in field.char_indices() {
         if escaped {
             escaped = false;
-            cur.push(c);
             continue;
         }
         match c {
-            '\\' if quoted => {
-                escaped = true;
-                cur.push(c);
-            }
-            '"' => {
-                quoted = !quoted;
-                cur.push(c);
-            }
-            '<' if !quoted => {
-                depth += 1;
-                cur.push(c);
-            }
-            '>' if !quoted => {
-                depth = (depth - 1).max(0);
-                cur.push(c);
-            }
-            ',' | ';' if !quoted && depth == 0 => parts.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '<' if !quoted => depth += 1,
+            '>' if !quoted => depth = (depth - 1).max(0),
+            ',' | ';' if !quoted && depth == 0 => seps.push(i),
+            _ => {}
         }
     }
-    parts.push(cur);
-    parts
-        .into_iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .map(|p| parse_one_address(&p))
-        .collect()
+    seps
 }
 
 fn parse_one_address(entry: &str) -> Address {
@@ -582,6 +579,17 @@ mod tests {
         assert_eq!(list[0], Address::new("Doe, Jo", "jo@x.org"));
         assert_eq!(list[1], Address::from_email("b@y.org"));
         assert_eq!(list[2], Address::from_email("half-typed"));
+    }
+
+    #[test]
+    fn separators_outside_quotes_and_brackets_are_found() {
+        let field = "\"Doe, Jo\" <jo@x.org>, b@y.org; \"a \\\" , b\" <c@d.e>,";
+        let seps = address_separators(field);
+        assert_eq!(seps.iter().map(|&i| &field[i..=i]).collect::<Vec<_>>(), [",", ";", ","]);
+        assert_eq!(seps[0], field.find(">,").unwrap() + 1);
+        assert_eq!(seps.last(), Some(&(field.len() - 1)));
+        assert!(address_separators("\"Doe, Jo").is_empty(), "an open quote holds the comma");
+        assert!(address_separators("Jo <a,b").is_empty(), "so does an open bracket");
     }
 
     #[test]

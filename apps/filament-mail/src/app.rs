@@ -25,6 +25,7 @@ mod phone_compose;
 mod plain_select;
 mod print;
 mod quotes;
+mod recipients;
 mod reply_to;
 mod search;
 mod selection;
@@ -488,6 +489,8 @@ enum UndoAction {
     ReopenCompose(Box<ComposeSnapshot>),
     /// Several at once (a bulk action): all are undone together.
     Many(Vec<UndoAction>),
+    /// An address forgotten from the recipient suggestions: suggested again.
+    ForgetAddress(String),
 }
 
 impl UndoAction {
@@ -1005,6 +1008,8 @@ pub struct MailApp {
     quit_prompt: bool,
     /// People from cached mail, for completing recipients; rebuilt after the cache changes.
     contacts_cache: RefCell<Option<Arc<Vec<mail_core::contacts::Contact>>>>,
+    /// The recipient fields' chips and the addresses not to suggest.
+    recipients: recipients::RecipientUi,
     /// Find in message: the bar, its text, the matches in the open conversation, and the
     /// message headers' child positions in the reader (to scroll to).
     find_open: bool,
@@ -1552,6 +1557,7 @@ impl MailApp {
             quit_when_idle: false,
             quit_prompt: false,
             contacts_cache: RefCell::new(None),
+            recipients: Default::default(),
             find_open: false,
             find_query: TextBuffer::new(),
             find_matches: Vec::new(),
@@ -4384,9 +4390,10 @@ impl MailApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.compose_account_id.hash(&mut h);
         self.compose_sender.email.to_ascii_lowercase().hash(&mut h);
-        self.compose_to.as_str().hash(&mut h);
-        self.compose_cc.as_str().hash(&mut h);
-        self.compose_bcc.as_str().hash(&mut h);
+        // A separator after the last chip is no edit.
+        recipients::canonical(self.compose_to.as_str()).hash(&mut h);
+        recipients::canonical(self.compose_cc.as_str()).hash(&mut h);
+        recipients::canonical(self.compose_bcc.as_str()).hash(&mut h);
         self.compose_subject.as_str().hash(&mut h);
         self.compose_body.buffer.as_str().hash(&mut h);
         self.compose_attachments.hash(&mut h);
@@ -5848,6 +5855,10 @@ impl MailApp {
             }
             UndoAction::Send { id } => self.cancel_send(id, cx),
             UndoAction::ReopenCompose(snapshot) => self.reopen_compose(*snapshot, cx),
+            UndoAction::ForgetAddress(email) => {
+                self.set_address_forgotten(&email, false);
+                self.set_status("Undone");
+            }
         }
     }
 
@@ -6348,6 +6359,8 @@ impl MailApp {
             | ActiveInput::ComposeBody => {
                 if input == ActiveInput::ComposeBody {
                     self.compose_body.reanalyze();
+                } else if recipients::is_recipient(input) {
+                    self.settle_recipient_field(input);
                 }
                 self.suggest_index = 0;
                 self.suggest_hidden = false;
@@ -6713,6 +6726,13 @@ impl MailApp {
         if self.handle_search_suggestion_key(key, ks, cx) {
             return;
         }
+        // So do the recipient suggestions, and a recipient field its chips' keys,
+        // before Esc closes the composer.
+        if self.compose_open
+            && (self.handle_suggestion_key(key, ks, cx) || self.recipient_key(ks, cx))
+        {
+            return;
+        }
 
         // Escape always unwinds overlays / active inputs / selection
         if key == "escape" {
@@ -6787,10 +6807,6 @@ impl MailApp {
                 && self.active_input == ActiveInput::MoveFilter
                 && self.move_dialog_key(key, cx)
             {
-                return;
-            }
-
-            if self.compose_open && self.handle_suggestion_key(key, ks, cx) {
                 return;
             }
 
@@ -11117,11 +11133,11 @@ impl MailApp {
                             Some(name) => format!("Sends as {name} <{}>", acc.email),
                             None => format!("Sends as {} (no name set)", acc.email),
                         };
+                        // On a phone the buttons go under the account, not beside it.
                         let row = div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
+                            .when(mobile, |d| d.flex_col())
+                            .when(!mobile, |d| d.flex_row().items_center().justify_between())
                             .gap(px(12.0))
                             .child(
                                 div()
@@ -11160,6 +11176,7 @@ impl MailApp {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .gap(px(6.0))
                                     .child({
                                         let id = acc.id.clone();
@@ -11671,8 +11688,8 @@ impl MailApp {
                                         .child(self.signature_buffer.render_content(
                                             "Signature text",
                                             active,
-                                            true,
                                             false,
+                                            true,
                                             13.0,
                                             18.0,
                                             theme,
@@ -11689,8 +11706,17 @@ impl MailApp {
                                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_signature(cx))),
                                         )
                                         .child(
-                                            fl_button("set-sig-save", "Save", None, ButtonVariant::Primary, theme)
-                                                .on_click(cx.listener(|this, _, _, cx| this.save_signature(cx))),
+                                            // Enter starts a new line in the signature.
+                                            fl_button(
+                                                "set-sig-save",
+                                                "Save",
+                                                (!theme.touch).then(|| "Ctrl+Enter".into()),
+                                                ButtonVariant::Primary,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_signature(cx)
+                                            })),
                                         ),
                                 ),
                         );
@@ -12225,6 +12251,7 @@ impl Render for MailApp {
         // The empty state's placeholder sets it again if it is still shown.
         self.field_slot.clear();
         self.app_menu_bounds.set(None);
+        self.seal_recipient_fields();
         // A text field or an open menu gets the keys only while the window, not a
         // button tabbed to before, has focus. Under a dialog, buttons are out of Tab order.
         if self.active_input != ActiveInput::None || self.context_menu.is_some() {
