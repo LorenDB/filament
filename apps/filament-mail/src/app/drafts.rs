@@ -65,7 +65,10 @@ impl MailApp {
         Some((
             cfg.id.clone(),
             DraftContent {
-                from: Address::new(cfg.sender_name().unwrap_or(""), cfg.email.clone()),
+                from: match self.compose_identity() {
+                    Some(identity) => identity.address(),
+                    None => Address::new(cfg.sender_name().unwrap_or(""), cfg.email.clone()),
+                },
                 to: parse_address_list(self.compose_to.as_str()),
                 cc: parse_address_list(self.compose_cc.as_str()),
                 bcc: parse_address_list(self.compose_bcc.as_str()),
@@ -237,6 +240,7 @@ impl MailApp {
             reply_thread: self.compose_reply_thread.clone(),
             reply_suffix: self.compose_reply_suffix.clone(),
             reply_opened_rich: self.compose_reply_opened_rich,
+            from: self.compose_sender.email.clone(),
         }
     }
 
@@ -283,15 +287,10 @@ impl MailApp {
 
     // ---- signatures and quoting ---------------------------------------------------
 
-    /// The account's signature as it ends a message: the `-- ` marker line, then the text.
-    pub(super) fn signature_block(&self, account_id: &str) -> Option<String> {
-        let sig = self
-            .config
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)?
-            .signature_text()?;
-        Some(format!("-- \n{sig}"))
+    /// The signature of `from` (one of `account_id`'s addresses, empty for its own) as
+    /// it ends a message: the `-- ` marker line, then the text.
+    pub(super) fn signature_block(&self, account_id: &str, from: &str) -> Option<String> {
+        self.identity_signature_block(account_id, from)
     }
 
     /// What a reply typed in the reading pane sends: the text, the signature, and the
@@ -301,7 +300,8 @@ impl MailApp {
             return typed.to_string();
         };
         let mut body = typed.to_string();
-        if let Some(sig) = self.signature_block(&thread.account_id) {
+        let from = self.thread_reply_from(thread_id);
+        if let Some(sig) = self.signature_block(&thread.account_id, &from) {
             body.push_str("\n\n");
             body.push_str(&sig);
         }

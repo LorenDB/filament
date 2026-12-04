@@ -1,3 +1,4 @@
+use crate::identity::Identity;
 use crate::model::ProviderKind;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,11 @@ pub struct AccountConfig {
     /// Text added to the end of new messages and replies written from this account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Other addresses this account sends from (aliases). The account's own
+    /// `email`, `display_name` and `signature` stay its main address; see
+    /// `crate::identity`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<Identity>,
 }
 
 impl AccountConfig {
@@ -101,6 +107,7 @@ impl AccountConfig {
             auth: AuthConfig::Password { username: email },
             display_name: None,
             signature: None,
+            identities: Vec::new(),
         }
     }
 
@@ -125,6 +132,7 @@ impl AccountConfig {
             },
             display_name: None,
             signature: None,
+            identities: Vec::new(),
         }
     }
 
@@ -149,6 +157,7 @@ impl AccountConfig {
             },
             display_name: None,
             signature: None,
+            identities: Vec::new(),
         }
     }
 }
@@ -585,6 +594,63 @@ mod tests {
         assert!(!acc.server_saves_sent_copy());
         acc.provider = ProviderKind::Gmail;
         assert!(acc.server_saves_sent_copy());
+    }
+
+    #[test]
+    fn identities_round_trip_and_older_files_have_none() {
+        let dir = scratch_dir();
+        let path = dir.join("config.toml");
+        // A file written before identities existed: no aliases, nothing else lost.
+        std::fs::write(
+            &path,
+            r#"theme = "dark"
+
+[[accounts]]
+id = "a"
+label = "Work"
+email = "me@example.com"
+provider = "imap"
+imap_host = "imap.example.com"
+imap_port = 993
+smtp_host = "smtp.example.com"
+smtp_port = 465
+display_name = "Ada Lovelace"
+signature = "Ada"
+
+[accounts.auth]
+method = "password"
+username = "me@example.com"
+"#,
+        )
+        .unwrap();
+        let old = AppConfig::load_from(&path).unwrap();
+        assert!(old.accounts[0].identities.is_empty());
+        assert_eq!(old.accounts[0].signature.as_deref(), Some("Ada"));
+        // Saving it again writes no identities key.
+        old.save_to(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("identities"));
+
+        let mut cfg = sample();
+        cfg.accounts.push(AccountConfig::gmail_preset("g", "jo@gmail.com", ""));
+        cfg.accounts[0].identities = vec![
+            Identity::new("me+lists@example.com"),
+            Identity {
+                email: "support@example.com".to_string(),
+                name: Some("Example Support".to_string()),
+                signature: Some("The support team\nexample.com".to_string()),
+                reply_to: Some("tickets@example.com".to_string()),
+            },
+        ];
+        cfg.save_to(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("support@example.com"), "{raw}");
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert!(loaded.accounts[1].identities.is_empty());
+        // The account's own address stays its main one.
+        assert_eq!(loaded.accounts[0].email, "me@example.com");
+        assert_eq!(loaded.accounts[0].display_name.as_deref(), Some("Ada Lovelace"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -235,7 +235,10 @@ impl ActiveInput {
     pub(super) fn is_multiline(self) -> bool {
         matches!(
             self,
-            ActiveInput::QuickReply | ActiveInput::ComposeBody | ActiveInput::SettingsSignature
+            ActiveInput::QuickReply
+                | ActiveInput::ComposeBody
+                | ActiveInput::SettingsSignature
+                | ActiveInput::Identity(super::identities::IdentityField::Signature)
         )
     }
 
@@ -344,7 +347,8 @@ impl MailApp {
         self.compose_bcc.set_text(link.bcc.join(", "));
         self.compose_show_bcc = !link.bcc.is_empty();
         self.compose_subject.set_text(link.subject);
-        let body = match self.signature_block(&self.compose_account_id) {
+        let signature = self.signature_block(&self.compose_account_id, &self.compose_sender.email);
+        let body = match signature {
             Some(sig) if link.body.is_empty() => format!("\n\n{sig}"),
             Some(sig) => format!("{}\n\n{sig}", link.body),
             None => link.body,
@@ -920,18 +924,22 @@ impl MailApp {
                 m.item("Save as…", None, A::SaveAttachmentAs);
             }
             ContextTarget::ComposeFrom => {
-                for (idx, acc) in self.store.accounts.iter().enumerate() {
-                    m.item(format!("{} · {}", acc.label, acc.email), None, A::ComposeFrom(idx));
+                for (idx, choice) in self.sender_choices().iter().enumerate() {
+                    let label = format!("{} · {}", choice.account_label, choice.identity.email);
+                    let now = self.is_compose_from(choice).then(|| SharedString::from("current"));
+                    m.item(label, now, A::ComposeFrom(idx));
                 }
             }
             ContextTarget::ComposeMenu => {
                 m.item("Attach files\u{2026}", None, A::AttachToCompose);
                 m.item("Save draft", None, A::SaveComposeDraft);
-                if self.store.accounts.len() > 1 {
+                let choices = self.sender_choices();
+                if choices.len() > 1 {
                     m.separator();
-                    for (idx, acc) in self.store.accounts.iter().enumerate() {
-                        if acc.id != self.compose_account_id {
-                            m.item(format!("Send from {}", acc.label), None, A::ComposeFrom(idx));
+                    for (idx, choice) in choices.iter().enumerate() {
+                        if !self.is_compose_from(choice) {
+                            let label = format!("Send from {}", choice.identity.email);
+                            m.item(label, None, A::ComposeFrom(idx));
                         }
                     }
                 }
@@ -1303,8 +1311,12 @@ impl MailApp {
             }
             A::ComposeFromAccount => {
                 if let T::Account(Some(account)) = target {
+                    let fresh = !self.compose_open;
                     self.open_compose(cx);
-                    self.compose_account_id = account;
+                    self.set_compose_from(account, String::new(), cx);
+                    if fresh {
+                        self.mark_compose_baseline();
+                    }
                 }
             }
             A::SyncNow => self.trigger_sync(cx),
@@ -1436,12 +1448,7 @@ impl MailApp {
             A::Quit => {
                 self.run_command(Cmd::Quit, cx);
             }
-            A::ComposeFrom(idx) => {
-                if let Some(acc) = self.store.accounts.get(idx) {
-                    self.compose_account_id = acc.id.clone();
-                    cx.notify();
-                }
-            }
+            A::ComposeFrom(idx) => self.choose_compose_from(idx, cx),
             A::SpellReplace(idx) => self.replace_misspelling(idx, cx),
             A::SpellAddWord => self.add_misspelling_to_dictionary(cx),
         }

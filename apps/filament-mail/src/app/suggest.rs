@@ -17,9 +17,10 @@ impl MailApp {
         if let Some(cached) = self.contacts_cache.borrow().as_ref() {
             return cached.clone();
         }
+        // Every address of every account, aliases too, is left out.
         let mut mine: Vec<String> = Vec::new();
         for acc in &self.store.accounts {
-            mine.push(acc.email.clone());
+            mine.extend(self.store.self_emails(&acc.id));
         }
         let built = Arc::new(contacts::collect_contacts(&self.store.threads, &mine));
         *self.contacts_cache.borrow_mut() = Some(built.clone());

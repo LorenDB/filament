@@ -65,6 +65,8 @@ pub struct Account {
     pub email: String,
     pub provider: ProviderKind,
     pub status: AccountStatus,
+    /// The other addresses the account sends from (its settings' aliases).
+    pub identities: Vec<crate::identity::Identity>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -1092,10 +1094,15 @@ impl MailStore {
             .count()
     }
 
-    /// Our own addresses for `account_id`, for reply helpers.
+    /// Our own addresses for `account_id`, for reply helpers: the account's address
+    /// and every alias it sends from.
     pub fn self_emails(&self, account_id: &str) -> Vec<String> {
         self.account_by_id(account_id)
-            .map(|a| vec![a.email.clone()])
+            .map(|a| {
+                std::iter::once(a.email.clone())
+                    .chain(a.identities.iter().map(|i| i.email.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1660,6 +1667,7 @@ mod tests {
             email: ME.to_string(),
             provider: ProviderKind::Imap,
             status: AccountStatus::Connected,
+            identities: Vec::new(),
         };
         MailStore::new(vec![account], vec![t])
     }

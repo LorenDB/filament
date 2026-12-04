@@ -29,6 +29,8 @@ pub(super) enum Command {
     ReplyAll,
     /// Open the reply box in the full composer, or return it there.
     ExpandReply,
+    /// Open the composer's From menu: the address, and account, it sends from.
+    ChooseFrom,
     Forward,
     ForwardAsAttachment,
     Compose,
@@ -78,7 +80,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 47] = [
+    pub(super) const ALL: [Self; 48] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -92,6 +94,7 @@ impl Command {
         Self::Reply,
         Self::ReplyAll,
         Self::ExpandReply,
+        Self::ChooseFrom,
         Self::Forward,
         Self::ForwardAsAttachment,
         Self::Compose,
@@ -140,6 +143,7 @@ impl Command {
             Self::Reply => "reply",
             Self::ReplyAll => "reply_all",
             Self::ExpandReply => "expand_reply",
+            Self::ChooseFrom => "choose_from",
             Self::Forward => "forward",
             Self::ForwardAsAttachment => "forward_as_attachment",
             Self::Compose => "compose",
@@ -193,6 +197,7 @@ impl Command {
             Self::Reply => "Reply",
             Self::ReplyAll => "Reply all",
             Self::ExpandReply => "Expand reply / back to reply",
+            Self::ChooseFrom => "Choose the address to send from",
             Self::Forward => "Forward",
             Self::ForwardAsAttachment => "Forward as attachment",
             Self::Compose => "Compose new message",
@@ -245,6 +250,7 @@ impl Command {
             | Self::ZoomReset
             | Self::ToggleSidebar
             | Self::ExpandReply
+            | Self::ChooseFrom
             | Self::Quit => Scope::Global,
             _ => Scope::List,
         }
@@ -262,6 +268,8 @@ impl Command {
             Self::ReplyAll => &["ctrl-shift-r", "shift-r"],
             // Works while typing a reply and while the full composer is open.
             Self::ExpandReply => &["ctrl-shift-e"],
+            // In the composer, like Ctrl+Shift+E.
+            Self::ChooseFrom => &["alt-f"],
             Self::Forward => &["f"],
             Self::ForwardAsAttachment => &[],
             Self::Compose => &["ctrl-n"],

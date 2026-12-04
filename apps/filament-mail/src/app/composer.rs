@@ -602,7 +602,8 @@ impl MailApp {
         ))
     }
 
-    /// The From row: the sending account, a menu of the others when there are any.
+    /// The From row: the sending account and address, a menu of every other address
+    /// (aliases, and other accounts) when there are any.
     fn render_from_row(
         &self,
         theme: &FilamentTheme,
@@ -615,10 +616,17 @@ impl MailApp {
             .iter()
             .position(|a| a.id == self.compose_account_id);
         let (name, email, color) = match account.map(|i| (i, &self.store.accounts[i])) {
-            Some((i, acc)) => (acc.label.clone(), acc.email.clone(), theme.account_color(i)),
+            Some((i, acc)) => {
+                let email = self
+                    .compose_identity()
+                    .map(|id| id.email)
+                    .unwrap_or_else(|| acc.email.clone());
+                (acc.label.clone(), email, theme.account_color(i))
+            }
             None => ("No account".to_string(), String::new(), theme.mute),
         };
-        let choosable = self.store.accounts.len() > 1;
+        let choosable = self.sender_choices().len() > 1;
+        let button = self.compose_sender.button.clone();
         let menu_open = self
             .context_menu
             .as_ref()
@@ -631,8 +639,9 @@ impl MailApp {
             .gap(px(8.0))
             .px(px(8.0))
             .ml(px(-8.0))
-            .h(theme.sp(30.0))
+            .h(theme.target(30.0))
             .min_w_0()
+            .relative()
             .when(menu_open, |d| d.bg(theme.hover))
             .child(div().flex_shrink_0().size(px(8.0)).bg(color))
             .child(
@@ -657,7 +666,13 @@ impl MailApp {
                 d.cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
                     .active(|s| s.bg(theme.pressed))
+                    .fl_focusable(theme)
                     .child(fl_icon(Icon::ChevronDown, 14.0, theme.mute))
+                    .child(
+                        canvas(move |bounds, _, _| button.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -665,6 +680,12 @@ impl MailApp {
                             this.open_context_menu(ev.position, ContextTarget::ComposeFrom, cx);
                         }),
                     )
+                    // Enter or Space on the focused button; the pointer opens it on press.
+                    .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                        if ev.is_keyboard() {
+                            this.open_context_menu(ev.position(), ContextTarget::ComposeFrom, cx);
+                        }
+                    }))
             });
         envelope_frame("From", false, false, self.envelope_row_h(theme), theme, gutter)
             .child(div().flex_1().min_w_0().flex().items_center().child(sender))

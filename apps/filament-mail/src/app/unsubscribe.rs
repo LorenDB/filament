@@ -156,11 +156,16 @@ impl MailApp {
             return;
         };
         let sender = Self::sender_key(&msg);
-        let (address, account_label) = self
+        let (mut address, account_label) = self
             .store
             .account_by_id(&account_id)
             .map(|a| (a.email.clone(), a.label.clone()))
             .unwrap_or_default();
+        // The alias the list mail came to, which is the address on the list.
+        let alias = self.reply_from(&account_id, Some(&msg));
+        if !alias.is_empty() {
+            address = alias;
+        }
         let archivable = self.archivable_from(&account_id, &sender).len();
         self.unsubscribe_dialog = Some(UnsubscribeDialog {
             host: host_of(&method),
@@ -264,6 +269,7 @@ impl MailApp {
             attachments: Vec::new(),
             references: Vec::new(),
             in_reply_to: None,
+            identity: cfg.alias_identity(&dialog.address),
         };
         self.sends_in_flight += 1;
         self.set_status(format!(
@@ -300,10 +306,7 @@ impl MailApp {
 
     /// Records the sent request in Sent, here and on the server.
     fn file_unsubscribe_mail(&mut self, cfg: &AccountConfig, draft: &SendDraft, sent: SentMessage) {
-        let from = Address::new(
-            cfg.sender_name().unwrap_or(&cfg.label).to_string(),
-            cfg.email.clone(),
-        );
+        let from = draft.sender(cfg);
         let to = draft
             .to
             .iter()

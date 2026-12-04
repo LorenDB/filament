@@ -12,6 +12,7 @@ use lettre::message::{
     Attachment as LettreAttachment, Body, Mailbox, MultiPart, SinglePart,
     header::{self, ContentTransferEncoding, ContentType},
 };
+use lettre::address::Envelope;
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Message as LettreMessage, SmtpTransport, Transport};
 use std::collections::HashSet;
@@ -1871,6 +1872,32 @@ pub fn sender_mailbox(cfg: &AccountConfig) -> anyhow::Result<Mailbox> {
     Ok(Mailbox::new(cfg.sender_name().map(str::to_string), address))
 }
 
+/// The From mailbox of `draft`: the alias it goes out as, else the account's.
+fn draft_from_mailbox(cfg: &AccountConfig, draft: &SendDraft) -> anyhow::Result<Mailbox> {
+    let Some(alias) = &draft.identity else {
+        return sender_mailbox(cfg);
+    };
+    let address = alias
+        .email
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid sender address: {}", alias.email))?;
+    Ok(Mailbox::new(alias.sender_name().map(str::to_string), address))
+}
+
+/// The SMTP envelope for `message`: every recipient (Bcc included), with MAIL FROM
+/// the account's own address even when the From header is an alias. Providers let
+/// an alias set up with them stand in From, but many refuse a MAIL FROM other than
+/// the address that signed in, and bounces belong to the account that sent.
+pub fn smtp_envelope(cfg: &AccountConfig, message: &LettreMessage) -> anyhow::Result<Envelope> {
+    let from: lettre::Address = cfg
+        .email
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid sender address: {}", cfg.email))?;
+    Envelope::new(Some(from), message.envelope().to().to_vec()).context("building the SMTP envelope")
+}
+
 /// Builds the outgoing message with the given Message-ID (bare or
 /// bracketed). The Bcc header is kept so the result can serve as the Sent
 /// copy; strip it (see [`wire_copy`]) before handing it to SMTP.
@@ -1921,11 +1948,17 @@ fn build_message_with_parts(
 ) -> anyhow::Result<LettreMessage> {
     let message_id = bracket_msg_id(message_id).context("invalid Message-ID")?;
     let mut builder = LettreMessage::builder()
-        .from(sender_mailbox(cfg)?)
+        .from(draft_from_mailbox(cfg, draft)?)
         .subject(draft.subject.clone())
         .date(SystemTime::now())
         .message_id(Some(message_id))
         .keep_bcc();
+    if let Some(reply_to) = draft.identity.as_ref().and_then(|i| i.reply_to_text()) {
+        let mailbox: Mailbox = reply_to
+            .parse()
+            .with_context(|| format!("invalid Reply-To address: {reply_to}"))?;
+        builder = builder.reply_to(mailbox);
+    }
 
     let parent = draft
         .in_reply_to
@@ -2068,8 +2101,11 @@ pub fn send_smtp(
     secret: &str,
     draft: &SendDraft,
 ) -> anyhow::Result<SentMessage> {
-    let message_id = generate_message_id(&cfg.email);
+    // Named after the address it is from, so an alias doesn't give away the account's domain.
+    let from_email = draft.identity.as_ref().map_or(cfg.email.as_str(), |i| i.email.as_str());
+    let message_id = generate_message_id(from_email);
     let email = build_outgoing_message(cfg, draft, &message_id)?;
+    let envelope = smtp_envelope(cfg, &email)?;
 
     let creds = Credentials::new(username_for_account(cfg).to_string(), secret.to_string());
     let transport_builder = if cfg.smtp_port == 465 {
@@ -2086,7 +2122,7 @@ pub fn send_smtp(
     }
     let mailer = mailer.build();
     mailer
-        .send(&wire_copy(&email))
+        .send_raw(&envelope, &wire_copy(&email).formatted())
         .context("sending message over SMTP")?;
     Ok(SentMessage {
         message_id,
@@ -2317,6 +2353,7 @@ mod tests {
             attachments: Vec::new(),
             in_reply_to: Some("parent@example.org".to_string()),
             references: vec!["root@example.org".to_string(), "<parent@example.org>".to_string()],
+            identity: None,
         }
     }
 
@@ -2651,6 +2688,47 @@ mod tests {
         assert_ne!(enc(too_long.as_bytes()), ContentTransferEncoding::SevenBit);
         assert_ne!(enc(b"Subject: x\n\nbare lf\n"), ContentTransferEncoding::SevenBit);
         assert_ne!(enc(b"Subject: x\r\n\r\nnul\0\r\n"), ContentTransferEncoding::SevenBit);
+    }
+
+    #[test]
+    fn aliases_go_in_from_and_reply_to_but_not_the_envelope() {
+        let mut cfg = account(Some("Ada Lovelace"));
+        cfg.identities = vec![crate::identity::Identity {
+            email: "support@example.com".to_string(),
+            name: Some("Example Support".to_string()),
+            signature: None,
+            reply_to: Some("Tickets <tickets@example.com>".to_string()),
+        }];
+        let mut d = draft();
+        d.identity = cfg.alias_identity("SUPPORT@example.com");
+        let msg = build_outgoing_message(&cfg, &d, "alias@example.com").unwrap();
+        let h = msg.headers();
+        let from = h.get_raw("From").unwrap();
+        assert!(from.contains("Example Support") && from.contains("<support@example.com>"), "{from}");
+        let reply_to = h.get_raw("Reply-To").unwrap();
+        assert!(reply_to.contains("<tickets@example.com>"), "{reply_to}");
+        // The account signs in and sends as itself: MAIL FROM is its own address,
+        // and every recipient is still on the envelope.
+        let envelope = smtp_envelope(&cfg, &msg).unwrap();
+        assert_eq!(envelope.from().map(|a| a.to_string()).as_deref(), Some("me@example.com"));
+        let to: Vec<String> = envelope.to().iter().map(|a| a.to_string()).collect();
+        assert_eq!(to, ["bob@example.org", "secret@example.org"]);
+        // The Sent copy says who it was from.
+        assert_eq!(d.sender(&cfg).display_full(), "Example Support <support@example.com>");
+
+        // An alias without a name of its own goes out with the account's, and
+        // without Reply-To; the account itself stays as it was.
+        let mut plain = cfg.clone();
+        plain.identities = vec![crate::identity::Identity::new("me+lists@example.com")];
+        d.identity = plain.alias_identity("me+lists@example.com");
+        let msg = build_outgoing_message(&plain, &d, "alias2@example.com").unwrap();
+        let from = msg.headers().get_raw("From").unwrap();
+        assert!(from.contains("Ada Lovelace") && from.contains("<me+lists@example.com>"), "{from}");
+        assert_eq!(msg.headers().get_raw("Reply-To"), None);
+        d.identity = None;
+        let msg = build_outgoing_message(&plain, &d, "own@example.com").unwrap();
+        assert!(msg.headers().get_raw("From").unwrap().contains("<me@example.com>"));
+        assert_eq!(smtp_envelope(&plain, &msg).unwrap().from().unwrap().to_string(), "me@example.com");
     }
 
     #[test]

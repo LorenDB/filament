@@ -1,3 +1,4 @@
+use crate::identity::Identity;
 use crate::model::{
     Account, AccountStatus, Address, Attachment, BodyBlock, FolderRole, MailStore, MailboxInfo,
     Message, ProviderKind, Thread,
@@ -11,6 +12,13 @@ pub fn seed_store() -> MailStore {
             email: "jordan@northwind.example".to_string(),
             provider: ProviderKind::Imap,
             status: AccountStatus::Connected,
+            // Jordan also answers the shop's support address.
+            identities: vec![Identity {
+                email: "support@northwind.example".to_string(),
+                name: Some("Northwind Support".to_string()),
+                signature: Some("Northwind Supply · Customer support\nhelp.northwind.example".to_string()),
+                reply_to: None,
+            }],
         },
         Account {
             id: "gmail".to_string(),
@@ -18,6 +26,7 @@ pub fn seed_store() -> MailStore {
             email: "jordan@mailbox.example".to_string(),
             provider: ProviderKind::Gmail,
             status: AccountStatus::Connected,
+            identities: Vec::new(),
         },
         Account {
             id: "outlook".to_string(),
@@ -29,6 +38,7 @@ pub fn seed_store() -> MailStore {
                  inactivity. Add the account again and approve access in the browser."
                     .to_string(),
             ),
+            identities: Vec::new(),
         },
     ];
 
@@ -315,6 +325,42 @@ pub fn seed_store() -> MailStore {
                 imap_uid: None,
                 imap_mailbox: None,
                 message_id: None,
+                sort_epoch: 17,
+                ..Default::default()
+            }],
+        },
+        // Sent to the Mail account's support@ alias: a reply goes out from it.
+        Thread {
+            id: "thr-10".to_string(),
+            account_id: "mail".to_string(),
+            folder: FolderRole::Inbox,
+            imap_mailbox: None,
+            subject: "Lamp from order NS-18390 arrived with a cracked shade".to_string(),
+            snippet: "The shade was cracked when I opened the box. Could you send a replacement?"
+                .to_string(),
+            last_timestamp: "Yesterday".to_string(),
+            unread: true,
+            flagged: false,
+            messages: vec![Message {
+                id: "msg-112".to_string(),
+                from: Address::new("Mara Okafor", "mara.okafor@fastmail.example"),
+                to: vec![Address::new("Northwind Support", "support@northwind.example")],
+                cc: vec![],
+                timestamp: "Yesterday 17:48".to_string(),
+                body_blocks: vec![
+                    BodyBlock::Paragraph("Hello,".to_string()),
+                    BodyBlock::Paragraph(
+                        "The table lamp from order NS-18390 came today, and the shade was cracked when I opened the box. The base is fine. Could you send a replacement shade?"
+                            .to_string(),
+                    ),
+                    BodyBlock::Paragraph("Thanks, Mara".to_string()),
+                ],
+                raw_html: None,
+                has_remote_images: false,
+                attachments: vec![],
+                imap_uid: None,
+                imap_mailbox: None,
+                message_id: Some("ns-18390-shade@fastmail.example".to_string()),
                 sort_epoch: 17,
                 ..Default::default()
             }],

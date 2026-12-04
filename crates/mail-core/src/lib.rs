@@ -5,6 +5,7 @@ pub mod config;
 pub mod contacts;
 pub mod drafts;
 pub mod empty_folder;
+pub mod identity;
 pub mod imap_smtp;
 pub mod imap_worker;
 pub mod inbox_watch;
@@ -26,6 +27,7 @@ pub mod unsubscribe;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
 pub use drafts::ReplyCompose;
+pub use identity::Identity;
 pub use mime::{ParsedAttachment, is_synthetic_plain_html};
 pub use model::{
     Account, AccountStatus, Address, Attachment, BodyBlock, FilterMode, Folder, FolderRole,

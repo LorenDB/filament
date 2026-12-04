@@ -7,6 +7,7 @@ mod drawer_folders;
 mod empty_folder;
 mod find;
 mod folders;
+mod identities;
 mod image_attachments;
 mod image_viewer;
 mod ime;
@@ -113,6 +114,8 @@ enum ActiveInput {
     AddSmtpHost,
     SettingsDisplayName,
     SettingsSignature,
+    /// A field of the alias form in Settings → Accounts.
+    Identity(identities::IdentityField),
     Find,
     FolderName,
     /// The filter box of the Move to dialog.
@@ -168,6 +171,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Expand reply / back to reply",
         command: Command::ExpandReply,
+    },
+    PaletteCommand {
+        label: "Choose the address to send from",
+        command: Command::ChooseFrom,
     },
     PaletteCommand {
         label: "Find in conversation",
@@ -978,6 +985,8 @@ pub struct MailApp {
     /// `compose_rich_html` as the reply was expanded, so leaving the format
     /// toggle alone does not change how the reply box sends.
     compose_reply_opened_rich: bool,
+    /// Which of the account's addresses the composer sends from.
+    compose_sender: identities::ComposeSender,
     /// Bumped by every edit; the autosave timer only runs for the latest.
     autosave_generation: u64,
     reply_autosave_generation: u64,
@@ -1170,6 +1179,8 @@ pub struct MailApp {
     /// Account whose signature is being edited in Settings → Writing.
     signature_edit: Option<String>,
     signature_buffer: TextBuffer,
+    /// The alias being added or edited in Settings → Accounts.
+    identity_editor: identities::IdentityEditor,
     /// Keys in effect, from defaults plus `config.shortcuts`.
     keymap: Keymap,
     /// Settings → Shortcuts is waiting for a key to add to this command.
@@ -1231,11 +1242,15 @@ struct ComposeSnapshot {
     reply_thread: Option<String>,
     reply_suffix: Option<String>,
     reply_opened_rich: bool,
+    /// The alias it is from (`ComposeSender::email`).
+    from: String,
 }
 
 /// A reply the reply box is ready to send.
 struct OutgoingReply {
     account_id: String,
+    /// The alias it goes out as; empty for the account's own address.
+    from: String,
     to: String,
     cc: String,
     bcc: String,
@@ -1292,6 +1307,7 @@ fn build_accounts_from_config(cfg: &AppConfig) -> Vec<Account> {
                 email: acc.email.clone(),
                 provider: acc.provider,
                 status,
+                identities: acc.identities.clone(),
             }
         })
         .collect()
@@ -1521,6 +1537,7 @@ impl MailApp {
             compose_reply_thread: None,
             compose_reply_suffix: None,
             compose_reply_opened_rich: false,
+            compose_sender: identities::ComposeSender::default(),
             autosave_generation: 0,
             reply_autosave_generation: 0,
             pending_sends: Vec::new(),
@@ -1648,6 +1665,7 @@ impl MailApp {
             settings_name_buffer: TextBuffer::new(),
             signature_edit: None,
             signature_buffer: TextBuffer::new(),
+            identity_editor: identities::IdentityEditor::default(),
             keymap,
             shortcut_recording: None,
             window_state: None,
@@ -3870,15 +3888,14 @@ impl MailApp {
         // fails, the store is reloaded from the DB (dropping it) and the
         // text and attachments are restored. A quote-only body has nothing
         // new to show above the message it answers.
-        if self
-            .store
-            .append_reply_with_attachments(&id, &typed, att_metas)
-            .is_none()
-            && self.store.threads.iter().all(|t| t.id != id)
-        {
+        let appended = self.store.append_reply_with_attachments(&id, &typed, att_metas);
+        if appended.is_none() && self.store.threads.iter().all(|t| t.id != id) {
             self.set_error_in(ErrorScope::Reader, "Reply NOT sent: that conversation is no longer open");
             cx.notify();
             return;
+        }
+        if appended.is_some() {
+            self.stamp_sent_from(&id, &outgoing.account_id, &outgoing.from);
         }
 
         self.quick_reply_draft.clear();
@@ -3915,6 +3932,7 @@ impl MailApp {
             attachments: attachments.clone(),
             references: outgoing.references,
             in_reply_to: outgoing.in_reply_to,
+            identity: cfg.alias_identity(&outgoing.from),
         };
         let origin = SendOrigin::QuickReply {
             thread_id: id,
@@ -3979,6 +3997,7 @@ impl MailApp {
             };
             return Some(OutgoingReply {
                 account_id: full.account_id.clone(),
+                from: full.from.clone(),
                 to: full.to.clone(),
                 cc: full.cc.clone(),
                 bcc: full.bcc.clone(),
@@ -4003,6 +4022,7 @@ impl MailApp {
         let (in_reply_to, references) = thread.reply_headers();
         Some(OutgoingReply {
             account_id: thread.account_id.clone(),
+            from: self.thread_reply_from(thread_id),
             to,
             cc: String::new(),
             bcc: String::new(),
@@ -4094,6 +4114,16 @@ impl MailApp {
             (body, Some(suffix), cursor)
         };
         self.compose_reply_suffix = suffix;
+        let from = match &existing {
+            Some(full) => full.from.clone(),
+            None => self.thread_reply_from(&thread_id),
+        };
+        let signature = self.identity_signature_block(&self.compose_account_id, &from);
+        let tail = self
+            .compose_reply_suffix
+            .as_deref()
+            .map(|s| identities::tail_after_signature(s, signature.as_deref()));
+        self.begin_compose_sender(from, tail);
         self.compose_reply_opened_rich = self.compose_rich_html;
         self.compose_body.set_text(body);
         self.compose_body.buffer.place_cursor(cursor, false);
@@ -4148,6 +4178,9 @@ impl MailApp {
                 &account,
                 &to,
                 &subject,
+            ) || !mail_core::identity::same_address(
+                &self.compose_sender.email,
+                &self.thread_reply_from(thread_id),
             ),
             None => true,
         };
@@ -4170,6 +4203,7 @@ impl MailApp {
             in_reply_to: self.compose_in_reply_to.clone(),
             references: self.compose_references.clone(),
             suffix,
+            from: self.compose_sender.email.clone(),
         });
         ReturnedReply {
             body: typed,
@@ -4313,10 +4347,17 @@ impl MailApp {
         }
         self.compose_open = true;
         self.ensure_spell_checker(cx);
-        if let Some(acc) = &self.active_account {
-            self.compose_account_id = acc.clone();
+        if let Some(acc) = self.active_account.clone() {
+            if fresh {
+                self.compose_account_id = acc;
+            } else if acc != self.compose_account_id {
+                self.set_compose_from(acc, String::new(), cx);
+            }
         }
-        if fresh && let Some(sig) = self.signature_block(&self.compose_account_id) {
+        if fresh {
+            self.begin_compose_sender(String::new(), Some(String::new()));
+        }
+        if fresh && let Some(sig) = self.signature_block(&self.compose_account_id, "") {
             self.compose_body.set_text(format!("\n\n{sig}"));
         }
         self.mark_compose_baseline();
@@ -4328,6 +4369,8 @@ impl MailApp {
     fn compose_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.compose_account_id.hash(&mut h);
+        self.compose_sender.email.to_ascii_lowercase().hash(&mut h);
         self.compose_to.as_str().hash(&mut h);
         self.compose_cc.as_str().hash(&mut h);
         self.compose_bcc.as_str().hash(&mut h);
@@ -4422,6 +4465,8 @@ impl MailApp {
         self.compose_kind = ComposeKind::Draft;
         self.compose_draft = Some((account_id.clone(), msg.id.clone()));
         self.compose_saved = None;
+        let from = self.canonical_from(&account_id, &msg.from.email);
+        self.begin_compose_sender(from, None);
         self.compose_account_id = account_id;
         self.compose_to.set_text(to_text);
         self.compose_cc.set_text(cc_text);
@@ -4446,6 +4491,7 @@ impl MailApp {
     fn open_forward_draft(
         &mut self,
         account_id: String,
+        from: String,
         subject: String,
         body: String,
         attachments: Vec<PathBuf>,
@@ -4466,7 +4512,8 @@ impl MailApp {
         self.compose_show_cc = false;
         self.compose_show_bcc = false;
         self.compose_subject.set_text(subject);
-        let body = match self.signature_block(&self.compose_account_id) {
+        self.begin_compose_sender(from.clone(), Some(body.clone()));
+        let body = match self.signature_block(&self.compose_account_id, &from) {
             Some(sig) => format!("\n\n{sig}{body}"),
             None => body,
         };
@@ -4536,6 +4583,7 @@ impl MailApp {
         let header_id = msg.message_id.clone();
         let row_id = msg.id.clone();
         let account_id = thread.account_id.clone();
+        let from = self.reply_from(&account_id, Some(msg));
         self.set_status("Fetching the original message…");
         cx.notify();
 
@@ -4556,7 +4604,8 @@ impl MailApp {
             let result = job.await.and_then(|r| r);
             let _ = this.update(cx, |app, cx| match result {
                 Ok(path) => {
-                    app.open_forward_draft(account_id, fwd_subject, String::new(), vec![path], cx);
+                    let body = String::new();
+                    app.open_forward_draft(account_id, from, fwd_subject, body, vec![path], cx);
                     app.set_status("Original message attached");
                 }
                 Err(err) => {
@@ -4732,6 +4781,7 @@ impl MailApp {
                 &body,
                 att_metas,
             ) {
+                self.stamp_sent_from(&thread_id, &account_id, &snapshot.from);
                 if let Some(thread) = snapshot.reply_thread.clone() {
                     self.clear_quick_reply_thread(&thread);
                 }
@@ -4783,6 +4833,7 @@ impl MailApp {
             attachments: snapshot.attachments.clone(),
             references: snapshot.references.clone(),
             in_reply_to: snapshot.in_reply_to.clone(),
+            identity: cfg.alias_identity(&snapshot.from),
         };
 
         if let Some(thread) = snapshot.reply_thread.clone() {
@@ -4812,6 +4863,7 @@ impl MailApp {
         self.compose_reply_thread = None;
         self.compose_reply_suffix = None;
         self.compose_reply_opened_rich = false;
+        self.begin_compose_sender(String::new(), None);
         self.autosave_generation += 1;
         self.compose_discard_prompt = false;
         self.compose_error = None;
@@ -4844,6 +4896,7 @@ impl MailApp {
         self.compose_reply_thread = snap.reply_thread;
         self.compose_reply_suffix = snap.reply_suffix;
         self.compose_reply_opened_rich = snap.reply_opened_rich;
+        self.begin_compose_sender(snap.from, None);
         self.compose_discard_prompt = false;
         self.compose_open = true;
         self.active_input = ActiveInput::ComposeBody;
@@ -4939,10 +4992,7 @@ impl MailApp {
             SendOrigin::Compose(_) => None,
             SendOrigin::QuickReply { thread_key, .. } => thread_key.clone(),
         };
-        let from = Address::new(
-            cfg.sender_name().unwrap_or(&cfg.label).to_string(),
-            cfg.email.clone(),
-        );
+        let from = draft.sender(&cfg);
         let to: Vec<Address> = draft.to.iter().map(|e| Address::from_email(e.clone())).collect();
         let sent_attachments = if draft.attachments.is_empty() {
             Vec::new()
@@ -4983,6 +5033,9 @@ impl MailApp {
                     &draft.body_text,
                     att_metas,
                 ) {
+                    if let Some(identity) = &draft.identity {
+                        self.stamp_sent_from(&thread_id, &cfg.id, &identity.email);
+                    }
                     if let Some(row_id) = &local_row_id
                         && let Some(thread) =
                             self.store.threads.iter_mut().find(|t| t.id == thread_id)
@@ -5034,7 +5087,7 @@ impl MailApp {
             .filter_map(|p| imap_smtp::read_attachments_from_paths(std::slice::from_ref(p)).ok())
             .flatten()
             .collect();
-        let from = Address::new(cfg.sender_name().unwrap_or(&cfg.label).to_string(), cfg.email.clone());
+        let from = draft.sender(cfg);
         let saved = db
             .record_local_draft_content(
                 &cfg.id,
@@ -6095,6 +6148,7 @@ impl MailApp {
             }
             Command::ReplyAll => self.open_reply_all_compose(cx),
             Command::ExpandReply => self.toggle_reply_composer(cx),
+            Command::ChooseFrom => self.open_from_menu(cx),
             Command::Forward => self.open_forward_compose(cx),
             Command::ForwardAsAttachment => self.open_forward_as_attachment(None, cx),
             Command::Compose => self.open_compose(cx),
@@ -6228,6 +6282,7 @@ impl MailApp {
             ActiveInput::AddSmtpHost => Some(&self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&self.settings_name_buffer),
             ActiveInput::SettingsSignature => Some(&self.signature_buffer),
+            ActiveInput::Identity(field) => Some(self.identity_editor.buffer(field)),
             ActiveInput::Find => Some(&self.find_query),
             ActiveInput::FolderName => Some(&self.folder_name),
             ActiveInput::MoveFilter => Some(&self.move_filter),
@@ -6253,6 +6308,7 @@ impl MailApp {
             ActiveInput::AddSmtpHost => Some(&mut self.add_smtp_host),
             ActiveInput::SettingsDisplayName => Some(&mut self.settings_name_buffer),
             ActiveInput::SettingsSignature => Some(&mut self.signature_buffer),
+            ActiveInput::Identity(field) => Some(self.identity_editor.buffer_mut(field)),
             ActiveInput::Find => Some(&mut self.find_query),
             ActiveInput::FolderName => Some(&mut self.folder_name),
             ActiveInput::MoveFilter => Some(&mut self.move_filter),
@@ -6285,6 +6341,7 @@ impl MailApp {
                 self.autosave_compose_soon(cx)
             }
             ActiveInput::QuickReply => self.autosave_quick_reply_soon(cx),
+            ActiveInput::Identity(_) => self.identity_editor.clear_error(),
             _ => {}
         }
         cx.notify();
@@ -6737,6 +6794,10 @@ impl MailApp {
                 return;
             }
 
+            if key == "tab" && self.identity_tab(ks.modifiers.shift, cx) {
+                return;
+            }
+
             if key == "tab" && (self.add_account_open || self.show_onboarding) {
                 let leaving_email = self.active_input == ActiveInput::AddEmail;
                 let order = self.add_tab_order();
@@ -6828,6 +6889,7 @@ impl MailApp {
                     }
                     ActiveInput::SettingsDisplayName => self.save_settings_display_name(cx),
                     ActiveInput::SettingsSignature => self.save_signature(cx),
+                    ActiveInput::Identity(_) => self.save_identity_edit(cx),
                     ActiveInput::Find => self.find_step(if ks.modifiers.shift { -1 } else { 1 }, cx),
                     ActiveInput::FolderName => self.submit_folder_dialog(cx),
                     ActiveInput::Palette | ActiveInput::MoveFilter | ActiveInput::None => {}
@@ -9929,7 +9991,13 @@ impl MailApp {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(fl_chip(format!("to {reply_to}"), false, theme))
+                    .child({
+                        let line = match self.quick_reply_alias(&thread.id) {
+                            Some(from) => format!("to {reply_to} · from {from}"),
+                            None => format!("to {reply_to}"),
+                        };
+                        fl_chip(line, false, theme).min_w_0().overflow_hidden().text_ellipsis()
+                    })
                     .child(
                         div()
                             .flex()
@@ -11185,6 +11253,7 @@ impl MailApp {
                                     ),
                             );
                         }
+                        card = card.child(self.render_account_identities(acc, mobile, theme, cx));
                         col = col.child(card);
                     }
                 }

@@ -10,6 +10,7 @@
 use super::*;
 use super::context_menu::ContextAction;
 use mail_core::ReplyFields;
+use mail_core::identity::reply_message;
 
 impl MailApp {
     /// `message_id` unless it is the open conversation's newest message, which the
@@ -65,10 +66,13 @@ impl MailApp {
         };
         let t = &self.store.threads[idx];
         let self_emails = self.store.self_emails(&t.account_id);
-        let fields = match message_id
+        let chosen = message_id
             .as_deref()
-            .and_then(|id| t.messages.iter().find(|m| m.id == id))
-        {
+            .and_then(|id| t.messages.iter().find(|m| m.id == id));
+        // Sent from the address the answered message went to.
+        let answered = chosen.or_else(|| reply_message(t, &self_emails));
+        let from = self.reply_from(&t.account_id, answered);
+        let fields = match chosen {
             Some(msg) => msg.reply_fields(&self_emails, all),
             None => {
                 let (in_reply_to, references) = t.reply_headers();
@@ -107,11 +111,12 @@ impl MailApp {
         self.compose_subject.set_text(subj);
         // Reply above the signature, with the message it answers quoted below.
         let mut body = String::from("\n\n");
-        if let Some(sig) = self.signature_block(&self.compose_account_id) {
+        if let Some(sig) = self.signature_block(&self.compose_account_id, &from) {
             body.push_str(&sig);
             body.push_str("\n\n");
         }
         body.push_str(&fields.quote);
+        self.begin_compose_sender(from, Some(format!("\n\n{}", fields.quote)));
         self.compose_body.set_text(body);
         self.compose_attachments.clear();
         self.compose_in_reply_to = fields.in_reply_to;
@@ -144,7 +149,8 @@ impl MailApp {
             }
             None => (String::from("\n\n---------- Forwarded message ----------\n"), Vec::new()),
         };
+        let from = self.reply_from(&t.account_id, msg);
         let account_id = t.account_id.clone();
-        self.open_forward_draft(account_id, subj, quoted, forward_attachments, cx);
+        self.open_forward_draft(account_id, from, subj, quoted, forward_attachments, cx);
     }
 }

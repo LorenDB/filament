@@ -16,6 +16,9 @@ pub struct SendDraft {
     /// The thread's Message-ID chain, oldest first, for the References
     /// header. The In-Reply-To parent is appended if missing.
     pub references: Vec<String>,
+    /// The alias the message goes out as (From, and Reply-To when it has one),
+    /// from `AccountConfig::alias_identity`. `None` sends as the account itself.
+    pub identity: Option<crate::identity::Identity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -193,6 +193,7 @@ impl DraftContent {
             attachments,
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
+            identity: None,
         }
     }
 }
@@ -389,11 +390,12 @@ impl MailDb {
         cfg: &crate::config::AccountConfig,
         message_id: &str,
     ) -> anyhow::Result<Option<(String, Vec<u8>)>> {
-        type Row = (String, String, String, String, String, String, Option<String>, Option<String>);
+        type Row = (String, String, String, String, String, String, Option<String>, Option<String>, String);
         let row: Option<Row> = self
             .conn
             .query_row(
-                "SELECT id, to_json, cc_json, bcc_json, subject, draft_text, in_reply_to, references_hdr
+                "SELECT id, to_json, cc_json, bcc_json, subject, draft_text, in_reply_to, references_hdr,
+                        from_json
                  FROM messages
                  WHERE account_id = ?1 AND message_id = ?2 AND folder = 'drafts'
                    AND imap_mailbox = '' AND imap_uid <= 0 AND draft_text IS NOT NULL
@@ -409,13 +411,15 @@ impl MailDb {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, to, cc, bcc, subject, body, in_reply_to, refs)) = row else {
+        let Some((id, to, cc, bcc, subject, body, in_reply_to, refs, from)) = row else {
             return Ok(None);
         };
+        let from: Address = serde_json::from_str(&from).unwrap_or_default();
         let list = |json: &str| -> Vec<Address> { serde_json::from_str(json).unwrap_or_default() };
         let attachments: Vec<(String, String, Vec<u8>)> = self.load_all_attachments_for_message(&id)?;
         let content = DraftContent {
@@ -431,7 +435,9 @@ impl MailDb {
                 .map(|r| r.split_whitespace().map(str::to_string).collect())
                 .unwrap_or_default(),
         };
-        let draft = content.to_send_draft(&cfg.id, Vec::new());
+        let mut draft = content.to_send_draft(&cfg.id, Vec::new());
+        // The server's copy is from the alias the draft is written from.
+        draft.identity = cfg.alias_identity(&from.email);
         let message =
             imap_smtp::build_outgoing_message_with_parts(cfg, &draft, message_id, &attachments)?;
         Ok(Some((id, message.formatted())))
@@ -476,6 +482,9 @@ pub struct ReplyCompose {
     pub references: Vec<String>,
     #[serde(default)]
     pub suffix: Option<String>,
+    /// The address it is sent from, one of the account's; empty for the account's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from: String,
 }
 
 impl MailDb {
@@ -622,6 +631,7 @@ mod tests {
             attachments: Vec::new(),
             in_reply_to: Some("<parent@x.com>".into()),
             references: vec!["<root@x.com>".into(), "<parent@x.com>".into()],
+            identity: None,
         };
         let from = Address::new("Me", "me@example.com");
         let id = db
@@ -704,6 +714,39 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_keeps_the_alias_it_is_written_from() {
+        let (mut db, dir) = db();
+        let mut c = content("from the help desk");
+        c.from = Address::new("Example Support", "support@example.com");
+        let first = db.save_local_draft("acc", None, c.clone()).unwrap();
+        c.body_text = "edited".into();
+        let saved = db.save_local_draft("acc", Some(&first.id), c).unwrap();
+        let threads = db.load_threads().unwrap();
+        let draft = threads
+            .iter()
+            .flat_map(|t| &t.messages)
+            .find(|m| m.id == saved.id)
+            .unwrap();
+        assert_eq!(draft.from, Address::new("Example Support", "support@example.com"));
+
+        // The copy for the server's Drafts folder is from the alias too, while it is
+        // still one of the account's.
+        let mut cfg = crate::config::AccountConfig::imap_preset("acc", "me@example.com");
+        cfg.identities = vec![crate::identity::Identity {
+            name: Some("Example Support".into()),
+            ..crate::identity::Identity::new("support@example.com")
+        }];
+        let (_, raw) = db.pending_draft_raw(&cfg, &saved.message_id).unwrap().unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("From: \"Example Support\" <support@example.com>")
+            || text.contains("From: Example Support <support@example.com>"), "{text}");
+        cfg.identities.clear();
+        let (_, raw) = db.pending_draft_raw(&cfg, &saved.message_id).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("From: me@example.com"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reply_drafts_round_trip_and_empty_ones_vanish() {
         let (db, dir) = db();
         db.save_reply_draft("acc::t", "acc", "hi", &["/tmp/x".into()], None).unwrap();
@@ -728,6 +771,7 @@ mod tests {
             in_reply_to: Some("m@x".into()),
             references: vec!["m@x".into()],
             suffix: Some("\n\n> earlier".into()),
+            from: "support@example.com".into(),
         };
         db.save_reply_draft("acc::t", "acc", "Thanks", &[], Some(&compose)).unwrap();
         let loaded = db.load_reply_drafts().unwrap();
