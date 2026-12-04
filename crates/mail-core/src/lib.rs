@@ -24,6 +24,7 @@ pub mod storage;
 pub mod sync_state;
 pub mod ui_state;
 pub mod unsubscribe;
+pub mod when;
 
 pub use config::{AccountConfig, AppConfig, AuthConfig};
 pub use drafts::ReplyCompose;

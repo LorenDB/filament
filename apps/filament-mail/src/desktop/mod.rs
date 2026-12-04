@@ -11,6 +11,8 @@
 #[cfg(target_os = "linux")]
 mod autostart;
 #[cfg(target_os = "linux")]
+mod badge;
+#[cfg(target_os = "linux")]
 mod connectivity;
 #[cfg(target_os = "linux")]
 mod instance;
@@ -66,6 +68,8 @@ pub enum DesktopEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BackgroundSettings {
     pub notify_new_mail: bool,
+    /// The Inbox's unread count on the launcher icon.
+    pub badge_unread: bool,
     pub close_to_tray: bool,
     pub start_in_tray: bool,
     pub start_at_login: bool,
@@ -97,6 +101,11 @@ struct Desktop {
     tray: Option<tray::Tray>,
     #[cfg(target_os = "linux")]
     notifier: Option<notify::Notifier>,
+    /// The launcher badge, and the count last sent to it.
+    #[cfg(target_os = "linux")]
+    badge: Option<badge::Badge>,
+    #[cfg(target_os = "linux")]
+    badge_sent: Option<usize>,
     #[cfg(target_os = "linux")]
     stale_check: notify::Throttle,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -136,6 +145,10 @@ pub fn start(
         #[cfg(target_os = "linux")]
         notifier: None,
         #[cfg(target_os = "linux")]
+        badge: None,
+        #[cfg(target_os = "linux")]
+        badge_sent: None,
+        #[cfg(target_os = "linux")]
         stale_check: notify::Throttle::default(),
         events: events_tx,
         unread: None,
@@ -164,6 +177,15 @@ pub fn start(
         if enabled {
             connectivity::watch_sleep(desktop.events.clone());
         }
+        // However the app ends, the launcher stops showing its count.
+        let bus = desktop.bus.clone().filter(|_| enabled);
+        cx.on_app_quit(move |_| {
+            if let Some(bus) = &bus {
+                badge::clear(bus);
+            }
+            std::future::ready(())
+        })
+        .detach();
     }
     apply_settings(cx, settings);
     let unread = cx.global::<Desktop>().app.read(cx).inbox_unread();
@@ -269,6 +291,8 @@ pub fn apply_settings(cx: &mut App, settings: BackgroundSettings) {
     }
     let desktop = cx.global_mut::<Desktop>();
     desktop.settings = settings;
+    #[cfg(target_os = "linux")]
+    sync_badge(desktop);
     let keep_running = desktop.enabled && settings.close_to_tray;
     #[cfg(target_os = "linux")]
     if let Some(bus) = desktop.bus.clone().filter(|_| desktop.enabled) {
@@ -384,6 +408,8 @@ pub fn set_unread_count(cx: &mut App, unread: usize) {
     }
     desktop.unread = Some(unread);
     #[cfg(target_os = "linux")]
+    sync_badge(desktop);
+    #[cfg(target_os = "linux")]
     if let Some(tray) = &desktop.tray {
         tray.set_tooltip(match unread {
             0 => "No unread mail".to_string(),
@@ -391,4 +417,29 @@ pub fn set_unread_count(cx: &mut App, unread: usize) {
             n => format!("{n} unread conversations in Inbox"),
         });
     }
+}
+
+/// Tells the launcher the Inbox count, when it differs from what it was last told
+/// (and hides it when the option is off).
+#[cfg(target_os = "linux")]
+fn sync_badge(desktop: &mut Desktop) {
+    let Some(bus) = desktop.bus.clone().filter(|_| desktop.enabled) else {
+        return;
+    };
+    let count = if desktop.settings.badge_unread {
+        match desktop.unread {
+            Some(count) => count,
+            None => return,
+        }
+    } else {
+        0
+    };
+    if desktop.badge_sent == Some(count) {
+        return;
+    }
+    desktop.badge_sent = Some(count);
+    desktop
+        .badge
+        .get_or_insert_with(|| badge::Badge::start(bus))
+        .set(count);
 }

@@ -1,5 +1,5 @@
 //! Choosing conversations. A long press on a row (phone layout), a tap on a
-//! row's initial, "Select" in a row's menu, `x`, Shift+Down/Up or Ctrl+A starts
+//! row's avatar, "Select" in a row's menu, `x`, Shift+Down/Up or Ctrl+A starts
 //! selection mode: rows show checkboxes, a tap toggles a row instead of opening
 //! it, and a bar over the list (the phone's top bar) counts the chosen rows and
 //! acts on them, as do the triage keys. Down and Up move a cursor instead of
@@ -83,14 +83,6 @@ pub(super) fn extend_selection(
         }
     }
     Some(to)
-}
-
-/// The letter a row's square shows: the sender's first letter or digit.
-pub(super) fn sender_initial(name: &str) -> String {
-    name.chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "?".to_string())
 }
 
 /// A check mark filling `size` square.
@@ -348,14 +340,13 @@ impl MailApp {
         })
     }
 
-    /// The square at the start of a conversation row: the sender's initial, or
+    /// The square at the start of a conversation row: the sender's avatar, or
     /// while choosing, a checkbox. A tap on it chooses the row; in the phone
     /// layout it is a full-height touch target.
     pub(super) fn render_row_select_box(
         &self,
         thread_id: &str,
-        initial: String,
-        unread: bool,
+        avatar: &Avatar,
         mobile: bool,
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
@@ -383,11 +374,7 @@ impl MailApp {
         } else if selecting {
             tile.border_1().border_color(theme.line2)
         } else {
-            tile.bg(theme.surf2)
-                .text_color(if unread { theme.ink } else { theme.mute })
-                .text_size(theme.sz(if mobile { 15.0 } else { 13.0 }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(initial)
+            avatar.render(size, if mobile { 15.0 } else { 13.0 }, theme)
         };
         let id = thread_id.to_string();
         div()
@@ -708,14 +695,6 @@ mod tests {
                 "{width}"
             );
         }
-    }
-
-    #[test]
-    fn initials_skip_punctuation() {
-        assert_eq!(sender_initial("ada lovelace"), "A");
-        assert_eq!(sender_initial("\"Élise\""), "É");
-        assert_eq!(sender_initial("42 Club"), "4");
-        assert_eq!(sender_initial("…"), "?");
     }
 
     #[test]

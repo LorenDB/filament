@@ -1,5 +1,6 @@
 mod account_edit;
 mod account_problems;
+mod avatars;
 mod composer;
 mod context_menu;
 mod drafts;
@@ -31,6 +32,8 @@ mod send_checks;
 mod shortcuts;
 mod source;
 mod swipe;
+mod times;
+mod title;
 mod unsubscribe;
 
 use mobile::{
@@ -45,6 +48,7 @@ use crate::html_view::{
     BlitzHtmlView, HtmlPalette, HtmlRenderOptions, HtmlViewCache, HtmlViewEvent, HtmlViewKey,
 };
 use context_menu::{ContextMenuExt, ContextMenuState, ContextTarget};
+use avatars::Avatar;
 use drafts::{ComposeKind, PendingSend, StashedReply, Unsent};
 use empty_folder::PurgeRequest;
 use moving::{DragGhost, ThreadDrag};
@@ -1218,6 +1222,8 @@ pub struct MailApp {
     new_mail: NewMailTracker,
     /// Whether the main window is open and focused (no new-mail notifications then).
     window_focused: bool,
+    times: times::Times,
+    title: title::WindowTitle,
 }
 
 /// Everything needed to put a composed message back if sending fails.
@@ -1685,6 +1691,8 @@ impl MailApp {
             last_system_bars_dark: None,
             new_mail: NewMailTracker::default(),
             window_focused: false,
+            times: Default::default(),
+            title: Default::default(),
         };
         // What is cached at startup is not new mail.
         app.new_mail.take(&app.store);
@@ -1697,6 +1705,7 @@ impl MailApp {
             // this view in each frame, so setting it from `render` would lag a frame
             // and could leave its animation stopped.)
             this.sync_braille_state(cx);
+            this.refresh_window_title();
             let unread = this.inbox_unread();
             crate::desktop::set_unread_count(cx, unread);
         })
@@ -1742,12 +1751,16 @@ impl MailApp {
         })
         .detach();
         self.track_window_state(window, cx);
+        self.title.window_opened();
+        self.refresh_window_title();
+        self.start_time_upkeep(cx);
         cx.notify();
     }
 
     pub(crate) fn background_settings(&self) -> crate::desktop::BackgroundSettings {
         crate::desktop::BackgroundSettings {
             notify_new_mail: self.config.notify_new_mail,
+            badge_unread: self.config.badge_unread,
             close_to_tray: self.config.close_to_tray,
             start_in_tray: self.config.start_in_tray,
             start_at_login: self.config.start_at_login,
@@ -8480,6 +8493,7 @@ impl MailApp {
                 visible_indices.len() + usize::from(footer.is_some()),
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
+                    let times = this.time_ctx();
                     for vis_idx in range {
                         if vis_idx >= visible_indices.len() {
                             let Some(footer) = footer else { continue };
@@ -8542,7 +8556,12 @@ impl MailApp {
                         });
                         let msg_count = thread.messages.len();
                         let sender_name = thread.latest_sender_short().to_string();
-                        let initial = selection::sender_initial(&sender_name);
+                        let avatar = Avatar::of(
+                            avatars::subject(thread, &this.store.self_emails(&thread.account_id))
+                                .unwrap_or(&Address::from_email("unknown@unknown")),
+                            &theme_copy,
+                        );
+                        let row_time = times.thread(thread);
 
                         let is_menu_target = menu_thread_id.as_deref() == Some(thread.id.as_str());
                         let row_bg = if is_selected {
@@ -8654,7 +8673,7 @@ impl MailApp {
                                                     .text_size(theme_copy.sz(12.0))
                                                     .font_weight(text_weight)
                                                     .whitespace_nowrap()
-                                                    .child(thread.last_timestamp.clone()),
+                                                    .child(row_time),
                                             ),
                                     ),
                             )
@@ -8795,7 +8814,7 @@ impl MailApp {
                                     },
                                 ))
                                 .child(this.render_row_select_box(
-                                    &thread.id, initial, unread, mobile, &theme_copy, cx,
+                                    &thread.id, &avatar, mobile, &theme_copy, cx,
                                 ))
                                 .child(col),
                             &thread.id,
@@ -8883,6 +8902,7 @@ impl MailApp {
             .trim()
             .to_string();
         let msg_id = msg.id.clone();
+        let when = self.time_ctx().message(msg);
         let card = div()
             .id(SharedString::from(format!("msg-collapsed-{}", msg.id)))
             .py(px(10.0))
@@ -8942,7 +8962,7 @@ impl MailApp {
                             .text_color(theme.mute)
                             .text_size(theme.sz(12.0))
                             .whitespace_nowrap()
-                            .child(msg.timestamp.clone()),
+                            .child(when),
                     ),
             );
         // Padding sits outside the rule so the next message's header starts
@@ -8970,7 +8990,9 @@ impl MailApp {
         // the message it belongs to.
         let pinned = !id_suffix.is_empty();
         let expanded = !pinned && self.expanded_headers.contains(&msg.id);
-        let full_date = mail_core::full_date_now(msg.sort_epoch);
+        let times = self.time_ctx();
+        let full_date = times.full(msg);
+        let when = times.message(msg);
         let menu_target = ContextTarget::MessageMenu(msg.id.clone());
         let menu_open = self
             .context_menu
@@ -9132,7 +9154,7 @@ impl MailApp {
                     .when(!full_date.is_empty(), |d| {
                         d.tooltip(fl_tooltip(full_date.clone(), None, theme))
                     })
-                    .child(msg.timestamp.clone()),
+                    .child(when),
             )
             .child(
                 fl_icon_button_untipped(
@@ -9179,6 +9201,7 @@ impl MailApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .child(Avatar::of(&msg.from, theme).render(theme.sf(24.0), 11.0, theme))
                             .child(
                                 div()
                                     .text_color(theme.ink)
@@ -11431,6 +11454,11 @@ impl MailApp {
                         }))
                         .into_any_element(),
                     ))
+                    .child(setting_row(
+                        "Clock",
+                        "24-hour or 12-hour times. System follows your desktop and locale.",
+                        self.render_clock_setting(theme, cx),
+                    ))
                     .into_any_element()
             }
             SettingsTab::Reading => div()
@@ -11687,6 +11715,16 @@ impl MailApp {
                         toggle("set-notify", self.config.notify_new_mail)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.config.notify_new_mail = !this.config.notify_new_mail;
+                                this.background_settings_changed(false, cx);
+                            }))
+                            .into_any_element(),
+                    ));
+                    background.push(setting_row(
+                        "Unread count on the app icon",
+                        "Show the number of unread Inbox conversations on the icon in your taskbar or dock, where it supports counts.",
+                        toggle("set-badge-unread", self.config.badge_unread)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.badge_unread = !this.config.badge_unread;
                                 this.background_settings_changed(false, cx);
                             }))
                             .into_any_element(),
@@ -12183,6 +12221,7 @@ fn resize_edge(pos: Point<Pixels>, inset: Pixels, size: Size<Pixels>) -> Option<
 
 impl Render for MailApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_window_title(window);
         // The empty state's placeholder sets it again if it is still shown.
         self.field_slot.clear();
         self.app_menu_bounds.set(None);

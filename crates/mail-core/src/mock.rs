@@ -530,6 +530,11 @@ pub fn seed_store() -> MailStore {
                 if msg.subject.is_empty() {
                     msg.subject = thread.subject.clone();
                 }
+                // Real times, so the sample inbox shows the user's clock and its
+                // labels move with the day like a real one's.
+                if let Some(epoch) = demo_epoch(&msg.timestamp) {
+                    msg.sort_epoch = epoch;
+                }
             }
             thread
         })
@@ -554,6 +559,30 @@ pub fn seed_store() -> MailStore {
     })
     .collect();
     store
+}
+
+/// The time a sample message's label ("17:19", "Yesterday 21:11", "Nov 25 09:00")
+/// stands for, counting from today. The dated labels are written against Nov 26.
+fn demo_epoch(label: &str) -> Option<i64> {
+    let (days_ago, time) = if let Some(time) = label.strip_prefix("Yesterday ") {
+        (1, time)
+    } else if label.len() == 5 && label.as_bytes()[2] == b':' {
+        (0, label)
+    } else {
+        let mut words = label.split(' ');
+        let _month = words.next()?;
+        let day: i64 = words.next()?.parse().ok()?;
+        (26 - day, words.next()?)
+    };
+    let (hour, minute) = time.split_once(':')?;
+    let now = jiff::Zoned::now();
+    now.date()
+        .checked_sub(jiff::Span::new().days(days_ago))
+        .ok()?
+        .at(hour.parse().ok()?, minute.parse().ok()?, 0, 0)
+        .to_zoned(now.time_zone().clone())
+        .ok()
+        .map(|t| t.timestamp().as_second())
 }
 
 /// A picture attached to a sample message. It is drawn in code when asked for,

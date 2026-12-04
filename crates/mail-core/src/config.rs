@@ -172,6 +172,9 @@ pub struct AppConfig {
     pub braille_mode: String,
     #[serde(default)]
     pub compact_list: bool,
+    /// 24-hour or 12-hour times, or the system's choice.
+    #[serde(default)]
+    pub clock: crate::when::ClockSetting,
     #[serde(default = "default_true")]
     pub prefer_html: bool,
     #[serde(default = "default_true")]
@@ -192,6 +195,9 @@ pub struct AppConfig {
     /// A desktop notification for new Inbox mail while the window isn't focused.
     #[serde(default = "default_true")]
     pub notify_new_mail: bool,
+    /// Show the Inbox's unread count on the app's launcher icon (taskbar or dock).
+    #[serde(default = "default_true")]
+    pub badge_unread: bool,
     /// Closing the window keeps the app running in the tray, still checking mail.
     #[serde(default)]
     pub close_to_tray: bool,
@@ -268,6 +274,7 @@ impl Default for AppConfig {
             zoom: default_zoom(),
             braille_mode: default_braille_mode(),
             compact_list: false,
+            clock: crate::when::ClockSetting::System,
             prefer_html: true,
             html_paper_bg: true,
             block_remote_images: true,
@@ -275,6 +282,7 @@ impl Default for AppConfig {
             single_key_shortcuts: true,
             shortcuts: BTreeMap::new(),
             notify_new_mail: true,
+            badge_unread: true,
             close_to_tray: false,
             start_in_tray: false,
             start_at_login: false,

@@ -2184,6 +2184,7 @@ dependencies = [
  "gpui",
  "html5ever",
  "image",
+ "jiff",
  "jni",
  "keyboard-types",
  "log",
@@ -2191,6 +2192,7 @@ dependencies = [
  "md-core",
  "resvg",
  "smallvec",
+ "unicode-segmentation",
  "ureq",
  "zbus",
 ]

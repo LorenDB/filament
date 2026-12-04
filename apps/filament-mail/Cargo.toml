@@ -30,10 +30,12 @@ futures = "0.3"
 gpui.workspace = true
 html5ever.workspace = true
 image.workspace = true
+jiff = "0.2.43"
 keyboard-types.workspace = true
 mail-core.workspace = true
 md-core.workspace = true
 smallvec.workspace = true
+unicode-segmentation = "1"
 ureq.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
