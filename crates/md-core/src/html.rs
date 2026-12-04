@@ -13,8 +13,8 @@
 //! (`<https://…>`, `<me@example.org>`).
 
 use crate::links::{
-    Autolink, LinkDefinition, ResolvedReference, definitions_and_lines, find_autolinks,
-    resolve_references,
+    Autolink, HeadingAnchors, LinkDefinition, ResolvedReference, anchor_fragment,
+    definitions_and_lines, find_autolinks, quoted_title, resolve_references,
 };
 use crate::syntax::{
     AnalyzeOptions, AnalyzedLine, BlockKind, SpanStyle, StyledSpan, analyze_document_with,
@@ -144,6 +144,10 @@ fn render_blocks(text: &str, depth: usize, ctx: Ctx, out: &mut String) {
         ctx
     };
     let lines = &doc.lines;
+    // A document's headings carry the anchors that Edit's links to them use.
+    // The outline lists the headings in order (those in quotes are not in it).
+    let mut headings = doc.outline.iter();
+    let mut anchors = HeadingAnchors::default();
     let mut i = 0;
     while i < lines.len() {
         let line = &lines[i];
@@ -158,7 +162,12 @@ fn render_blocks(text: &str, depth: usize, ctx: Ctx, out: &mut String) {
                 is_opening: false, ..
             } => i + 1,
             BlockKind::Heading { level, marker_len } => {
-                render_heading(*level, &raw[*marker_len..], ctx, out);
+                let id = (ctx.document && depth == 0)
+                    .then(|| headings.next())
+                    .flatten()
+                    .map(|item| anchors.next(&item.title))
+                    .filter(|id| !id.is_empty());
+                render_heading(*level, id, &raw[*marker_len..], ctx, out);
                 i + 1
             }
             BlockKind::ThematicBreak => {
@@ -235,11 +244,16 @@ fn render_paragraph(
     i
 }
 
-fn render_heading(level: u8, content: &str, ctx: Ctx, out: &mut String) {
+fn render_heading(level: u8, id: Option<String>, content: &str, ctx: Ctx, out: &mut String) {
     let level = level.clamp(1, 6);
     let digit = char::from(b'0' + level);
     out.push_str("<h");
     out.push(digit);
+    if let Some(id) = id {
+        out.push_str(" id=\"");
+        escape_attr(&id, out);
+        out.push('"');
+    }
     out.push_str(" style=\"");
     out.push_str(HEADING_STYLES[usize::from(level) - 1]);
     out.push_str("\">");
@@ -770,9 +784,9 @@ impl Tag {
 struct Run {
     tags: Vec<Tag>,
     text: String,
-    /// The source of an image shown in place of `text`, which becomes its
-    /// alternative text.
-    image: Option<String>,
+    /// The source and title of an image shown in place of `text`, which
+    /// becomes its alternative text.
+    image: Option<(String, Option<String>)>,
 }
 
 fn tags_for(style: &SpanStyle, link: Option<Tag>) -> Vec<Tag> {
@@ -1045,6 +1059,19 @@ fn link_run(
         url = Some(link_destination(&text[range.clone()]));
         k += 1;
     }
+    // A title, muted by the analysis, with blanks around it.
+    let mut title = None;
+    while let Some((range, s)) = segments.get(k)
+        && !s.syntax
+    {
+        let piece = &text[range.clone()];
+        if s.dim && title.is_none() {
+            title = quoted_title(piece.trim()).map(|(title, _)| title);
+        } else if !piece.trim().is_empty() {
+            return None;
+        }
+        k += 1;
+    }
     let (range, s) = segments.get(k)?;
     if !s.syntax || &text[range.clone()] != ")" {
         return None;
@@ -1053,7 +1080,7 @@ fn link_run(
 
     let label = label.map(unescape_backslashes).unwrap_or_default();
     Some((
-        image_or_link_run(&style, is_image, label, url, None, ctx),
+        image_or_link_run(&style, is_image, label, url, title, ctx),
         k,
     ))
 }
@@ -1075,7 +1102,7 @@ fn image_or_link_run(
         return Run {
             tags: tags_for(style, None),
             text: label,
-            image: Some(src.to_string()),
+            image: Some((src.to_string(), title)),
         };
     }
     let link = url
@@ -1146,16 +1173,21 @@ fn href_for(url: &str, ctx: Ctx) -> Option<String> {
 }
 
 /// The page a relative link to a Markdown document is exported as
-/// (`notes/a.md#top` → `notes/a.html#top`). Anything else is refused: an
-/// absolute path, another scheme (a colon before the first `/`), and
-/// whitespace or control characters, which browsers drop from a URL and so
-/// could hide a scheme.
+/// (`notes/a.md#top` → `notes/a.html#top`), or a link to a heading of this
+/// page (`#top`). Anything else is refused: an absolute path, another scheme
+/// (a colon before the first `/`), and whitespace or control characters,
+/// which browsers drop from a URL and so could hide a scheme.
 fn document_href(url: &str) -> Option<String> {
     if url.is_empty()
         || url.starts_with('/')
         || url.contains(|c: char| c.is_control() || c.is_whitespace() || c == '\\')
     {
         return None;
+    }
+    // A heading's `id` is its lowercase anchor, so that is what is linked to;
+    // a fragment no heading can be named is no link.
+    if let Some(fragment) = url.strip_prefix('#') {
+        return anchor_fragment(fragment).map(|anchor| format!("#{anchor}"));
     }
     let (path, rest) = url.split_at(url.find(['#', '?']).unwrap_or(url.len()));
     if path
@@ -1169,7 +1201,14 @@ fn document_href(url: &str) -> Option<String> {
     let markdown = ["md", "markdown", "mdown"]
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known));
-    (markdown && !stem.is_empty() && !stem.ends_with('/')).then(|| format!("{stem}.html{rest}"))
+    if !markdown || stem.is_empty() || stem.ends_with('/') {
+        return None;
+    }
+    // The same anchor as in-page links: `other.md#Setup` → `other.html#setup`.
+    match rest.strip_prefix('#').and_then(anchor_fragment) {
+        Some(anchor) => Some(format!("{stem}.html#{anchor}")),
+        None => Some(format!("{stem}.html{rest}")),
+    }
 }
 
 /// Whether `url` may become an `href`: only `http`, `https` and `mailto`.
@@ -1229,11 +1268,15 @@ fn emit_runs(runs: &[Run], out: &mut String) {
             open.push(tag);
         }
         match &run.image {
-            Some(src) => {
+            Some((src, title)) => {
                 out.push_str("<img src=\"");
                 escape_attr(src, out);
                 out.push_str("\" alt=\"");
                 escape_attr(&run.text, out);
+                if let Some(title) = title {
+                    out.push_str("\" title=\"");
+                    escape_attr(title, out);
+                }
                 out.push_str("\" style=\"");
                 out.push_str(IMG_STYLE);
                 out.push_str("\">");
@@ -1570,7 +1613,7 @@ mod tests {
     fn links() {
         assert_eq!(
             body("[Docs](https://example.com/a?b=1&c=2 \"Title\") and [mail](MAILTO:me@x.org)"),
-            "<p><a href=\"https://example.com/a?b=1&amp;c=2\">Docs</a> and \
+            "<p><a href=\"https://example.com/a?b=1&amp;c=2\" title=\"Title\">Docs</a> and \
              <a href=\"MAILTO:me@x.org\">mail</a></p>\n"
         );
         assert_eq!(
@@ -1659,7 +1702,8 @@ mod tests {
         assert!(html.contains("<title>Notes &lt;draft&gt;</title>"));
         assert!(!html.contains("draft: true"));
         assert!(html.contains(
-            "<img src=\"img/flow.png\" alt=\"Diagram\" style=\"max-width:100%;height:auto\">"
+            "<img src=\"img/flow.png\" alt=\"Diagram\" title=\"Flow\" \
+             style=\"max-width:100%;height:auto\">"
         ));
         // Remote images stay links, as in email.
         assert!(html.contains("<a href=\"https://x.org/a.png\">https://x.org/a.png</a>"));
@@ -1974,6 +2018,179 @@ mod tests {
         assert_eq!(
             body("> [q]: https://x.example\n\n[q]"),
             "<blockquote>\n<p>[q]: <a href=\"https://x.example\">https://x.example</a></p>\n</blockquote>\n<p>[q]</p>\n"
+        );
+    }
+
+    #[test]
+    fn document_headings_have_anchor_ids() {
+        assert_eq!(
+            page("# Setup\n\n## Usage & Tips\n\n### Setup\n\n#### setup ####\n\ntext"),
+            "<h1 id=\"setup\">Setup</h1>\n<h2 id=\"usage--tips\">Usage &amp; Tips</h2>\n\
+             <h3 id=\"setup-1\">Setup</h3>\n<h4 id=\"setup-2\">setup</h4>\n<p>text</p>\n"
+        );
+        // Unicode letters stay, punctuation goes.
+        assert_eq!(
+            page("# Überblick: Größe!\n\n# 日本語 メモ"),
+            "<h1 id=\"überblick-größe\">Überblick: Größe!</h1>\n<h1 id=\"日本語-メモ\">日本語 メモ</h1>\n"
+        );
+        // Inline markup and code count by their text, as Edit's links do.
+        assert_eq!(
+            page("# The `Foo::bar()` **method** [docs](https://x.example)"),
+            "<h1 id=\"the-foobar-method-docshttpsxexample\">The <code>Foo::bar()</code> \
+             <strong>method</strong> <a href=\"https://x.example\">docs</a></h1>\n"
+        );
+        // Frontmatter and quotes are not headings of the page.
+        assert_eq!(
+            page("---\ntitle: T\n---\n> # Quoted\n\n# After"),
+            "<blockquote>\n<h1>Quoted</h1>\n</blockquote>\n<h1 id=\"after\">After</h1>\n"
+        );
+        // A heading without letters has nothing to link to.
+        assert_eq!(page("# !!!"), "<h1>!!!</h1>\n");
+    }
+
+    #[test]
+    fn heading_ids_are_the_anchors_edit_jumps_to() {
+        let md = "# A b\n\n## A b\n\n# C\n\n## A b!\n";
+        let doc = crate::analyze_document(md);
+        let html = page(md);
+        for (n, item) in doc.outline.iter().enumerate() {
+            let id = html
+                .split("<h")
+                .nth(n + 1)
+                .and_then(|h| h.split("id=\"").nth(1))
+                .and_then(|h| h.split('"').next())
+                .expect("an id");
+            assert_eq!(
+                crate::links::anchor_offset(&doc.outline, id),
+                Some(item.byte_offset),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn mail_headings_have_no_ids() {
+        let html = email_html("# Setup\n\n[see](#setup)");
+        assert!(!html.contains("id="), "{html}");
+        assert_eq!(
+            body("# Setup\n\n[see](#setup)"),
+            "<h1>Setup</h1>\n<p>see</p>\n"
+        );
+    }
+
+    #[test]
+    fn fragments_link_to_headings_only_in_a_document() {
+        let md = "# Setup\n\n[see](#setup), [again](#Setup), [two](#setup-1) and [r][r]\n\n\
+                  [r]: #Über%20Grund\n";
+        // `%20` makes a space, which no heading anchor has.
+        assert_eq!(
+            page(md),
+            "<h1 id=\"setup\">Setup</h1>\n<p><a href=\"#setup\">see</a>, \
+             <a href=\"#setup\">again</a>, <a href=\"#setup-1\">two</a> and r</p>\n"
+        );
+        assert_eq!(body("[a](#setup) [b][r]\n\n[r]: #setup"), "<p>a b</p>\n");
+        // Percent-encoded letters are the letters.
+        assert_eq!(page("[a](#%C3%9Cber)"), "<p><a href=\"#über\">a</a></p>\n");
+        // Cross-document fragments name the same anchors.
+        assert_eq!(
+            page("[a](other.md#Setup) [b](other.md#a.b) [c](other.md?q=1#Setup)"),
+            "<p><a href=\"other.html#setup\">a</a> <a href=\"other.html#a.b\">b</a> \
+             <a href=\"other.html?q=1#Setup\">c</a></p>\n"
+        );
+    }
+
+    #[test]
+    fn hostile_fragments_are_not_links() {
+        // (Angle brackets of a definition cannot hold `>`.)
+        let in_definition = |url: &str| !url.contains(['<', '>']);
+        for url in [
+            "#",
+            "#a%20b",
+            "#%00",
+            "#%0A",
+            "#\"onmouseover=alert(1)",
+            "#\"><script>alert(1)</script>",
+            "#%22%3E%3Cscript%3E",
+            "#a.b",
+            "#a&b",
+            "#a'b",
+            "#a\\b",
+            "#javascript:alert(1)",
+            "#a/b",
+            "#a?b",
+        ] {
+            let html = page(&format!("[t]({url})"));
+            assert_eq!(html, "<p>t</p>\n", "{url}");
+            if in_definition(url) {
+                let html = page(&format!("[t][r]\n\n[r]: <{url}>"));
+                assert_eq!(html, "<p>t</p>\n", "{url}");
+            }
+        }
+        // Whitespace in an angle-bracketed destination, which browsers drop.
+        for url in ["#a b", "#a\tb", "#a\u{a0}b"] {
+            let html = page(&format!("[t][r]\n\n[r]: <{url}>"));
+            assert_eq!(html, "<p>t</p>\n", "{url:?}");
+        }
+        // Nothing that is let through can break out of the attribute.
+        for url in ["#a-b_c", "#%C3%A9", "#ABC"] {
+            let html = page(&format!("[t]({url})"));
+            assert!(html.starts_with("<p><a href=\"#"), "{html}");
+            assert_eq!(html.matches('"').count(), 2, "{html}");
+        }
+    }
+
+    #[test]
+    fn inline_link_titles_are_attributes() {
+        assert_eq!(
+            body(
+                "[a](https://x.example \"Title\") [b](<https://x.example/b> 'Two') [c](https://x.example/c (Three))"
+            ),
+            "<p><a href=\"https://x.example\" title=\"Title\">a</a> \
+             <a href=\"https://x.example/b\" title=\"Two\">b</a> \
+             <a href=\"https://x.example/c\" title=\"Three\">c</a></p>\n"
+        );
+        // No title: as before. A title that does not close is not one.
+        assert_eq!(
+            body("[a](https://x.example) [b](https://x.example \"open)"),
+            "<p><a href=\"https://x.example\">a</a> <a href=\"https://x.example\">b</a></p>\n"
+        );
+        // Extra blanks are fine.
+        assert_eq!(
+            body("[a](  https://x.example   \"T\"  )"),
+            "<p><a href=\"https://x.example\" title=\"T\">a</a></p>\n"
+        );
+        // Remote images are links in mail and keep their title; in a document too.
+        assert_eq!(
+            body("![alt](https://x.example/i.png \"Pic\")"),
+            "<p><a href=\"https://x.example/i.png\" title=\"Pic\">alt</a></p>\n"
+        );
+    }
+
+    #[test]
+    fn local_images_keep_their_titles() {
+        assert_eq!(
+            page("![alt](img/a.png \"A <b> & \\\"q\\\"\")"),
+            "<p><img src=\"img/a.png\" alt=\"alt\" title=\"A &lt;b&gt; &amp; &quot;q&quot;\"></p>\n"
+        );
+        assert_eq!(
+            page("![alt](img/a.png)"),
+            "<p><img src=\"img/a.png\" alt=\"alt\"></p>\n"
+        );
+    }
+
+    #[test]
+    fn inline_titles_are_escaped() {
+        let html = body("[a](https://x.example \"Say \\\"hi\\\" <b> & 'bye'\")");
+        assert_eq!(
+            html,
+            "<p><a href=\"https://x.example\" \
+             title=\"Say &quot;hi&quot; &lt;b&gt; &amp; &#39;bye&#39;\">a</a></p>\n"
+        );
+        let html = body("[a](https://x.example \"\\\"><img src=x onerror=alert(1)>\")");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(
+            html.contains("title=\"&quot;&gt;&lt;img src=x onerror=alert(1)&gt;\""),
+            "{html}"
         );
     }
 }

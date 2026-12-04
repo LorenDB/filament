@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 mod export;
 mod file_ops;
 mod find_in_files;
+mod find_refresh;
 mod links;
 mod paste_image;
 mod quick_open;
@@ -975,6 +976,8 @@ impl EditApp {
         if self.find_open {
             self.recompute_find_matches();
         }
+        // Find in files searches open documents as they are edited.
+        self.refresh_file_search(cx);
         cx.notify();
     }
 
@@ -1605,6 +1608,8 @@ impl EditApp {
         if changed {
             self.sync_watches();
             self.quick_open_scans_changed();
+            // The files Find in files searches changed.
+            self.refresh_file_search(cx);
             cx.notify();
         }
         if let Some(path) = first_file
@@ -1679,6 +1684,7 @@ impl EditApp {
         }
         if changes.rescan {
             self.refresh_from_disk(cx);
+            self.refresh_file_search(cx);
             return;
         }
         let changed_docs: Vec<DocId> = self
@@ -1686,6 +1692,7 @@ impl EditApp {
             .filter(|d| d.path.as_ref().is_some_and(|p| changes.paths.contains(p)))
             .map(|d| d.id)
             .collect();
+        let docs_changed = !changed_docs.is_empty();
         for id in changed_docs {
             self.check_doc_on_disk(id, cx);
         }
@@ -1699,6 +1706,11 @@ impl EditApp {
             })
             .map(|r| r.path.clone())
             .collect();
+        // Find in files shows what is on disk: search again, once the scan
+        // (below) has listed new and vanished files too.
+        if docs_changed || !stale_roots.is_empty() {
+            self.refresh_file_search(cx);
+        }
         for dir in stale_roots {
             self.scan_root(&dir, cx);
         }

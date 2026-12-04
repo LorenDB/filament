@@ -830,16 +830,34 @@ fn parse_inline(line: &str, start: usize, end: usize, base: SpanStyle) -> Vec<St
                         ..base
                     },
                 });
-                // URL
-                if bracket_close + 2 < paren_close {
+                // URL, and the title after it, muted like a definition's
+                let inner_start = bracket_close + 2;
+                if inner_start < paren_close {
+                    let inner = &line[inner_start..paren_close];
+                    let (url_end, title) = match crate::links::split_link_title(inner) {
+                        Some((url_end, title_start)) => (
+                            inner_start + url_end,
+                            Some((
+                                inner_start + title_start,
+                                inner_start + inner.trim_end().len(),
+                            )),
+                        ),
+                        None => (paren_close, None),
+                    };
                     spans.push(StyledSpan {
-                        range: (bracket_close + 2)..paren_close,
+                        range: inner_start..url_end,
                         style: SpanStyle {
                             link_url: true,
                             syntax: true,
                             ..base
                         },
                     });
+                    if let Some((from, to)) = title {
+                        spans.push(StyledSpan {
+                            range: from..to,
+                            style: SpanStyle { dim: true, ..base },
+                        });
+                    }
                 }
                 // `)`
                 spans.push(StyledSpan {

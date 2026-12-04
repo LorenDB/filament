@@ -76,6 +76,10 @@ fn inline_links<'a>(line_text: &'a str, spans: &[StyledSpan]) -> Vec<InlineLink<
                 if j < spans.len() && spans[j].style.link_url {
                     url = span_text(j);
                     j += 1;
+                    // The title after the destination.
+                    if j < spans.len() && spans[j].style.dim && !spans[j].style.syntax {
+                        j += 1;
+                    }
                 }
                 if j < spans.len() && is_syntax(j) && span_text(j) == ")" {
                     found.push(InlineLink {
@@ -491,28 +495,11 @@ fn parse_definition(line: &str) -> Option<ParsedDefinition<'_>> {
         if title_start == destination_end {
             return None;
         }
-        let rest = &line[title_start..];
-        let close = match rest.chars().next()? {
-            '"' => '"',
-            '\'' => '\'',
-            '(' => ')',
-            _ => return None,
-        };
-        let mut end = None;
-        let mut chars = rest.char_indices().skip(1);
-        while let Some((at, c)) = chars.next() {
-            if c == '\\' {
-                chars.next();
-            } else if c == close {
-                end = Some(at);
-                break;
-            }
-        }
-        let end = end?;
-        if !rest[end + 1..].trim().is_empty() {
+        let (title, len) = quoted_title(&line[title_start..])?;
+        if !line[title_start + len..].trim().is_empty() {
             return None;
         }
-        Some(unescape(&rest[1..end]))
+        Some(title)
     };
     Some(ParsedDefinition {
         start,
@@ -522,6 +509,49 @@ fn parse_definition(line: &str) -> Option<ParsedDefinition<'_>> {
         title,
         destination_end,
     })
+}
+
+/// A link title at the start of `rest`: `"title"`, `'title'` or `(title)`.
+/// Its text with backslash escapes resolved, and the bytes it covers
+/// (quotes included).
+pub(crate) fn quoted_title(rest: &str) -> Option<(String, usize)> {
+    let close = match rest.chars().next()? {
+        '"' => '"',
+        '\'' => '\'',
+        '(' => ')',
+        _ => return None,
+    };
+    let mut chars = rest.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == close {
+            return Some((unescape(&rest[1..at]), at + 1));
+        }
+    }
+    None
+}
+
+/// Splits what is inside the parentheses of an inline link, `url "title"`:
+/// the byte where the destination ends and where the title starts. None
+/// without a destination or a well-formed title that runs to the end.
+pub(crate) fn split_link_title(inner: &str) -> Option<(usize, usize)> {
+    let start = skip_blanks(inner, 0);
+    let destination_end = if inner[start..].starts_with('<') {
+        start + inner[start..].find('>')? + 1
+    } else {
+        start
+            + inner[start..]
+                .find(char::is_whitespace)
+                .unwrap_or(inner.len() - start)
+    };
+    if destination_end == start {
+        return None;
+    }
+    let title_start = skip_blanks(inner, destination_end);
+    let (_, len) = quoted_title(&inner[title_start..])?;
+    (title_start > destination_end && inner[title_start + len..].trim().is_empty())
+        .then_some((destination_end, title_start))
 }
 
 /// The definition lines of the document, by index into `doc.lines`. As in
@@ -1070,33 +1100,51 @@ pub fn heading_slug(title: &str) -> String {
         .collect()
 }
 
+/// Hands out heading anchors in document order: the slug, then `slug-1`,
+/// `slug-2`, … for the next headings with the same slug (GitHub's rule).
+#[derive(Debug, Default)]
+pub struct HeadingAnchors {
+    seen: HashMap<String, usize>,
+}
+
+impl HeadingAnchors {
+    /// The anchor of the next heading, titled `title`.
+    pub fn next(&mut self, title: &str) -> String {
+        let slug = heading_slug(title);
+        match self.seen.get_mut(&slug) {
+            Some(n) => {
+                *n += 1;
+                format!("{slug}-{n}")
+            }
+            None => {
+                self.seen.insert(slug.clone(), 0);
+                slug
+            }
+        }
+    }
+}
+
+/// The anchor a link's `fragment` (as written, maybe percent-encoded and in
+/// any case) can match: lowercase, and only the characters a heading's anchor
+/// is made of. None for anything else, which no heading is named.
+pub(crate) fn anchor_fragment(fragment: &str) -> Option<String> {
+    let anchor = percent_decode(fragment).to_lowercase();
+    (!anchor.is_empty()
+        && anchor
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-'))
+    .then_some(anchor)
+}
+
 /// The byte offset of the heading that `anchor` names: `intro`, or `intro-1`
 /// for the second heading with that slug.
 pub fn anchor_offset(outline: &[OutlineItem], anchor: &str) -> Option<usize> {
     let want = anchor.to_lowercase();
-    let mut seen: Vec<(String, usize)> = Vec::new();
-    for item in outline {
-        let slug = heading_slug(&item.title);
-        let count = match seen.iter_mut().find(|(s, _)| *s == slug) {
-            Some((_, n)) => {
-                *n += 1;
-                *n
-            }
-            None => {
-                seen.push((slug.clone(), 0));
-                0
-            }
-        };
-        let full = if count == 0 {
-            slug
-        } else {
-            format!("{slug}-{count}")
-        };
-        if full == want {
-            return Some(item.byte_offset);
-        }
-    }
-    None
+    let mut anchors = HeadingAnchors::default();
+    outline
+        .iter()
+        .find(|item| anchors.next(&item.title) == want)
+        .map(|item| item.byte_offset)
 }
 
 #[cfg(test)]
@@ -1318,6 +1366,46 @@ mod tests {
         assert_eq!(anchor_offset(&doc.outline, "details-1"), Some(19));
         assert_eq!(anchor_offset(&doc.outline, "intro-1"), Some(30));
         assert_eq!(anchor_offset(&doc.outline, "missing"), None);
+    }
+
+    #[test]
+    fn titles_split_off_a_destination() {
+        assert_eq!(split_link_title("url \"t\""), Some((3, 4)));
+        assert_eq!(split_link_title("  <a b>  'x'  "), Some((7, 9)));
+        assert_eq!(split_link_title("u (a (b) c)"), None);
+        for no in [
+            "url",
+            "",
+            " ",
+            "url junk",
+            "url \"t\" x",
+            "url\"t\"",
+            "<u>\"t\"",
+            "\"t\"",
+        ] {
+            assert_eq!(split_link_title(no), None, "{no:?}");
+        }
+        assert_eq!(
+            quoted_title("\"a \\\" b\" tail"),
+            Some(("a \" b".to_string(), 8))
+        );
+        assert_eq!(quoted_title("(x)"), Some(("x".to_string(), 3)));
+        assert_eq!(quoted_title("x"), None);
+        assert_eq!(quoted_title("\"open"), None);
+    }
+
+    #[test]
+    fn anchors_dedupe_and_fragments_normalize() {
+        let mut anchors = HeadingAnchors::default();
+        let got: Vec<String> = ["Setup", "Über uns", "setup", "Setup!", "!", "?"]
+            .iter()
+            .map(|t| anchors.next(t))
+            .collect();
+        assert_eq!(got, ["setup", "über-uns", "setup-1", "setup-2", "", "-1"]);
+        assert_eq!(anchor_fragment("Über%20x"), None);
+        assert_eq!(anchor_fragment("%C3%9Cber"), Some("über".to_string()));
+        assert_eq!(anchor_fragment(""), None);
+        assert_eq!(anchor_fragment("a.b"), None);
     }
 
     /// The link at the `nth_byte` of the first `needle`, as (text, target).
@@ -1547,6 +1635,49 @@ mod tests {
         // The reference is covered by contiguous spans.
         let all: String = spans.iter().map(|(t, _)| t.as_str()).collect();
         assert!(all.contains("[the docs][docs]") && all.contains("[Docs][]"));
+    }
+
+    #[test]
+    fn inline_link_titles_are_muted() {
+        let text = "[t](https://e.com \"A (title)\" ) and ![i](<a b.png> 'T')\n";
+        let spans = spans_of(text, 0);
+        let texts: Vec<&str> = spans.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "[",
+                "t",
+                "](",
+                "https://e.com",
+                "\"A (title)\"",
+                ")",
+                "![",
+                "i",
+                "](",
+                "<a b.png>",
+                "'T'",
+                ")"
+            ]
+        );
+        let url = style_of(&spans, "https://e.com");
+        assert!(url.link_url && url.syntax && !url.dim);
+        let title = style_of(&spans, "\"A (title)\"");
+        assert!(title.dim && !title.syntax && !title.link_url && !title.link_label);
+        assert!(style_of(&spans, "'T'").dim);
+        // The link is still a link to its destination, title apart.
+        assert_eq!(
+            links(text),
+            [(
+                "[t](https://e.com \"A (title)\" )".to_string(),
+                "https://e.com".to_string()
+            ),]
+        );
+        // Something after the destination that is not a title stays one span.
+        let spans = spans_of("[t](https://e.com junk)", 0);
+        assert!(spans.iter().all(|(_, s)| !s.dim), "{spans:?}");
+        assert!(style_of(&spans, "https://e.com junk").link_url);
+        let spans = spans_of("[t](https://e.com \"unclosed)", 0);
+        assert!(spans.iter().all(|(_, s)| !s.dim), "{spans:?}");
     }
 
     #[test]

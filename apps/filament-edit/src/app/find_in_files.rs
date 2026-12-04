@@ -8,8 +8,14 @@
 //! saved or not. Files over a few megabytes, and ones that aren't UTF-8 text,
 //! are skipped, and at most 2,000 matches are listed. Results are grouped by
 //! file; choosing one opens the file with the match selected.
+//!
+//! While the panel shows results they are kept current: a change on disk
+//! under the sidebar's folders, or an edit to an open document, searches
+//! again after 400 ms of quiet (`find_refresh.rs`). The list stays until the
+//! new results land, and the selected result is found again in them.
 
 use super::file_ops::PanelInput;
+use super::find_refresh::{HitKey, REFRESH_DEBOUNCE, Runs, relocate, wants_refresh};
 use super::{ActiveInput, EditApp, display_name};
 use filament_ui::{
     ButtonVariant, FONT_MONO, FieldState, FilamentTheme, FlControl, FlField, Icon, InputKeyOutcome,
@@ -65,7 +71,7 @@ pub(super) struct FileSearch {
     /// Why the query can't be searched for.
     error: Option<String>,
     searching: bool,
-    generation: u64,
+    runs: Runs,
     cancel: Arc<AtomicBool>,
     pending: Option<Task<()>>,
     scroll: UniformListScrollHandle,
@@ -105,6 +111,31 @@ impl FileSearch {
             return None;
         };
         Some((self.results.as_ref()?.files.get(fi)?, hi))
+    }
+
+    /// The highlighted result, and whether Enter has opened it already.
+    fn selected_hit(&self) -> Option<(HitKey, bool)> {
+        let row = self.highlighted?;
+        let (file, hi) = self.hit_at(row)?;
+        Some((HitKey::new(file, &file.hits[hi]), self.opened == Some(row)))
+    }
+
+    /// Highlights the result `selected` was, where the new results have it.
+    /// A file that vanished or lost its matches takes its result with it.
+    fn restore_selection(&mut self, selected: Option<(HitKey, bool)>) {
+        let Some((key, was_opened)) = selected else {
+            return;
+        };
+        let Some(results) = &self.results else {
+            return;
+        };
+        let Some((fi, hi)) = relocate(&key, &results.files) else {
+            return;
+        };
+        self.highlighted = self.rows.iter().position(|r| *r == Row::Hit(fi, hi));
+        if was_opened {
+            self.opened = self.highlighted;
+        }
     }
 
     /// What the line under the field says.
@@ -235,6 +266,7 @@ impl EditApp {
         let search = &mut self.file_search;
         search.open = false;
         search.cancel.store(true, Ordering::Relaxed);
+        search.runs.cancel();
         search.pending = None;
         search.searching = false;
         if self.active_input == ActiveInput::Panel(PanelInput::Search) {
@@ -262,15 +294,30 @@ impl EditApp {
     /// Starts searching for the query after `delay`, cancelling the search
     /// before it.
     fn start_file_search(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.run_file_search(delay, false, cx);
+    }
+
+    /// Searches again because files or open documents changed, once they
+    /// stop changing. The results on show stay until the new ones land.
+    pub(super) fn refresh_file_search(&mut self, cx: &mut Context<Self>) {
+        let search = &self.file_search;
+        if wants_refresh(search.open, search.input.is_empty(), search.error.is_some()) {
+            self.run_file_search(REFRESH_DEBOUNCE, search.results.is_some(), cx);
+        }
+    }
+
+    /// Starts the search for the query after `delay`; `refresh` says it only
+    /// brings the results on show up to date (see [`Runs::begin`]).
+    fn run_file_search(&mut self, delay: Duration, refresh: bool, cx: &mut Context<Self>) {
         let search = &mut self.file_search;
         search.cancel.store(true, Ordering::Relaxed);
         search.cancel = Arc::new(AtomicBool::new(false));
-        search.generation += 1;
         search.pending = None;
         search.error = None;
         let query = search.input.as_str().to_owned();
         let options = search.options;
         if query.is_empty() {
+            search.runs.cancel();
             search.searching = false;
             search.results = None;
             search.rebuild_rows();
@@ -279,6 +326,7 @@ impl EditApp {
         }
         // A bad pattern is said at once, without waiting.
         if let Err(err) = Finder::new(&query, options) {
+            search.runs.cancel();
             search.searching = false;
             search.error = Some(err.to_string());
             search.results = None;
@@ -286,15 +334,23 @@ impl EditApp {
             cx.notify();
             return;
         }
-        search.searching = true;
-        let generation = search.generation;
+        let (generation, refresh) = search.runs.begin(refresh);
+        // A refresh shows no sign of itself until it is searching: the list
+        // stays as it is while changes settle.
+        search.searching = !refresh;
         let cancel = search.cancel.clone();
         search.pending = Some(cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
             // Gathered now, so open documents are searched as they are now.
-            let Ok(sources) = this.update(cx, |this, _| this.file_search_sources()) else {
+            let Ok(sources) = this.update(cx, |this, cx| {
+                if this.file_search.runs.is_current(generation) {
+                    this.file_search.searching = true;
+                    cx.notify();
+                }
+                this.file_search_sources()
+            }) else {
                 return;
             };
             let task_cancel = cancel.clone();
@@ -337,11 +393,13 @@ impl EditApp {
         cx: &mut Context<Self>,
     ) {
         let search = &mut self.file_search;
-        if search.generation != generation {
+        let Some(refresh) = search.runs.finish(generation) else {
             return;
-        }
+        };
         search.searching = false;
         search.pending = None;
+        // Where the selected result was, to find it in the new results.
+        let selected = if refresh { search.selected_hit() } else { None };
         match found {
             Ok(results) if results.cancelled => return,
             Ok(results) => {
@@ -355,7 +413,11 @@ impl EditApp {
         }
         search.highlighted = None;
         search.rebuild_rows();
-        search.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if refresh {
+            search.restore_selection(selected);
+        } else {
+            search.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
