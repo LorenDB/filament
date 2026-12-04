@@ -3,7 +3,9 @@
 //! reading it in a browser and its local images either embedded or linked.
 //!
 //! Nothing in the page runs: the Markdown's raw HTML is escaped, links keep
-//! only `http`, `https` and `mailto` targets, remote images stay links, and a
+//! only `http`, `https` and `mailto` targets (and relative links to Markdown
+//! files, which point at the pages those are exported as), remote images stay
+//! links, and a
 //! Content-Security-Policy forbids scripts, frames and remote loads besides.
 
 use crate::html::{document_html, escape_attr};
@@ -386,5 +388,35 @@ mod tests {
         // The SVG is an <img>, where scripts never run.
         assert!(html.contains("<img src=\"data:image/svg+xml;base64,"));
         assert_eq!(html.matches("<img").count(), 2);
+    }
+
+    #[test]
+    fn exported_pages_link_together_and_references_resolve() {
+        let tmp = TempDir::new("links");
+        let md = "Go [next][n] or <me@example.org>, see [the guide](guide/intro.md#top) \
+                  and [bad][b].\n\n[n]: chapter-2.md \"Next page\"\n[b]: javascript:alert(1)\n";
+        let out = export_html(
+            md,
+            "T",
+            Some(&tmp.0),
+            &tmp.0,
+            ExportImages::Embed,
+            MAX_EMBEDDED_IMAGE_BYTES,
+        );
+        let html = &out.html;
+        assert!(
+            html.contains("<a href=\"chapter-2.html\" title=\"Next page\">next</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"guide/intro.html#top\">the guide</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"mailto:me@example.org\">me@example.org</a>"),
+            "{html}"
+        );
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("]:"), "{html}");
     }
 }

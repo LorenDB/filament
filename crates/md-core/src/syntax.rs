@@ -209,11 +209,14 @@ pub fn analyze_document_with(text: &str, options: AnalyzeOptions) -> AnalyzedDoc
         pos += 1; // skip '\n'
     }
 
-    AnalyzedDocument {
+    let mut doc = AnalyzedDocument {
         lines,
         outline,
         frontmatter,
-    }
+    };
+    // Reference links and their definitions need the whole document.
+    crate::links::style_references(&mut doc, text);
+    doc
 }
 
 fn analyze_frontmatter_line(line: &str) -> Vec<StyledSpan> {

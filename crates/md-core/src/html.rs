@@ -6,10 +6,21 @@
 //! or table rows become those elements, and the characters it styles as bold,
 //! code or links are rendered that way. The difference is that Markdown markers
 //! are consumed instead of shown.
+//!
+//! Links are the inline ones (`[label](url)`), reference links and images
+//! (`[label][ref]`, `[ref][]`, `[ref]`) through the document's link reference
+//! definitions (which are not rendered themselves), bare URLs and autolinks
+//! (`<https://…>`, `<me@example.org>`).
 
-use crate::syntax::{
-    AnalyzeOptions, AnalyzedLine, BlockKind, SpanStyle, analyze_document_with, inline_spans,
+use crate::links::{
+    Autolink, LinkDefinition, ResolvedReference, definitions_and_lines, find_autolinks,
+    resolve_references,
 };
+use crate::syntax::{
+    AnalyzeOptions, AnalyzedLine, BlockKind, SpanStyle, StyledSpan, analyze_document_with,
+    inline_spans,
+};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Blockquotes nested deeper than this show their remaining content as text.
@@ -56,12 +67,14 @@ const CHECKED_BOX: &str = "\u{2611} ";
 /// Each source line break inside a paragraph is a `<br>`, as the composer
 /// shows it. Raw HTML in the source is escaped, never passed through, links
 /// only keep `http`, `https` and `mailto` targets, and images become links.
+/// A link to another document (a relative path) has no meaning for whoever
+/// receives the mail, so it is shown as its text, like a link that is refused.
 pub fn email_html(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len() * 2 + 256);
     out.push_str("<div style=\"");
     out.push_str(DIV_STYLE);
     out.push_str("\">");
-    render_blocks(markdown, 0, Ctx::EMAIL, &mut out);
+    render_blocks(markdown, 0, Ctx::email(), &mut out);
     out.push_str("</div>");
     out
 }
@@ -70,7 +83,10 @@ pub fn email_html(markdown: &str) -> String {
 /// the same elements and inline styles as [`email_html`], except that the
 /// frontmatter is left out and images with a local source (a relative path,
 /// `file:` or `data:`) are shown, resolved against the page's base URL.
-/// Remote images stay links, so the page never needs the network. The page
+/// Remote images stay links, so the page never needs the network. A relative
+/// link to a Markdown file keeps its place and fragment but points at the
+/// page that file is exported as (`other.md#setup` → `other.html#setup`), so
+/// pages exported side by side link together. The page
 /// sets no fonts or colors beyond the inline styles: those are up to the
 /// stylesheet it is shown with.
 pub fn document_html(markdown: &str, title: &str) -> String {
@@ -78,27 +94,55 @@ pub fn document_html(markdown: &str, title: &str) -> String {
     out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>");
     escape_text(title, &mut out);
     out.push_str("</title></head><body>\n");
-    render_blocks(markdown, 0, Ctx::DOCUMENT, &mut out);
+    render_blocks(markdown, 0, Ctx::document(), &mut out);
     out.push_str("</body></html>\n");
     out
 }
 
 /// What the HTML is rendered for.
 #[derive(Debug, Clone, Copy)]
-struct Ctx {
+struct Ctx<'a> {
     /// A document ([`document_html`]) rather than an email.
     document: bool,
+    /// The document's link reference definitions, once known.
+    defs: Option<&'a HashMap<String, LinkDefinition>>,
 }
 
-impl Ctx {
-    const EMAIL: Self = Self { document: false };
-    const DOCUMENT: Self = Self { document: true };
+impl Ctx<'_> {
+    fn email() -> Self {
+        Self {
+            document: false,
+            defs: None,
+        }
+    }
+
+    fn document() -> Self {
+        Self {
+            document: true,
+            defs: None,
+        }
+    }
 }
 
 /// Renders `text` as a sequence of blocks. `depth` counts enclosing blockquotes.
 fn render_blocks(text: &str, depth: usize, ctx: Ctx, out: &mut String) {
     let frontmatter = ctx.document && depth == 0;
     let doc = analyze_document_with(text, AnalyzeOptions { frontmatter });
+    // The definitions are the whole document's: a quote's text is rendered
+    // on its own, but its references point through them.
+    let (defs, def_lines) = if depth == 0 {
+        definitions_and_lines(&doc, text)
+    } else {
+        (HashMap::new(), HashSet::new())
+    };
+    let ctx = if depth == 0 {
+        Ctx {
+            defs: Some(&defs),
+            ..ctx
+        }
+    } else {
+        ctx
+    };
     let lines = &doc.lines;
     let mut i = 0;
     while i < lines.len() {
@@ -132,6 +176,8 @@ fn render_blocks(text: &str, depth: usize, ctx: Ctx, out: &mut String) {
             BlockKind::FrontmatterFence { .. } | BlockKind::FrontmatterLine if ctx.document => {
                 i + 1
             }
+            // A link reference definition is not text.
+            BlockKind::Paragraph if def_lines.contains(&i) => i + 1,
             BlockKind::Paragraph
             | BlockKind::FrontmatterFence { .. }
             | BlockKind::FrontmatterLine
@@ -707,11 +753,17 @@ fn column_alignment(cell: &str) -> Option<&'static str> {
 /// An inline element, in nesting order from outermost to innermost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tag {
-    Link(String),
+    Link { href: String, title: Option<String> },
     Strong,
     Em,
     Strike,
     Code,
+}
+
+impl Tag {
+    fn link(href: String, title: Option<String>) -> Self {
+        Tag::Link { href, title }
+    }
 }
 
 /// A piece of inline text and the elements it is wrapped in.
@@ -723,10 +775,10 @@ struct Run {
     image: Option<String>,
 }
 
-fn tags_for(style: &SpanStyle, href: Option<String>) -> Vec<Tag> {
+fn tags_for(style: &SpanStyle, link: Option<Tag>) -> Vec<Tag> {
     let mut tags = Vec::new();
-    if let Some(href) = href {
-        tags.push(Tag::Link(href));
+    if let Some(link) = link {
+        tags.push(link);
     }
     if style.bold {
         tags.push(Tag::Strong);
@@ -743,24 +795,117 @@ fn tags_for(style: &SpanStyle, href: Option<String>) -> Vec<Tag> {
     tags
 }
 
+type Segments = Vec<(Range<usize>, SpanStyle)>;
+
+/// A link the inline spans don't know: a reference through the document's
+/// definitions, or an autolink.
+struct Special<'a> {
+    range: Range<usize>,
+    kind: SpecialKind<'a>,
+}
+
+enum SpecialKind<'a> {
+    Reference(ResolvedReference<'a>),
+    Autolink(Autolink),
+}
+
+/// The references that the document defines and the autolinks that may be
+/// links in `text`, in order and not overlapping. Anything else in them stays
+/// text, as in CommonMark.
+fn specials<'a>(text: &str, spans: &[StyledSpan], ctx: Ctx<'a>) -> Vec<Special<'a>> {
+    let mut found: Vec<Special> = Vec::new();
+    if let Some(defs) = ctx.defs {
+        for r in resolve_references(text, spans, None, defs) {
+            found.push(Special {
+                range: r.range.clone(),
+                kind: SpecialKind::Reference(r),
+            });
+        }
+    }
+    for a in find_autolinks(text, spans) {
+        if allowed_href(&a.target) {
+            found.push(Special {
+                range: a.range.clone(),
+                kind: SpecialKind::Autolink(a),
+            });
+        }
+    }
+    found.sort_by_key(|special| special.range.start);
+    let mut end = 0;
+    found.retain(|special| {
+        let keep = special.range.start >= end;
+        if keep {
+            end = special.range.end;
+        }
+        keep
+    });
+    found
+}
+
 /// Renders a fragment of inline Markdown using md-core's inline spans:
 /// syntax markers are dropped, the rest is wrapped in the matching elements.
 fn render_inline(text: &str, ctx: Ctx, out: &mut String) {
-    let segments = inline_segments(text);
+    let spans = inline_spans(text);
+    let specials = specials(text, &spans, ctx);
+    let mut segments = inline_segments(text, &spans);
+    if !specials.is_empty() {
+        // A special starts and ends at segment boundaries, and so does the
+        // text of a reference.
+        let mut cuts = Vec::new();
+        for special in &specials {
+            cuts.extend([special.range.start, special.range.end]);
+            if let SpecialKind::Reference(r) = &special.kind {
+                cuts.extend([r.text.start, r.text.end]);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        segments = split_segments(segments, &cuts);
+    }
     let mut runs: Vec<Run> = Vec::new();
-    let mut k = 0;
+    collect_runs(text, &segments, 0..text.len(), &specials, ctx, &mut runs);
+    emit_runs(&runs, out);
+}
+
+/// The runs of the segments within `range`, with `specials` (sorted, none
+/// overlapping, each starting at a segment) rendered as links.
+fn collect_runs(
+    text: &str,
+    segments: &[(Range<usize>, SpanStyle)],
+    range: Range<usize>,
+    specials: &[Special],
+    ctx: Ctx,
+    runs: &mut Vec<Run>,
+) {
+    let mut k = segments.partition_point(|(r, _)| r.end <= range.start);
+    let mut next_special = 0;
     while k < segments.len() {
-        let (range, style) = &segments[k];
-        let piece = &text[range.clone()];
+        let (seg, style) = &segments[k];
+        if seg.start >= range.end {
+            break;
+        }
+        while next_special < specials.len() && specials[next_special].range.start < seg.start {
+            next_special += 1;
+        }
+        if let Some(special) = specials
+            .get(next_special)
+            .filter(|special| special.range.start == seg.start)
+        {
+            next_special += 1;
+            special_runs(text, segments, special, style, ctx, runs);
+            k = segments.partition_point(|(r, _)| r.start < special.range.end);
+            continue;
+        }
+        let piece = &text[seg.clone()];
         if style.syntax && !style.link_url && (piece == "[" || piece == "![") {
-            if let Some((run, next)) = link_run(text, &segments, k, ctx) {
+            if let Some((run, next)) = link_run(text, segments, k, ctx) {
                 runs.push(run);
                 k = next;
                 continue;
             }
         } else if style.link_label {
             // A label outside `[...](...)` is a bare URL.
-            let href = allowed_href(piece).then(|| piece.to_string());
+            let href = allowed_href(piece).then(|| Tag::link(piece.to_string(), None));
             runs.push(Run {
                 tags: tags_for(style, href),
                 text: piece.to_string(),
@@ -781,25 +926,90 @@ fn render_inline(text: &str, ctx: Ctx, out: &mut String) {
         }
         k += 1;
     }
-    emit_runs(&runs, out);
+}
+
+/// The runs of a reference link or autolink that starts with a segment of
+/// `style`.
+fn special_runs(
+    text: &str,
+    segments: &[(Range<usize>, SpanStyle)],
+    special: &Special,
+    style: &SpanStyle,
+    ctx: Ctx,
+    runs: &mut Vec<Run>,
+) {
+    match &special.kind {
+        SpecialKind::Autolink(a) => runs.push(Run {
+            tags: tags_for(style, Some(Tag::link(a.target.clone(), None))),
+            text: text[a.inner.clone()].to_string(),
+            image: None,
+        }),
+        SpecialKind::Reference(r) => {
+            let destination = r.definition.destination.replace(' ', "%20");
+            let title = r.definition.title.clone();
+            if r.image {
+                let alt = unescape_backslashes(&text[r.text.clone()]);
+                runs.push(image_or_link_run(
+                    style,
+                    true,
+                    alt,
+                    Some(destination),
+                    title,
+                    ctx,
+                ));
+                return;
+            }
+            // The text keeps its own formatting inside the link.
+            let first = runs.len();
+            collect_runs(text, segments, r.text.clone(), &[], ctx, runs);
+            let link = href_for(&destination, ctx).map(|href| Tag::link(href, title));
+            if runs.len() == first {
+                // With an empty text, show the destination rather than nothing.
+                runs.push(Run {
+                    tags: tags_for(style, link),
+                    text: destination,
+                    image: None,
+                });
+            } else if let Some(link) = link {
+                for run in &mut runs[first..] {
+                    run.tags.insert(0, link.clone());
+                }
+            }
+        }
+    }
 }
 
 /// `text` covered completely by consecutive segments: md-core's inline spans
 /// plus unstyled gaps between them.
-fn inline_segments(text: &str) -> Vec<(Range<usize>, SpanStyle)> {
+fn inline_segments(text: &str, spans: &[StyledSpan]) -> Segments {
     let mut segments = Vec::new();
     let mut pos = 0;
-    for span in inline_spans(text) {
+    for span in spans {
         if span.range.start > pos {
             segments.push((pos..span.range.start, SpanStyle::default()));
         }
         pos = pos.max(span.range.end);
-        segments.push((span.range, span.style));
+        segments.push((span.range.clone(), span.style));
     }
     if pos < text.len() {
         segments.push((pos..text.len(), SpanStyle::default()));
     }
     segments
+}
+
+/// `segments` with each one that a cut (sorted) falls inside split there.
+fn split_segments(segments: Segments, cuts: &[usize]) -> Segments {
+    let mut out = Vec::with_capacity(segments.len() + cuts.len());
+    for (range, style) in segments {
+        let mut start = range.start;
+        let first = cuts.partition_point(|&cut| cut <= range.start);
+        for &cut in cuts[first..].iter().take_while(|&&cut| cut < range.end) {
+            out.push((start..cut, style));
+            start = cut;
+        }
+        out.push((start..range.end, style));
+    }
+    out
 }
 
 /// A link or image starting at the `[`/`![` segment `open`: segments
@@ -842,34 +1052,47 @@ fn link_run(
     k += 1;
 
     let label = label.map(unescape_backslashes).unwrap_or_default();
+    Some((
+        image_or_link_run(&style, is_image, label, url, None, ctx),
+        k,
+    ))
+}
+
+/// The run for a link or image with `label` (its alternative text) and
+/// destination `url`.
+fn image_or_link_run(
+    style: &SpanStyle,
+    is_image: bool,
+    label: String,
+    url: Option<String>,
+    title: Option<String>,
+    ctx: Ctx,
+) -> Run {
     if is_image
         && ctx.document
         && let Some(src) = url.as_deref().filter(|url| local_source(url))
     {
-        return Some((
-            Run {
-                tags: tags_for(&style, None),
-                text: label,
-                image: Some(src.to_string()),
-            },
-            k,
-        ));
+        return Run {
+            tags: tags_for(style, None),
+            text: label,
+            image: Some(src.to_string()),
+        };
     }
-    let href = url.clone().filter(|url| allowed_href(url));
+    let link = url
+        .as_deref()
+        .and_then(|url| href_for(url, ctx))
+        .map(|href| Tag::link(href, title));
     // With an empty label, show the destination rather than nothing.
     let text = if label.is_empty() {
         url.unwrap_or_default()
     } else {
         label
     };
-    Some((
-        Run {
-            tags: tags_for(&style, href),
-            text,
-            image: None,
-        },
-        k,
-    ))
+    Run {
+        tags: tags_for(style, link),
+        text,
+        image: None,
+    }
 }
 
 /// Whether an image source is on this machine: a relative path, a `file:`
@@ -908,6 +1131,45 @@ fn link_destination(raw: &str) -> String {
         None => raw.split(char::is_whitespace).next().unwrap_or(""),
     };
     unescape_backslashes(destination).replace(' ', "%20")
+}
+
+/// The `href` for a link to `url`, if it may be one: `http`, `https` and
+/// `mailto`, and in a document a relative link to a Markdown file.
+fn href_for(url: &str, ctx: Ctx) -> Option<String> {
+    if allowed_href(url) {
+        Some(url.to_string())
+    } else if ctx.document {
+        document_href(url)
+    } else {
+        None
+    }
+}
+
+/// The page a relative link to a Markdown document is exported as
+/// (`notes/a.md#top` → `notes/a.html#top`). Anything else is refused: an
+/// absolute path, another scheme (a colon before the first `/`), and
+/// whitespace or control characters, which browsers drop from a URL and so
+/// could hide a scheme.
+fn document_href(url: &str) -> Option<String> {
+    if url.is_empty()
+        || url.starts_with('/')
+        || url.contains(|c: char| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let (path, rest) = url.split_at(url.find(['#', '?']).unwrap_or(url.len()));
+    if path
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'))
+    {
+        return None;
+    }
+    let (stem, extension) = path.rsplit_once('.')?;
+    let markdown = ["md", "markdown", "mdown"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known));
+    (markdown && !stem.is_empty() && !stem.ends_with('/')).then(|| format!("{stem}.html{rest}"))
 }
 
 /// Whether `url` may become an `href`: only `http`, `https` and `mailto`.
@@ -986,9 +1248,13 @@ fn emit_runs(runs: &[Run], out: &mut String) {
 
 fn open_tag(tag: &Tag, out: &mut String) {
     match tag {
-        Tag::Link(href) => {
+        Tag::Link { href, title } => {
             out.push_str("<a href=\"");
             escape_attr(href, out);
+            if let Some(title) = title {
+                out.push_str("\" title=\"");
+                escape_attr(title, out);
+            }
             out.push_str("\">");
         }
         Tag::Strong => out.push_str("<strong>"),
@@ -1004,7 +1270,7 @@ fn open_tag(tag: &Tag, out: &mut String) {
 
 fn close_tag(tag: &Tag, out: &mut String) {
     out.push_str(match tag {
-        Tag::Link(_) => "</a>",
+        Tag::Link { .. } => "</a>",
         Tag::Strong => "</strong>",
         Tag::Em => "</em>",
         Tag::Strike => "</s>",
@@ -1143,7 +1409,7 @@ mod tests {
         assert_eq!(
             body(markdown),
             "<p>Hi,</p>\n<p>Thanks!</p>\n<p>--<br>\nSam</p>\n\
-             <p>On Mon, Ann &lt;ann@x.org&gt; wrote:</p>\n\
+             <p>On Mon, Ann <a href=\"mailto:ann@x.org\">ann@x.org</a> wrote:</p>\n\
              <blockquote>\n<p>hello</p>\n<blockquote>\n<p>older</p>\n</blockquote>\n</blockquote>\n"
         );
     }
@@ -1425,5 +1691,289 @@ mod tests {
         ] {
             assert!(!local_source(remote), "{remote}");
         }
+    }
+
+    /// The page body of a document, without styles.
+    fn page(markdown: &str) -> String {
+        let html = bare(&document_html(markdown, "T"));
+        let start = html.find("<body>\n").expect("a body") + "<body>\n".len();
+        html[start..html.len() - "</body></html>\n".len()].to_string()
+    }
+
+    #[test]
+    fn reference_links_resolve_through_definitions() {
+        let md = "See [the guide][guide], [guide][] and [Guide].\n\n\
+                  [guide]: https://example.org/guide\n";
+        let link = "<a href=\"https://example.org/guide\">";
+        assert_eq!(
+            body(md),
+            format!(
+                "<p>See {link}the guide</a>, {link}guide</a> and {link}Guide</a>.</p>\n\
+                 "
+            )
+        );
+        // The same in a document.
+        assert_eq!(page(md), body(md));
+    }
+
+    #[test]
+    fn definitions_come_before_or_after_and_the_first_wins() {
+        let before = body("[a]: https://one.example\n[A]: https://two.example\n\nUse [a].");
+        assert_eq!(
+            before,
+            "<p>Use <a href=\"https://one.example\">a</a>.</p>\n"
+        );
+        let after = body("Use [Label  One][].\n\n[label one]: https://x.example");
+        assert_eq!(
+            after,
+            "<p>Use <a href=\"https://x.example\">Label  One</a>.</p>\n"
+        );
+    }
+
+    #[test]
+    fn definition_lines_are_not_rendered() {
+        assert_eq!(body("[a]: https://x.example \"T\"\n"), "");
+        assert_eq!(
+            body("Hello\n\n[a]: https://x.example\n[b]: <my file.md> 'B'\n\nBye"),
+            "<p>Hello</p>\n<p>Bye</p>\n"
+        );
+        // One that cannot interrupt a paragraph is text.
+        assert_eq!(
+            body("Hello\n[a]: https://x.example"),
+            "<p>Hello<br>\n[a]: <a href=\"https://x.example\">https://x.example</a></p>\n"
+        );
+        // A footnote definition is not a link definition.
+        assert_eq!(body("[^1]: Note\n"), "<p>[^1]: Note</p>\n");
+    }
+
+    #[test]
+    fn titles_are_attributes_and_escaped() {
+        assert_eq!(
+            body("[a][r]\n\n[r]: https://x.example \"Say \\\"hi\\\" <b> & 'bye'\""),
+            "<p><a href=\"https://x.example\" \
+             title=\"Say &quot;hi&quot; &lt;b&gt; &amp; &#39;bye&#39;\">a</a></p>\n"
+        );
+        assert_eq!(
+            body("[a][r]\n\n[r]: https://x.example (Paren)"),
+            "<p><a href=\"https://x.example\" title=\"Paren\">a</a></p>\n"
+        );
+    }
+
+    #[test]
+    fn undefined_references_stay_literal() {
+        assert_eq!(
+            body("[a][missing] and [b] and [c][]"),
+            "<p>[a][missing] and [b] and [c][]</p>\n"
+        );
+        assert_eq!(
+            body("[a][missing] and [b]\n\n[b]: https://x.example"),
+            "<p>[a][missing] and <a href=\"https://x.example\">b</a></p>\n"
+        );
+        // `[a]` defined, `[b]` not: the shortcut link is followed by the text.
+        assert_eq!(
+            body("[a][b]\n\n[a]: https://x.example"),
+            "<p><a href=\"https://x.example\">a</a>[b]</p>\n"
+        );
+        assert_eq!(body("[x]\n\n[x]:"), "<p>[x]</p>\n<p>[x]:</p>\n");
+    }
+
+    #[test]
+    fn definitions_in_code_are_ignored() {
+        let md = "```\n[a]: https://fenced.example\n```\n\n`[c]: https://span.example`\n\nUse [a] and [c].";
+        let html = body(md);
+        assert!(!html.contains("href"), "{html}");
+        assert!(html.contains("[a]: https://fenced.example"));
+        assert!(html.ends_with("<p>Use [a] and [c].</p>\n"));
+        // Nor does a reference in code resolve.
+        assert_eq!(
+            body("`[a]` and\n\n```\n[a]\n```\n\n[a]: https://x.example"),
+            "<p><code>[a]</code> and</p>\n<pre><code>[a]</code></pre>\n"
+        );
+    }
+
+    #[test]
+    fn references_work_in_every_inline_place() {
+        let md = "# Title [a]\n\n- item [a]\n- [ ] task [a]\n\n> quote [a]\n\n| h [a] |\n| --- |\n| c [a][a] |\n\n[a]: https://x.example\n";
+        let html = body(md);
+        assert_eq!(
+            html.matches("<a href=\"https://x.example\">a</a>").count(),
+            6,
+            "{html}"
+        );
+        // The checkbox is not a reference even when `x` is defined.
+        let task = body("- [x] done [x]\n\n[x]: https://x.example");
+        assert!(task.contains("\u{2611} "), "{task}");
+        assert_eq!(task.matches("<a ").count(), 1, "{task}");
+    }
+
+    #[test]
+    fn reference_text_keeps_its_formatting() {
+        assert_eq!(
+            body("[**bold** and `code`][r], **[x][r]**\n\n[r]: https://x.example"),
+            "<p><a href=\"https://x.example\"><strong>bold</strong> and \
+             <code>code</code></a>, <a href=\"https://x.example\"><strong>x</strong></a></p>\n"
+        );
+        // A link in the text is the link, and the outer reference is not
+        // (what is left of it is a shortcut reference of its own).
+        assert_eq!(
+            body("[see [inner](https://i.example)][r]\n\n[r]: https://x.example"),
+            "<p>[see <a href=\"https://i.example\">inner</a>]<a href=\"https://x.example\">r</a></p>\n"
+        );
+        assert_eq!(
+            body("[see https://i.example ][r]\n\n[r]: https://x.example"),
+            "<p>[see <a href=\"https://i.example\">https://i.example</a> ]\
+             <a href=\"https://x.example\">r</a></p>\n"
+        );
+    }
+
+    #[test]
+    fn reference_images() {
+        let md = "![Diagram][d] and ![d][] and ![d]\n\n[d]: img/flow.png \"Flow\"\n";
+        // A document shows its local images.
+        let img = "<img src=\"img/flow.png\" alt=\"";
+        let html = page(md);
+        assert!(html.contains(&format!("{img}Diagram\"")), "{html}");
+        assert!(html.contains(&format!("{img}d\"")), "{html}");
+        assert_eq!(html.matches("<img").count(), 3);
+        // An email never embeds one, and a relative path is not a link there.
+        assert_eq!(body(md), "<p>Diagram and d and d</p>\n");
+        let remote = "![Logo][l]\n\n[l]: https://x.example/logo.png \"Logo\"";
+        assert_eq!(
+            body(remote),
+            "<p><a href=\"https://x.example/logo.png\" title=\"Logo\">Logo</a></p>\n"
+        );
+        assert_eq!(page(remote), body(remote));
+        assert_eq!(body("![Logo][nope]"), "<p>![Logo][nope]</p>\n");
+    }
+
+    #[test]
+    fn autolinks_become_links_without_their_brackets() {
+        assert_eq!(
+            body(
+                "Write <someone@example.org>, <mailto:me@x.org> or see <https://x.example/a?b=1&c=2>."
+            ),
+            "<p>Write <a href=\"mailto:someone@example.org\">someone@example.org</a>, \
+             <a href=\"mailto:me@x.org\">mailto:me@x.org</a> or see \
+             <a href=\"https://x.example/a?b=1&amp;c=2\">https://x.example/a?b=1&amp;c=2</a>.</p>\n"
+        );
+        assert_eq!(
+            body("<HTTP://EXAMPLE.COM/x.>"),
+            "<p><a href=\"HTTP://EXAMPLE.COM/x.\">HTTP://EXAMPLE.COM/x.</a></p>\n"
+        );
+        assert_eq!(
+            body("**<a@b.co>** and `<a@b.co>`"),
+            "<p><a href=\"mailto:a@b.co\"><strong>a@b.co</strong></a> and \
+             <code>&lt;a@b.co&gt;</code></p>\n"
+        );
+    }
+
+    #[test]
+    fn autolinks_with_other_schemes_stay_text() {
+        assert_eq!(
+            body("<javascript:alert(1)> <file:///etc/passwd> <data:text/html,x> <irc://x/y>"),
+            "<p>&lt;javascript:alert(1)&gt; &lt;file:///etc/passwd&gt; \
+             &lt;data:text/html,x&gt; &lt;irc://x/y&gt;</p>\n"
+        );
+        // Neither is something that only looks like one.
+        assert_eq!(
+            body("<b>html</b> <not an@email.com> <a@b"),
+            "<p>&lt;b&gt;html&lt;/b&gt; &lt;not an@email.com&gt; &lt;a@b</p>\n"
+        );
+    }
+
+    #[test]
+    fn relative_links_to_documents_are_links_only_in_a_document() {
+        let md = "[next](chapter-2.md#setup), [up](../index.markdown), [dir](notes/a%20b.MD?x=1) \
+                  and [r][r]\n\n[r]: sub/page.md\n";
+        assert_eq!(
+            page(md),
+            "<p><a href=\"chapter-2.html#setup\">next</a>, <a href=\"../index.html\">up</a>, \
+             <a href=\"notes/a%20b.html?x=1\">dir</a> and <a href=\"sub/page.html\">r</a></p>\n"
+        );
+        // In mail they mean nothing to the reader: just the text.
+        assert_eq!(body(md), "<p>next, up, dir and r</p>\n");
+    }
+
+    #[test]
+    fn other_relative_links_stay_text_in_a_document() {
+        for url in [
+            "notes.txt",
+            "page.html",
+            "/abs/path.md",
+            "//host/x.md",
+            "C:/x.md",
+            "C:\\x.md",
+            "javascript:alert(1).md",
+            "x.md.exe",
+            ".md",
+            "dir/.md",
+            "no-extension",
+            "a\\b.md",
+        ] {
+            assert_eq!(page(&format!("[t]({url})")), "<p>t</p>\n", "{url}");
+        }
+        // Whitespace and control characters, which browsers drop from URLs,
+        // could hide a scheme.
+        let sneaky = "[t][r]\n\n[r]: <java\tscript:alert(1).md>";
+        assert_eq!(page(sneaky), "<p>t</p>\n");
+        // A destination cannot go over a line break: no definition, no link.
+        assert!(!page("[t][r]\n\n[r]: <java\nscript:x.md>").contains("href"));
+    }
+
+    #[test]
+    fn hostile_destinations_and_titles_are_escaped() {
+        let html = body(
+            "[a][r]\n\n[r]: https://x.example/\"<script>alert(1)</script>&x' \"\\\"><img src=x onerror=alert(1)>\"",
+        );
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(
+            html.contains("href=\"https://x.example/&quot;&lt;script&gt;"),
+            "{html}"
+        );
+        assert!(html.contains("&amp;x&#39;"), "{html}");
+        assert!(
+            html.contains("title=\"&quot;&gt;&lt;img src=x onerror=alert(1)&gt;\""),
+            "{html}"
+        );
+        for scheme in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+            "file:///etc/passwd",
+        ] {
+            let md = format!("[a][r] [b][] ![i][r]\n\n[r]: {scheme}\n[b]: {scheme}");
+            for html in [body(&md), page(&md)] {
+                assert!(!html.contains("href"), "{scheme}: {html}");
+                // A document shows `data:` and `file:` images, as inline ones.
+                if !scheme.starts_with("data:") && !scheme.starts_with("file:") {
+                    assert!(!html.contains("src="), "{scheme}: {html}");
+                }
+            }
+        }
+        // A hostile label is text.
+        assert_eq!(
+            body("[<b>&\"][x]\n\n[x]: https://x.example"),
+            "<p><a href=\"https://x.example\">&lt;b&gt;&amp;&quot;</a></p>\n"
+        );
+    }
+
+    #[test]
+    fn references_resolve_inside_quotes_and_with_frontmatter() {
+        let md = "---\ntitle: T\n---\n> See [a].\n\n[a]: https://x.example\n";
+        let html = page(md);
+        assert!(
+            html.contains(
+                "<blockquote>\n<p>See <a href=\"https://x.example\">a</a>.</p>\n</blockquote>"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains("[a]:"), "{html}");
+        // A definition inside a quote or a list item is not one (as in the editor).
+        assert_eq!(
+            body("> [q]: https://x.example\n\n[q]"),
+            "<blockquote>\n<p>[q]: <a href=\"https://x.example\">https://x.example</a></p>\n</blockquote>\n<p>[q]</p>\n"
+        );
     }
 }
