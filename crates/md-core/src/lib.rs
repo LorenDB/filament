@@ -1,8 +1,11 @@
 pub mod config;
 pub mod editing;
+pub mod file_ops;
 pub mod files;
 pub mod find;
+pub mod find_in_files;
 pub mod frontmatter;
+pub mod fuzzy;
 pub mod html;
 pub mod hugo;
 pub mod links;
@@ -18,7 +21,8 @@ pub use editing::{
     toggle_line_prefix,
 };
 pub use find::{
-    FindError, FindOptions, Replaced, escape_regex, find_matches_with, replace_all, replace_one,
+    FindError, FindOptions, Finder, Replaced, escape_regex, find_matches_with, replace_all,
+    replace_one,
 };
 pub use frontmatter::{
     FrontmatterBlock, FrontmatterField, FrontmatterFormat, FrontmatterValue,

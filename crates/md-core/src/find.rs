@@ -236,6 +236,31 @@ pub fn find_matches_with(
     Ok(Matcher::new(query, opts)?.ranges(text))
 }
 
+/// A query compiled once, to search many texts with the same options (find
+/// in files) without compiling it again for each.
+pub struct Finder {
+    /// `None` for an empty query, which matches nothing.
+    matcher: Option<Matcher>,
+}
+
+impl Finder {
+    pub fn new(query: &str, opts: FindOptions) -> Result<Self, FindError> {
+        let matcher = if query.is_empty() {
+            None
+        } else {
+            Some(Matcher::new(query, opts)?)
+        };
+        Ok(Self { matcher })
+    }
+
+    /// Every match in `text`, as [`find_matches_with`] finds them.
+    pub fn find_all(&self, text: &str) -> Vec<Range<usize>> {
+        self.matcher
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.ranges(text))
+    }
+}
+
 /// Replaces the match at `range` (as `find_matches_with` returned it) with
 /// `replacement`, or in regex mode with its capture groups expanded. Returns
 /// the new text and the range the replacement takes in it.

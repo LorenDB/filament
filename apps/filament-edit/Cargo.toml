@@ -14,3 +14,5 @@ rfd.workspace = true
 futures = "0.3"
 notify = "8.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# Moving files to the Trash goes through the XDG desktop portal.
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }

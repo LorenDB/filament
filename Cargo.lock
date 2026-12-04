@@ -2151,6 +2151,7 @@ name = "filament-edit"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.11.1",
  "chrono",
  "filament-print",
  "filament-ui",
@@ -4372,6 +4373,7 @@ dependencies = [
 name = "md-core"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "regex",
  "serde",
  "spellbook",

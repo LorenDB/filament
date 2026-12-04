@@ -9,3 +9,6 @@ serde.workspace = true
 regex = "1"
 spellbook = "0.4.2"
 toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

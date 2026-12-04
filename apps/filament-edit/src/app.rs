@@ -36,8 +36,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod file_ops;
+mod find_in_files;
 mod links;
+mod quick_open;
 mod session;
+
+use file_ops::TreeTarget;
 
 pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 440.0);
 /// Height of a row in the sidebar's open-documents list: tall enough for a
@@ -111,6 +116,8 @@ enum ActiveInput {
     Replace,
     Palette,
     FrontmatterField(usize),
+    /// Go to file, Find in files, or a file name (`app/file_ops.rs`).
+    Panel(file_ops::PanelInput),
 }
 
 /// The search options the find bar toggles.
@@ -162,6 +169,7 @@ enum PaletteAction {
     SpellingSuggestions,
     NextMisspelling,
     PreviousMisspelling,
+    Files(file_ops::FilesAction),
 }
 
 struct PaletteEntry {
@@ -185,6 +193,46 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Open folder…",
         shortcut: "Ctrl+Shift+O",
         action: PaletteAction::OpenFolder,
+    },
+    PaletteEntry {
+        label: "Go to file…",
+        shortcut: "Ctrl+Alt+O",
+        action: PaletteAction::Files(file_ops::FilesAction::GoToFile),
+    },
+    PaletteEntry {
+        label: "Find in files…",
+        shortcut: "Ctrl+Alt+F",
+        action: PaletteAction::Files(file_ops::FilesAction::FindInFiles),
+    },
+    PaletteEntry {
+        label: "New file in this folder…",
+        shortcut: "",
+        action: PaletteAction::Files(file_ops::FilesAction::NewFile),
+    },
+    PaletteEntry {
+        label: "New folder…",
+        shortcut: "",
+        action: PaletteAction::Files(file_ops::FilesAction::NewFolder),
+    },
+    PaletteEntry {
+        label: "Rename file…",
+        shortcut: "F2",
+        action: PaletteAction::Files(file_ops::FilesAction::Rename),
+    },
+    PaletteEntry {
+        label: "Move file to Trash…",
+        shortcut: "",
+        action: PaletteAction::Files(file_ops::FilesAction::Trash),
+    },
+    PaletteEntry {
+        label: "Reveal file in file manager",
+        shortcut: "",
+        action: PaletteAction::Files(file_ops::FilesAction::Reveal),
+    },
+    PaletteEntry {
+        label: "Copy file path",
+        shortcut: "",
+        action: PaletteAction::Files(file_ops::FilesAction::CopyPath),
     },
     PaletteEntry {
         label: "Save",
@@ -679,6 +727,12 @@ pub struct EditApp {
     palette_open: bool,
     palette_input: TextBuffer,
     palette_selected: usize,
+    /// Go to file, while open.
+    quick_open: Option<quick_open::QuickOpen>,
+    /// The Find in files panel.
+    file_search: find_in_files::FileSearch,
+    /// The folder tree's menu, name field and Trash question.
+    file_ops: file_ops::FileOps,
 
     /// Loaded on first use, in the background. Kept while spell check is
     /// off, so turning it back on is instant.
@@ -772,6 +826,9 @@ impl EditApp {
             palette_open: false,
             palette_input: TextBuffer::new(),
             palette_selected: 0,
+            quick_open: None,
+            file_search: Default::default(),
+            file_ops: Default::default(),
             spell: None,
             spell_loading: false,
             context_menu: None,
@@ -1528,6 +1585,7 @@ impl EditApp {
             .flatten();
         if changed {
             self.sync_watches();
+            self.quick_open_scans_changed();
             cx.notify();
         }
         if let Some(path) = first_file
@@ -2501,6 +2559,7 @@ impl EditApp {
                     self.after_editor_edit(cx);
                 }
             }
+            PaletteAction::Files(action) => self.run_files_action(action, cx),
         }
     }
 
@@ -2636,6 +2695,11 @@ impl EditApp {
                     cx.notify();
                 }
             }
+        }
+
+        // Go to file, Find in files, and the folder tree's menu and fields.
+        if self.handle_files_key(ks, window, cx) {
+            return;
         }
 
         // Global shortcuts
@@ -3038,6 +3102,7 @@ impl EditApp {
             ActiveInput::Replace => cx.notify(),
             ActiveInput::Palette => self.palette_selected = 0,
             ActiveInput::FrontmatterField(idx) => self.commit_fm_field(idx, cx),
+            ActiveInput::Panel(panel) => self.panel_input_edited(panel, cx),
         }
     }
 
@@ -3197,6 +3262,7 @@ impl EditApp {
             ActiveInput::Replace => Some(&self.replace_input),
             ActiveInput::Palette => Some(&self.palette_input),
             ActiveInput::FrontmatterField(i) => self.fm_buffers.get(i).map(|(_, b)| b),
+            ActiveInput::Panel(panel) => self.panel_buffer(panel),
         }
     }
 
@@ -3207,6 +3273,7 @@ impl EditApp {
             ActiveInput::Replace => Some(&mut self.replace_input),
             ActiveInput::Palette => Some(&mut self.palette_input),
             ActiveInput::FrontmatterField(i) => self.fm_buffers.get_mut(i).map(|(_, b)| b),
+            ActiveInput::Panel(panel) => self.panel_buffer_mut(panel),
         }
     }
 
@@ -3479,6 +3546,9 @@ impl EditApp {
     }
 
     fn render_sidebar(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
+        if self.file_search.open {
+            return self.render_search_panel(theme, cx);
+        }
         let active_line = self
             .doc
             .editor
@@ -3845,6 +3915,7 @@ impl EditApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_root_expanded(&root_path, cx);
                     }))
+                    .map(|d| self.tree_row_hooks(d, TreeTarget::Root(root.path.clone()), theme, cx))
                     .child(chevron(root.expanded))
                     .child(
                         div()
@@ -3879,6 +3950,7 @@ impl EditApp {
                 continue;
             }
             let base = 8.0 + CHEVRON + 4.0;
+            col = col.children(self.render_new_name_field(&root.path, base, theme, cx));
             if !root.scanned {
                 col = col.child(Self::sidebar_hint("Scanning…", base, theme));
                 continue;
@@ -3909,9 +3981,11 @@ impl EditApp {
                     if !expanded {
                         collapsed_at = Some(entry.depth);
                     }
+                    let target = TreeTarget::Dir(entry.path.clone());
                     col = col.child(
                         div()
                             .id(("tree-dir", row_id))
+                            .map(|d| self.tree_row_hooks(d, target, theme, cx))
                             .w_full()
                             .pl(px(indent - CHEVRON - 2.0))
                             .pr(px(10.0))
@@ -3935,12 +4009,23 @@ impl EditApp {
                                     .child(name),
                             ),
                     );
+                    let row_indent = indent - CHEVRON - 2.0;
+                    col = col
+                        .children(self.render_rename_field(&entry.path, row_indent, theme, cx))
+                        .children(self.render_new_name_field(
+                            &entry.path,
+                            indent + STEP,
+                            theme,
+                            cx,
+                        ));
                 } else {
                     let is_current = self.doc.path.as_deref() == Some(entry.path.as_path());
                     let is_open = open_paths.contains(entry.path.as_path());
+                    let target = TreeTarget::File(entry.path.clone());
                     col = col.child(
                         div()
                             .id(("tree-file", row_id))
+                            .map(|d| self.tree_row_hooks(d, target, theme, cx))
                             .w_full()
                             .pl(px(indent))
                             .pr(px(10.0))
@@ -3972,6 +4057,7 @@ impl EditApp {
                                     .child(name),
                             ),
                     );
+                    col = col.children(self.render_rename_field(&entry.path, indent, theme, cx));
                 }
             }
             if root.scan.truncated {
@@ -5106,6 +5192,7 @@ impl EntityInputHandler for EditApp {
             ActiveInput::FrontmatterField(idx) => {
                 self.commit_fm_field(idx, cx);
             }
+            ActiveInput::Panel(panel) => self.panel_input_edited(panel, cx),
         }
     }
 
@@ -5143,6 +5230,7 @@ impl EntityInputHandler for EditApp {
             ActiveInput::FrontmatterField(idx) => {
                 self.commit_fm_field(idx, cx);
             }
+            ActiveInput::Panel(panel) => self.panel_input_edited(panel, cx),
         }
     }
 
@@ -5178,10 +5266,18 @@ impl Render for EditApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A prompt, menu or the palette gets the keys only while the window, not a
         // button tabbed to before, has focus.
-        if self.palette_open || self.context_menu.is_some() || self.confirm.is_some() {
+        self.settle_file_ui();
+        if self.palette_open
+            || self.context_menu.is_some()
+            || self.confirm.is_some()
+            || self.file_overlay_open()
+        {
             filament_ui::fl_focus_root_now(&self.focus_handle, window, cx);
         }
         let theme = FilamentTheme::from_mode(self.theme_mode).with_scale(self.zoom_scale());
+        // Built first: what is under the Trash question stays out of Tab order.
+        let file_overlays = self.render_file_overlays(&theme, cx);
+        let _inert = filament_ui::fl_inert_scope(self.file_modal_open());
         let title = self.doc.window_title();
         if title != self.window_title {
             window.set_window_title(&title);
@@ -5359,6 +5455,7 @@ impl Render for EditApp {
             .when_some(self.confirm.as_ref(), |d, prompt| {
                 d.child(self.render_confirm(prompt, &theme, cx))
             })
+            .children(file_overlays)
             .child(
                 canvas(
                     |bounds, _, _| bounds,
