@@ -2,10 +2,13 @@
 //! lives on disk, and how the buffer relates to what is on disk now.
 
 use filament_ui::MarkdownEditor;
-use md_core::HugoSite;
+use md_core::{AnalyzeOptions, HugoSite, detect_hugo_site};
 use std::path::{Path, PathBuf};
 
 pub type DocId = u64;
+
+/// How a document outside a Hugo site is analyzed: no frontmatter.
+const PLAIN_MARKDOWN: AnalyzeOptions = AnalyzeOptions { frontmatter: false };
 
 /// How the file on disk relates to the document's last saved text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +80,9 @@ pub struct Document {
     pub saved: String,
     pub disk: DiskState,
     pub frontmatter_collapsed: bool,
+    /// The Hugo site the file is in. Set it with [`Document::set_hugo_site`]:
+    /// frontmatter is recognized only in a Hugo site, and elsewhere a
+    /// leading `---` or `+++` block is ordinary Markdown.
     pub hugo_site: Option<HugoSite>,
     /// When the unsaved changes were recovered from a snapshot after a
     /// crash: when that snapshot was taken, for the recovery banner.
@@ -89,7 +95,7 @@ impl Document {
             id,
             path: None,
             untitled_index,
-            editor: MarkdownEditor::new(text),
+            editor: MarkdownEditor::with_options(text, PLAIN_MARKDOWN),
             saved: text.to_string(),
             disk: DiskState::InSync,
             frontmatter_collapsed: false,
@@ -103,7 +109,7 @@ impl Document {
             id,
             path: Some(path),
             untitled_index: 0,
-            editor: MarkdownEditor::new(text.clone()),
+            editor: MarkdownEditor::with_options(text.clone(), PLAIN_MARKDOWN),
             saved: text,
             disk: DiskState::InSync,
             frontmatter_collapsed: false,
@@ -160,6 +166,31 @@ impl Document {
 
     pub fn is_dirty(&self) -> bool {
         self.editor.buffer.as_str() != self.saved
+    }
+
+    /// Sets the Hugo site the document belongs to. Frontmatter is
+    /// recognized only in a Hugo site; leaving one folds nothing away.
+    pub fn set_hugo_site(&mut self, site: Option<HugoSite>) {
+        let frontmatter = site.is_some();
+        self.hugo_site = site;
+        self.editor
+            .set_analyze_options(AnalyzeOptions { frontmatter });
+        if !frontmatter {
+            self.frontmatter_collapsed = false;
+        }
+    }
+
+    /// Looks for the Hugo site around the document's file (none for an
+    /// untitled document) and sets it.
+    pub fn detect_hugo_site(&mut self) {
+        let site = self.path.as_deref().and_then(detect_hugo_site);
+        self.set_hugo_site(site);
+    }
+
+    /// Whether frontmatter, and with it everything Edit does with it, is on
+    /// for this document.
+    pub fn in_hugo_site(&self) -> bool {
+        self.hugo_site.is_some()
     }
 
     /// Closing this document would lose work.
@@ -578,5 +609,27 @@ mod tests {
         let mut gone = doc("x");
         gone.apply_disk_read(DiskRead::Missing);
         assert_eq!(gone.window_title(), "a.md • — Filament Edit");
+    }
+
+    #[test]
+    fn frontmatter_activates_only_in_a_hugo_site() {
+        let text = "+++\ntitle = \"Hello\"\ndraft = true\n+++\n\n# Body\n";
+        let mut d = Document::from_disk(1, PathBuf::from("/notes/a.md"), text.into());
+        assert!(!d.in_hugo_site());
+        assert!(d.editor.doc.frontmatter.is_none());
+
+        d.set_hugo_site(Some(HugoSite {
+            root: PathBuf::from("/site"),
+            name: "site".into(),
+            config_file: PathBuf::from("/site/hugo.toml"),
+        }));
+        assert!(d.in_hugo_site());
+        assert!(d.editor.doc.frontmatter.is_some());
+        d.frontmatter_collapsed = true;
+
+        d.set_hugo_site(None);
+        assert!(!d.in_hugo_site());
+        assert!(d.editor.doc.frontmatter.is_none());
+        assert!(!d.frontmatter_collapsed);
     }
 }

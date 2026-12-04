@@ -792,6 +792,22 @@ impl MarkdownEditor {
         self.typing_at = Some(self.buffer.cursor());
     }
 
+    /// How the text is analyzed (for example whether a leading frontmatter
+    /// block is recognized).
+    pub fn analyze_options(&self) -> AnalyzeOptions {
+        self.analyze
+    }
+
+    /// Changes how the text is analyzed, re-reading it when that changes
+    /// anything. The text, caret and undo history stay as they are.
+    pub fn set_analyze_options(&mut self, analyze: AnalyzeOptions) {
+        if self.analyze == analyze {
+            return;
+        }
+        self.analyze = analyze;
+        self.doc = analyze_document_with(self.buffer.as_str(), analyze);
+    }
+
     /// Replaces the whole text, emptying the undo history, with the caret at
     /// the start, scrolled to the top.
     pub fn set_text(&mut self, text: impl Into<String>) {

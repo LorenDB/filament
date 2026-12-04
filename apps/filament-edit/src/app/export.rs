@@ -36,6 +36,7 @@ impl EditApp {
     /// Asks where to save the active document as HTML, and writes it there.
     pub(super) fn export_html_dialog(&mut self, images: ExportImages, cx: &mut Context<Self>) {
         let markdown = self.doc.editor.buffer.as_str().to_string();
+        let frontmatter = self.doc.in_hugo_site();
         let doc_dir: Option<PathBuf> = self
             .doc
             .path
@@ -70,6 +71,7 @@ impl EditApp {
                     let page = export_html(
                         &markdown,
                         &title,
+                        frontmatter,
                         doc_dir.as_deref(),
                         out_dir,
                         images,

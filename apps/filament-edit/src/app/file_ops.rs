@@ -29,12 +29,14 @@ use md_core::file_ops::{
 };
 use std::path::{Path, PathBuf};
 
-/// The one-line fields of Go to file, Find in files, and the name field.
+/// The one-line fields of Go to file, Find in files, the name field, and the
+/// Hugo panel's new-content title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PanelInput {
     QuickOpen,
     Search,
     Name,
+    HugoTitle,
 }
 
 /// The palette's file commands.
@@ -304,6 +306,7 @@ impl EditApp {
             PanelInput::QuickOpen => self.quick_open.as_ref().map(|q| &q.input),
             PanelInput::Search => Some(&self.file_search.input),
             PanelInput::Name => self.file_ops.edit.as_ref().map(|e| &e.input),
+            PanelInput::HugoTitle => Some(&self.hugo.new_title),
         }
     }
 
@@ -312,6 +315,7 @@ impl EditApp {
             PanelInput::QuickOpen => self.quick_open.as_mut().map(|q| &mut q.input),
             PanelInput::Search => Some(&mut self.file_search.input),
             PanelInput::Name => self.file_ops.edit.as_mut().map(|e| &mut e.input),
+            PanelInput::HugoTitle => Some(&mut self.hugo.new_title),
         }
     }
 
@@ -324,6 +328,9 @@ impl EditApp {
                 if let Some(edit) = self.file_ops.edit.as_mut() {
                     edit.error = None;
                 }
+            }
+            PanelInput::HugoTitle => {
+                self.hugo.new_error = None;
             }
         }
         cx.notify();
@@ -467,6 +474,7 @@ impl EditApp {
         match self.active_input {
             ActiveInput::Panel(PanelInput::Search) => self.file_search_key(ks, window, cx),
             ActiveInput::Panel(PanelInput::Name) => self.name_edit_key(ks, cx),
+            ActiveInput::Panel(PanelInput::HugoTitle) => self.hugo_title_key(ks, cx),
             _ => false,
         }
     }
@@ -922,9 +930,12 @@ impl EditApp {
             let hugo_site = detect_hugo_site(path);
             if let Some(doc) = self.doc_mut(*id) {
                 doc.path = Some(path.clone());
-                doc.hugo_site = hugo_site;
+                doc.set_hugo_site(hugo_site);
             }
         }
+        self.sync_fm_buffers_from_doc(None);
+        self.sync_hugo_site(cx);
+        self.refresh_hugo_site_info(cx);
         let mut recent_moved = false;
         for path in &mut self.config.recent_files {
             if let Some(new) = moved_path(path, from, to) {
@@ -951,7 +962,7 @@ impl EditApp {
         self.rescan_roots_holding(to, cx);
     }
 
-    fn rescan_roots_holding(&mut self, path: &Path, cx: &mut Context<Self>) {
+    pub(super) fn rescan_roots_holding(&mut self, path: &Path, cx: &mut Context<Self>) {
         let dirs: Vec<PathBuf> = self
             .all_roots()
             .filter(|r| path.starts_with(&r.path))

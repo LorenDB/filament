@@ -31,9 +31,13 @@ img { max-width: 100%; height: auto; }
 "#;
 
 /// The print job for a document's text. `path` is where the document is
-/// saved, if it is, which relative image paths resolve against.
-pub fn job(title: &str, markdown: &str, path: Option<&Path>) -> PrintJob {
-    let mut section = Section::new(md_core::document_html(markdown, title), PRINT_CSS);
+/// saved, if it is, which relative image paths resolve against. `frontmatter`
+/// says whether a leading `+++` or `---` block is frontmatter (left out).
+pub fn job(title: &str, markdown: &str, path: Option<&Path>, frontmatter: bool) -> PrintJob {
+    let mut section = Section::new(
+        md_core::document_html_with(markdown, title, frontmatter),
+        PRINT_CSS,
+    );
     section.net = Some(Arc::new(LocalFiles));
     section.base_url = path.and_then(Path::parent).and_then(file_base_url);
     let mut job = PrintJob::new(title, "Filament Edit");
@@ -88,7 +92,7 @@ mod tests {
         let doc = dir.join("notes.md");
         let markdown =
             "---\ntitle: Notes\n---\n# Notes\n\nSome **bold** text.\n\n![dot](img/dot.png)\n";
-        let job = job("notes.md", markdown, Some(&doc));
+        let job = job("notes.md", markdown, Some(&doc), true);
         assert_eq!(
             job.sections[0].base_url.as_deref(),
             Some(format!("file://{}/", dir.display()).as_str())

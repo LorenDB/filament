@@ -11,9 +11,9 @@ use filament_ui::{
     DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome,
     MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit,
     StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key,
-    clamp_zoom_percent, csd_edge_insets, fl_button, fl_button_with_icon, fl_chip, fl_icon,
-    fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_square_button,
-    fl_status_square, fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
+    clamp_zoom_percent, csd_edge_insets, fl_button, fl_button_with_icon, fl_icon, fl_icon_button,
+    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_square_button, fl_status_square,
+    fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
     menu_first_selectable, menu_step,
 };
 use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
@@ -40,6 +40,7 @@ mod export;
 mod file_ops;
 mod find_in_files;
 mod find_refresh;
+mod hugo;
 mod links;
 mod paste_image;
 mod quick_open;
@@ -97,7 +98,7 @@ fn theme_notice(pref: ThemePreference, mode: ThemeMode) -> String {
     format!("Theme: {}", theme_label(pref, mode))
 }
 
-fn hugo_now() -> String {
+pub(super) fn hugo_now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
@@ -174,6 +175,7 @@ enum PaletteAction {
     NextMisspelling,
     PreviousMisspelling,
     Files(file_ops::FilesAction),
+    Hugo(hugo::HugoAction),
 }
 
 struct PaletteEntry {
@@ -299,7 +301,7 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::ToggleSidebar,
     },
     PaletteEntry {
-        label: "Toggle frontmatter pane",
+        label: "Toggle Hugo panel",
         shortcut: "Ctrl+Shift+M",
         action: PaletteAction::ToggleFrontmatterPane,
     },
@@ -307,6 +309,31 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Collapse / expand frontmatter inline",
         shortcut: "Ctrl+Shift+H",
         action: PaletteAction::ToggleFrontmatterCollapse,
+    },
+    PaletteEntry {
+        label: "Hugo: Start / stop dev server",
+        shortcut: "",
+        action: PaletteAction::Hugo(hugo::HugoAction::ToggleServer),
+    },
+    PaletteEntry {
+        label: "Hugo: Open site in browser",
+        shortcut: "",
+        action: PaletteAction::Hugo(hugo::HugoAction::OpenInBrowser),
+    },
+    PaletteEntry {
+        label: "Hugo: Build site",
+        shortcut: "",
+        action: PaletteAction::Hugo(hugo::HugoAction::BuildSite),
+    },
+    PaletteEntry {
+        label: "Hugo: New content…",
+        shortcut: "",
+        action: PaletteAction::Hugo(hugo::HugoAction::NewContent),
+    },
+    PaletteEntry {
+        label: "Hugo: Open site config",
+        shortcut: "",
+        action: PaletteAction::Hugo(hugo::HugoAction::OpenConfig),
     },
     PaletteEntry {
         label: "Toggle focus mode",
@@ -647,10 +674,13 @@ struct FolderRoot {
     /// Open the first file once the scan completes (a folder opened into a
     /// window that has nothing else open).
     open_first_after_scan: bool,
+    /// Detected Hugo site when this workspace root is inside one.
+    hugo_site: Option<md_core::HugoSite>,
 }
 
 impl FolderRoot {
     fn new(path: PathBuf, recursive: bool) -> Self {
+        let hugo_site = recursive.then(|| detect_hugo_site(&path)).flatten();
         Self {
             path,
             recursive,
@@ -659,6 +689,7 @@ impl FolderRoot {
             scanned: false,
             scan_generation: 0,
             open_first_after_scan: false,
+            hugo_site,
         }
     }
 
@@ -749,6 +780,8 @@ pub struct EditApp {
     file_search: find_in_files::FileSearch,
     /// The folder tree's menu, name field and Trash question.
     file_ops: file_ops::FileOps,
+    /// Hugo site plugin state (active only when a Hugo site is open).
+    hugo: hugo::HugoPlugin,
 
     /// Loaded on first use, in the background. Kept while spell check is
     /// off, so turning it back on is instant.
@@ -848,6 +881,7 @@ impl EditApp {
             quick_open: None,
             file_search: Default::default(),
             file_ops: Default::default(),
+            hugo: Default::default(),
             spell: None,
             spell_loading: false,
             context_menu: None,
@@ -973,6 +1007,7 @@ impl EditApp {
         self.context_menu = None;
         self.doc.editor.reanalyze();
         self.sync_fm_buffers_from_doc(None);
+        self.sync_hugo_site(cx);
         if self.find_open {
             self.recompute_find_matches();
         }
@@ -1081,7 +1116,7 @@ impl EditApp {
         cx.notify();
     }
 
-    fn toggle_fm_bool(&mut self, field_idx: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_fm_bool(&mut self, field_idx: usize, cx: &mut Context<Self>) {
         let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
             return;
         };
@@ -1098,7 +1133,7 @@ impl EditApp {
     }
 
     /// Sets a date field to the current local datetime.
-    fn set_fm_date_now(&mut self, field_idx: usize, cx: &mut Context<Self>) {
+    pub(super) fn set_fm_date_now(&mut self, field_idx: usize, cx: &mut Context<Self>) {
         let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
             return;
         };
@@ -1113,7 +1148,12 @@ impl EditApp {
         self.after_editor_edit(cx);
     }
 
-    fn add_fm_field(&mut self, key: &str, value: FrontmatterValue, cx: &mut Context<Self>) {
+    pub(super) fn add_fm_field(
+        &mut self,
+        key: &str,
+        value: FrontmatterValue,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut fm) = self.doc.editor.doc.frontmatter.clone() else {
             return;
         };
@@ -1122,8 +1162,8 @@ impl EditApp {
         self.after_editor_edit(cx);
     }
 
-    fn insert_default_frontmatter(&mut self, cx: &mut Context<Self>) {
-        if self.doc.editor.doc.frontmatter.is_some() {
+    pub(super) fn insert_default_frontmatter(&mut self, cx: &mut Context<Self>) {
+        if !self.doc.in_hugo_site() || self.doc.editor.doc.frontmatter.is_some() {
             return;
         }
         let title = self
@@ -1428,6 +1468,7 @@ impl EditApp {
         }
         self.context_menu = None;
         self.sync_fm_buffers_from_doc(None);
+        self.sync_hugo_site(cx);
         if self.find_open {
             self.recompute_find_matches();
         }
@@ -1454,8 +1495,8 @@ impl EditApp {
             Ok(text) => {
                 let id = self.alloc_doc_id();
                 let mut doc = Document::from_disk(id, path.clone(), text);
-                doc.hugo_site = detect_hugo_site(&path);
-                if doc.hugo_site.is_some() {
+                doc.detect_hugo_site();
+                if doc.in_hugo_site() {
                     self.frontmatter_pane_open = true;
                     doc.frontmatter_collapsed = doc.editor.doc.frontmatter.is_some();
                 }
@@ -1522,12 +1563,13 @@ impl EditApp {
             self.set_notice(format!("{} is already open", display_name(&dir)), cx);
             return;
         }
-        if detect_hugo_site(&dir).is_some() {
+        let mut root = FolderRoot::new(dir.clone(), true);
+        if root.hugo_site.is_some() {
             self.frontmatter_pane_open = true;
         }
-        let mut root = FolderRoot::new(dir.clone(), true);
         root.open_first_after_scan = self.doc.is_pristine() && self.doc_order.len() == 1;
         self.roots.push(root);
+        self.sync_hugo_site(cx);
         self.reveal_active_in_tree();
         self.sync_implicit_root(cx);
         self.scan_root(&dir, cx);
@@ -1539,6 +1581,7 @@ impl EditApp {
         let roots = &self.roots;
         self.expanded_dirs
             .retain(|p| roots.iter().any(|r| p.starts_with(&r.path)));
+        self.sync_hugo_site(cx);
         self.sync_implicit_root(cx);
         self.sync_watches();
         cx.notify();
@@ -1714,6 +1757,9 @@ impl EditApp {
         for dir in stale_roots {
             self.scan_root(&dir, cx);
         }
+        if docs_changed && self.active_hugo_site().is_some() {
+            self.refresh_hugo_site_info(cx);
+        }
     }
 
     /// Re-reads every open file and folder.
@@ -1871,10 +1917,17 @@ impl EditApp {
             doc.saved = content;
             doc.disk = DiskState::InSync;
             if !same_file {
-                doc.hugo_site = detect_hugo_site(&path);
+                doc.set_hugo_site(detect_hugo_site(&path));
                 doc.path = Some(path.clone());
                 doc.untitled_index = 0;
             }
+        }
+        if self.doc.id == id {
+            self.sync_fm_buffers_from_doc(None);
+            self.sync_hugo_site(cx);
+        }
+        if self.active_hugo_site().is_some() {
+            self.refresh_hugo_site_info(cx);
         }
         self.config.push_recent(path.clone());
         self.persist_config();
@@ -1916,6 +1969,7 @@ impl EditApp {
     /// changes, asks about them instead and returns false.
     fn window_close_allowed(&mut self, cx: &mut Context<Self>) -> bool {
         if self.closing_window || !self.all_docs().any(Document::needs_save) {
+            self.hugo.stop_server();
             self.finish_session();
             return true;
         }
@@ -2087,6 +2141,7 @@ impl EditApp {
             &self.doc.file_name(),
             self.doc.editor.buffer.as_str(),
             self.doc.path.as_deref(),
+            self.doc.in_hugo_site(),
         )
     }
 
@@ -2493,12 +2548,16 @@ impl EditApp {
 
     fn filtered_palette(&self) -> Vec<&'static PaletteEntry> {
         let q = self.palette_input.as_str().trim().to_lowercase();
-        if q.is_empty() {
-            return PALETTE_ENTRIES.iter().collect();
-        }
+        let in_hugo_site = self.active_hugo_site().is_some();
+        let has_frontmatter = self.doc.in_hugo_site() && self.doc.editor.doc.frontmatter.is_some();
         PALETTE_ENTRIES
             .iter()
-            .filter(|e| e.label.to_lowercase().contains(&q))
+            .filter(|e| match e.action {
+                PaletteAction::ToggleFrontmatterPane | PaletteAction::Hugo(_) => in_hugo_site,
+                PaletteAction::ToggleFrontmatterCollapse => has_frontmatter,
+                _ => true,
+            })
+            .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q))
             .collect()
     }
 
@@ -2523,16 +2582,23 @@ impl EditApp {
                 cx.notify();
             }
             PaletteAction::ToggleFrontmatterPane => {
+                if self.active_hugo_site().is_none() {
+                    return;
+                }
                 self.frontmatter_pane_open = !self.frontmatter_pane_open;
                 if self.frontmatter_pane_open {
                     self.sync_fm_buffers_from_doc(None);
-                } else if matches!(self.active_input, ActiveInput::FrontmatterField(_)) {
+                } else if matches!(
+                    self.active_input,
+                    ActiveInput::FrontmatterField(_)
+                        | ActiveInput::Panel(file_ops::PanelInput::HugoTitle)
+                ) {
                     self.active_input = ActiveInput::Editor;
                 }
                 cx.notify();
             }
             PaletteAction::ToggleFrontmatterCollapse => {
-                if self.doc.editor.doc.frontmatter.is_some() {
+                if self.doc.in_hugo_site() && self.doc.editor.doc.frontmatter.is_some() {
                     self.doc.frontmatter_collapsed = !self.doc.frontmatter_collapsed;
                     if self.doc.frontmatter_collapsed {
                         // Move caret below frontmatter if it was sitting inside it.
@@ -2596,6 +2662,7 @@ impl EditApp {
                 }
             }
             PaletteAction::Files(action) => self.run_files_action(action, cx),
+            PaletteAction::Hugo(action) => self.run_hugo_action(action, cx),
         }
     }
 
@@ -3461,28 +3528,26 @@ impl EditApp {
             .gap(px(4.0))
             .when(!is_csd, |d| d.pr(px(10.0)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                fl_icon_button(
-                    "btn-frontmatter",
-                    Icon::Code,
-                    "Frontmatter inspector",
-                    Some("Ctrl+Shift+M".into()),
-                    if self.frontmatter_pane_open {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    },
-                    if self.doc.hugo_site.is_some() {
-                        Some(theme.sig)
-                    } else {
-                        None
-                    },
-                    theme,
+            .when(self.active_hugo_site().is_some(), |d| {
+                d.child(
+                    fl_icon_button(
+                        "btn-frontmatter",
+                        Icon::Code,
+                        "Hugo panel",
+                        Some("Ctrl+Shift+M".into()),
+                        if self.frontmatter_pane_open {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        },
+                        Some(theme.sig),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_palette_action(PaletteAction::ToggleFrontmatterPane, cx);
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.run_palette_action(PaletteAction::ToggleFrontmatterPane, cx);
-                })),
-            )
+            })
             .child(
                 fl_icon_button(
                     "btn-find",
@@ -4461,8 +4526,12 @@ impl EditApp {
 
         let right_text = format!(
             "{}{}Ln {ln}, Col {col}   ·   {} words   ·   {} chars   ·   ~{} min   ·   {}%",
-            if let Some(ref site) = self.doc.hugo_site {
-                format!("HUGO: {}   ·   ", site.name)
+            if let Some(site) = self.active_hugo_site() {
+                if self.hugo.is_running() {
+                    format!("HUGO: {} (live)   ·   ", site.name)
+                } else {
+                    format!("HUGO: {}   ·   ", site.name)
+                }
             } else {
                 String::new()
             },
@@ -4527,7 +4596,7 @@ impl EditApp {
     }
 
     /// The bordered one-line input box for frontmatter field `idx`.
-    fn fm_field_input(
+    pub(super) fn fm_field_input(
         &self,
         idx: usize,
         buf: &TextBuffer,
@@ -4545,317 +4614,6 @@ impl EditApp {
             .cursor(CursorStyle::IBeam)
             .map(|d| self.field_mouse_handlers(d, input, cx))
             .child(buf.render_content(placeholder, is_focused, false, false, 12.5, 18.0, theme))
-    }
-
-    fn render_frontmatter_pane(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = div()
-            .id("fm-scroll")
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(14.0))
-            .pb(px(28.0));
-
-        // Header + Hugo badge
-        let mut header_badges = div().flex().flex_row().items_center().gap(px(6.0));
-        if let Some(ref site) = self.doc.hugo_site {
-            header_badges =
-                header_badges.child(fl_chip(format!("Hugo · {}", site.name), true, theme));
-        }
-        if let Some(ref fm) = self.doc.editor.doc.frontmatter {
-            header_badges = header_badges.child(fl_chip(fm.format.label(), false, theme));
-        }
-
-        body = body
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(theme.sz(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.mute)
-                            .child("FRONTMATTER"),
-                    )
-                    .child(
-                        fl_icon_button_untipped(
-                            "fm-pane-close",
-                            Icon::Close,
-                            ButtonVariant::Ghost,
-                            None,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.run_palette_action(PaletteAction::ToggleFrontmatterPane, cx);
-                        })),
-                    ),
-            )
-            .child(header_badges);
-
-        if let Some(ref fm) = self.doc.editor.doc.frontmatter {
-            // Inline collapse toggle button
-            body = body.child(
-                div()
-                    .id("fm-toggle-inline")
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .bg(theme.bg)
-                    .border_1()
-                    .border_color(theme.line2)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(theme.ink).bg(theme.hover))
-                    .fl_focusable(theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.run_palette_action(PaletteAction::ToggleFrontmatterCollapse, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_size(theme.sz(12.0))
-                            .text_color(theme.mute)
-                            .child(if self.doc.frontmatter_collapsed {
-                                "Inline block: Collapsed"
-                            } else {
-                                "Inline block: Expanded"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(theme.sz(11.0))
-                            .text_color(theme.sig)
-                            .child(if self.doc.frontmatter_collapsed {
-                                "Expand"
-                            } else {
-                                "Collapse"
-                            }),
-                    ),
-            );
-
-            // Render each parsed frontmatter field
-            for (idx, field) in fm.fields.iter().enumerate() {
-                let is_focused = self.active_input == ActiveInput::FrontmatterField(idx);
-                let label = div()
-                    .font_family(FONT_MONO)
-                    .text_size(theme.sz(11.0))
-                    .text_color(if is_focused { theme.sig } else { theme.mute })
-                    .child(field.key.clone());
-
-                match &field.value {
-                    FrontmatterValue::Bool(val) => {
-                        let val = *val;
-                        body = body.child(
-                            div()
-                                .id(("fm-bool", idx))
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .bg(theme.bg)
-                                .border_1()
-                                .border_color(if val { theme.sig } else { theme.line2 })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .fl_focusable(theme)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_fm_bool(idx, cx);
-                                }))
-                                .child(label)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(theme.sz(11.5))
-                                                .text_color(if val {
-                                                    theme.sig
-                                                } else {
-                                                    theme.mute
-                                                })
-                                                .child(if val { "true" } else { "false" }),
-                                        )
-                                        .child(fl_status_square(
-                                            if val {
-                                                StatusKind::Warning
-                                            } else {
-                                                StatusKind::Idle
-                                            },
-                                            theme,
-                                        )),
-                                ),
-                        );
-                    }
-                    FrontmatterValue::Text(_) => {
-                        if let Some((_, buf)) = self.fm_buffers.get(idx) {
-                            body = body.child(
-                                div().flex().flex_col().gap(px(4.0)).child(label).child(
-                                    self.fm_field_input(idx, buf, "empty", theme, cx).w_full(),
-                                ),
-                            );
-                        }
-                    }
-                    FrontmatterValue::Date(_) => {
-                        if let Some((_, buf)) = self.fm_buffers.get(idx) {
-                            let now_button = fl_button(
-                                ("fm-date-now", idx),
-                                "Now",
-                                None,
-                                ButtonVariant::Secondary,
-                                theme,
-                            )
-                            .tooltip(fl_tooltip("Set to the current date and time", None, theme))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.set_fm_date_now(idx, cx);
-                                },
-                            ));
-                            body = body.child(
-                                div().flex().flex_col().gap(px(4.0)).child(label).child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .child(
-                                            self.fm_field_input(idx, buf, "YYYY-MM-DD", theme, cx)
-                                                .flex_1()
-                                                .min_w_0(),
-                                        )
-                                        .child(now_button),
-                                ),
-                            );
-                        }
-                    }
-                    FrontmatterValue::List(items) => {
-                        if let Some((_, buf)) = self.fm_buffers.get(idx) {
-                            let mut chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                            for item in items {
-                                chips = chips.child(fl_chip(item.clone(), false, theme));
-                            }
-                            body = body.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(label)
-                                    .child(
-                                        self.fm_field_input(
-                                            idx,
-                                            buf,
-                                            "comma, separated",
-                                            theme,
-                                            cx,
-                                        )
-                                        .w_full(),
-                                    )
-                                    .when(!items.is_empty(), |d| d.child(chips)),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Quick-add buttons for common Hugo fields not yet present
-            // A date suggestion gets the current datetime when it is added.
-            let suggestions: [(&'static str, FrontmatterValue); 6] = [
-                ("date", FrontmatterValue::Date(String::new())),
-                ("description", FrontmatterValue::Text(String::new())),
-                ("tags", FrontmatterValue::List(Vec::new())),
-                ("categories", FrontmatterValue::List(Vec::new())),
-                ("draft", FrontmatterValue::Bool(true)),
-                ("slug", FrontmatterValue::Text(String::new())),
-            ];
-            let missing: Vec<(&'static str, FrontmatterValue)> = suggestions
-                .into_iter()
-                .filter(|(k, _)| fm.get(k).is_none())
-                .collect();
-            if !missing.is_empty() {
-                let mut add_row = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                for (add_idx, (k, v)) in missing.into_iter().enumerate() {
-                    add_row = add_row.child(
-                        div()
-                            .id(("fm-add", add_idx))
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(theme.line2)
-                            .font_family(FONT_MONO)
-                            .text_size(theme.sz(11.0))
-                            .text_color(theme.mute)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(theme.ink).text_color(theme.ink))
-                            .fl_focusable(theme)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let value = match v {
-                                    FrontmatterValue::Date(_) => FrontmatterValue::Date(hugo_now()),
-                                    _ => v.clone(),
-                                };
-                                this.add_fm_field(k, value, cx);
-                            }))
-                            .child(format!("+ {k}")),
-                    );
-                }
-                body = body
-                    .child(div().w_full().h(px(1.0)).bg(theme.line))
-                    .child(
-                        div()
-                            .text_size(theme.sz(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.mute)
-                            .child("ADD FIELD"),
-                    )
-                    .child(add_row);
-            }
-        } else {
-            // No frontmatter block yet
-            body = body
-                .child(
-                    div()
-                        .text_size(theme.sz(12.5))
-                        .text_color(theme.mute)
-                        .child("No TOML (+++) or YAML (---) frontmatter block at the top of this document."),
-                )
-                .child(
-                    fl_button(
-                        "btn-add-hugo-fm",
-                        "Add Hugo Frontmatter",
-                        None,
-                        ButtonVariant::Signal,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.insert_default_frontmatter(cx);
-                    })),
-                );
-        }
-
-        div()
-            .w(theme.sp(288.0))
-            .h_full()
-            .min_h_0()
-            .overflow_hidden()
-            .flex_shrink_0()
-            .bg(theme.surf)
-            .border_l_1()
-            .border_color(theme.line)
-            .flex()
-            .flex_col()
-            .child(fl_yscroll_overlay(&self.frontmatter_scroll, theme, "fm-sb", body).flex_1())
-            .into_any_element()
     }
 
     /// The strip under the find bar that explains a disk conflict or a
@@ -5457,8 +5215,11 @@ impl Render for EditApp {
             main_row = main_row.child(self.render_sidebar(&theme, cx));
         }
         main_row = main_row.child(editor_pane);
-        if self.frontmatter_pane_open && !self.focus_mode {
-            main_row = main_row.child(self.render_frontmatter_pane(&theme, cx));
+        if self.frontmatter_pane_open
+            && !self.focus_mode
+            && let Some(site) = self.active_hugo_site()
+        {
+            main_row = main_row.child(self.render_hugo_pane(&site, &theme, cx));
         }
 
         let ime_entity = cx.entity();

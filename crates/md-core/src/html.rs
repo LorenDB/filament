@@ -90,11 +90,22 @@ pub fn email_html(markdown: &str) -> String {
 /// sets no fonts or colors beyond the inline styles: those are up to the
 /// stylesheet it is shown with.
 pub fn document_html(markdown: &str, title: &str) -> String {
+    document_html_with(markdown, title, true)
+}
+
+/// [`document_html`], with `frontmatter` saying whether a leading `+++` or
+/// `---` block is frontmatter (left out) or ordinary Markdown, as the editor
+/// analyzed the document.
+pub fn document_html_with(markdown: &str, title: &str, frontmatter: bool) -> String {
     let mut out = String::with_capacity(markdown.len() * 2 + 256);
     out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>");
     escape_text(title, &mut out);
     out.push_str("</title></head><body>\n");
-    render_blocks(markdown, 0, Ctx::document(), &mut out);
+    let ctx = Ctx {
+        frontmatter,
+        ..Ctx::document()
+    };
+    render_blocks(markdown, 0, ctx, &mut out);
     out.push_str("</body></html>\n");
     out
 }
@@ -104,6 +115,8 @@ pub fn document_html(markdown: &str, title: &str) -> String {
 struct Ctx<'a> {
     /// A document ([`document_html`]) rather than an email.
     document: bool,
+    /// A document's leading frontmatter block is recognized (and left out).
+    frontmatter: bool,
     /// The document's link reference definitions, once known.
     defs: Option<&'a HashMap<String, LinkDefinition>>,
 }
@@ -112,6 +125,7 @@ impl Ctx<'_> {
     fn email() -> Self {
         Self {
             document: false,
+            frontmatter: false,
             defs: None,
         }
     }
@@ -119,6 +133,7 @@ impl Ctx<'_> {
     fn document() -> Self {
         Self {
             document: true,
+            frontmatter: true,
             defs: None,
         }
     }
@@ -126,7 +141,7 @@ impl Ctx<'_> {
 
 /// Renders `text` as a sequence of blocks. `depth` counts enclosing blockquotes.
 fn render_blocks(text: &str, depth: usize, ctx: Ctx, out: &mut String) {
-    let frontmatter = ctx.document && depth == 0;
+    let frontmatter = ctx.document && ctx.frontmatter && depth == 0;
     let doc = analyze_document_with(text, AnalyzeOptions { frontmatter });
     // The definitions are the whole document's: a quote's text is rendered
     // on its own, but its references point through them.
@@ -1712,6 +1727,16 @@ mod tests {
         let email = email_html(markdown);
         assert!(email.contains("<hr"));
         assert!(!email.contains("<img"));
+    }
+
+    #[test]
+    fn documents_without_frontmatter_show_the_leading_block_as_text() {
+        let markdown = "---\ntitle: Notes\n---\nBody\n";
+        let html = document_html_with(markdown, "Notes", false);
+        assert!(html.contains("<hr"));
+        assert!(html.contains("title: Notes"));
+        assert!(html.contains("Body"));
+        assert!(!document_html_with(markdown, "Notes", true).contains("title: Notes"));
     }
 
     #[test]

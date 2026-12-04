@@ -19,9 +19,9 @@ use filament_ui::{
     fl_status_square,
 };
 use gpui::{AnyElement, Context, Task, div, point, prelude::*, px};
+use md_core::EditorConfig;
 use md_core::recovery::{Recovered, RecoveryStore, Snapshot, find_orphans, new_key, recovery_dir};
 use md_core::session::{Session, SessionDocument, SessionFolder, clamp_offset};
-use md_core::{EditorConfig, detect_hugo_site};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -316,7 +316,9 @@ impl EditApp {
             self.open_path(path, cx);
         } else if self.find_doc_by_path(&path).is_none() {
             let id = self.alloc_doc_id();
-            self.add_doc(Document::not_created(id, path), cx);
+            let mut doc = Document::not_created(id, path);
+            doc.detect_hugo_site();
+            self.add_doc(doc, cx);
         }
     }
 
@@ -338,16 +340,17 @@ impl EditApp {
             if !dir.is_dir() || self.roots.iter().any(|r| r.path == dir) {
                 continue;
             }
-            if detect_hugo_site(&dir).is_some() {
+            let mut root = FolderRoot::new(dir.clone(), true);
+            if root.hugo_site.is_some() {
                 self.frontmatter_pane_open = true;
             }
-            let mut root = FolderRoot::new(dir.clone(), true);
             root.expanded = folder.expanded;
             self.roots.push(root);
             self.scan_root(&dir, cx);
         }
         self.expanded_dirs
             .extend(session.expanded_dirs.iter().map(|p| normalize_path(p)));
+        self.sync_hugo_site(cx);
     }
 
     /// Reopens the session's documents in place of the empty Untitled one,
@@ -390,7 +393,7 @@ impl EditApp {
                             Ok(text) => {
                                 let id = self.alloc_doc_id();
                                 let mut doc = Document::from_disk(id, path.clone(), text);
-                                doc.hugo_site = detect_hugo_site(&path);
+                                doc.detect_hugo_site();
                                 doc
                             }
                             Err(_) => {
@@ -449,8 +452,8 @@ impl EditApp {
             rec.entry.not_created,
             disk,
         );
-        if let Some(path) = &doc.path {
-            doc.hugo_site = detect_hugo_site(path);
+        if doc.path.is_some() {
+            doc.detect_hugo_site();
         }
         if doc.needs_save() {
             doc.recovered_at = Some(snapshot_time_label(rec.entry.saved_at));

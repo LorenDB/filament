@@ -31,8 +31,11 @@ pub use frontmatter::{
     FrontmatterBlock, FrontmatterField, FrontmatterFormat, FrontmatterValue,
     default_hugo_frontmatter, parse_frontmatter, serialize_frontmatter,
 };
-pub use html::{document_html, email_html};
-pub use hugo::{HugoSite, detect_hugo_site};
+pub use html::{document_html, document_html_with, email_html};
+pub use hugo::{
+    HugoContentItem, HugoSite, HugoSiteInfo, content_relative_path, create_hugo_content_fallback,
+    detect_hugo_site, parse_hugo_server_url, scan_hugo_site, slugify,
+};
 pub use links::{
     Link, LinkDefinition, LinkTarget, anchor_offset, classify_target, file_uri, link_at,
     link_definitions, link_fragment, normalize_label,

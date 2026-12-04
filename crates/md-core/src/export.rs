@@ -8,7 +8,7 @@
 //! links, and a
 //! Content-Security-Policy forbids scripts, frames and remote loads besides.
 
-use crate::html::{document_html, escape_attr};
+use crate::html::{document_html_with, escape_attr};
 use crate::images::relative_link;
 use crate::links::{LinkTarget, classify_target};
 use base64::Engine;
@@ -58,17 +58,22 @@ img { max-width: 100%; height: auto; }
 
 /// `markdown` as a standalone HTML page titled `title`, to be written into
 /// `out_dir`. Relative image paths resolve against `doc_dir`, the document's
-/// folder (none for an unsaved document).
+/// folder (none for an unsaved document). `frontmatter`: a leading `+++` or
+/// `---` block is frontmatter, left out of the page.
 pub fn export_html(
     markdown: &str,
     title: &str,
+    frontmatter: bool,
     doc_dir: Option<&Path>,
     out_dir: &Path,
     images: ExportImages,
     max_embed_bytes: u64,
 ) -> ExportedHtml {
-    let page =
-        document_html(markdown, title).replacen("</head>", &format!("{EXPORT_HEAD}</head>"), 1);
+    let page = document_html_with(markdown, title, frontmatter).replacen(
+        "</head>",
+        &format!("{EXPORT_HEAD}</head>"),
+        1,
+    );
     let mut images = ImageExport {
         doc_dir,
         out_dir,
@@ -276,6 +281,7 @@ mod tests {
         let out = export_html(
             md,
             "Notes",
+            true,
             Some(&doc_dir),
             &tmp.0.join("out"),
             ExportImages::Embed,
@@ -312,6 +318,7 @@ mod tests {
         let out = export_html(
             "![a](img/a%20b.png)",
             "x",
+            true,
             Some(&doc_dir),
             &tmp.0.join("site/pages"),
             ExportImages::Link,
@@ -328,6 +335,7 @@ mod tests {
         let out = export_html(
             "![big](big.png) ![gone](gone.png) ![gone](gone.png)",
             "x",
+            true,
             Some(&tmp.0),
             &tmp.0,
             ExportImages::Embed,
@@ -348,6 +356,7 @@ mod tests {
         let out = export_html(
             "![a](img/a.png)",
             "Untitled",
+            true,
             None,
             Path::new("/tmp"),
             ExportImages::Embed,
@@ -370,6 +379,7 @@ mod tests {
         let out = export_html(
             md,
             "</title><script>alert(1)</script>",
+            true,
             Some(&tmp.0),
             &tmp.0,
             ExportImages::Embed,
@@ -398,6 +408,7 @@ mod tests {
         let out = export_html(
             md,
             "T",
+            true,
             Some(&tmp.0),
             &tmp.0,
             ExportImages::Embed,
