@@ -199,6 +199,10 @@ pub struct AppConfig {
     /// A desktop notification for new Inbox mail while the window isn't focused.
     #[serde(default = "default_true")]
     pub notify_new_mail: bool,
+    /// What a notification shows: `full` (sender, subject and the first line),
+    /// `sender` (sender and subject) or `hidden` (just that there is new mail).
+    #[serde(default = "default_notification_text")]
+    pub notification_text: String,
     /// Show the Inbox's unread count on the app's launcher icon (taskbar or dock).
     #[serde(default = "default_true")]
     pub badge_unread: bool,
@@ -255,6 +259,10 @@ fn default_motion() -> String {
     "system".to_string()
 }
 
+fn default_notification_text() -> String {
+    "full".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -291,6 +299,7 @@ impl Default for AppConfig {
             single_key_shortcuts: true,
             shortcuts: BTreeMap::new(),
             notify_new_mail: true,
+            notification_text: default_notification_text(),
             badge_unread: true,
             close_to_tray: false,
             start_in_tray: false,
@@ -591,6 +600,22 @@ mod tests {
         assert_eq!(AppConfig::default().motion, "system");
         let reduced: AppConfig = toml::from_str("motion = \"reduced\"\n").unwrap();
         assert_eq!(reduced.motion, "reduced");
+    }
+
+    #[test]
+    fn notification_text_defaults_to_everything_and_round_trips() {
+        let old: AppConfig = toml::from_str("notify_new_mail = true\n").unwrap();
+        assert_eq!(old.notification_text, "full");
+        assert_eq!(AppConfig::default().notification_text, "full");
+        let dir = std::env::temp_dir().join(format!("filamentmail-notif-text-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let cfg = AppConfig {
+            notification_text: "hidden".to_string(),
+            ..AppConfig::default()
+        };
+        cfg.save_to(&path).unwrap();
+        assert_eq!(AppConfig::load_from(&path).unwrap().notification_text, "hidden");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

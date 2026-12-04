@@ -1408,7 +1408,7 @@ impl MailApp {
                                 .border_t_1()
                                 .border_color(theme.line)
                                 .text_color(theme.mute)
-                                .text_size(px(12.0))
+                                .text_size(theme.text(filament_ui::TextStep::Value))
                                 .child("Sample inbox · tap + Add to connect a real account"),
                         )
                     }),
@@ -1512,7 +1512,7 @@ impl MailApp {
                 .child(
                     div()
                         .text_color(accent)
-                        .text_size(px(12.0))
+                        .text_size(theme.text(filament_ui::TextStep::Value))
                         .font_weight(if ready {
                             FontWeight::SEMIBOLD
                         } else {

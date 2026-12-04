@@ -89,7 +89,15 @@ impl MailApp {
                 let (ink, sel) = (theme.ink, theme.selection_bg);
                 view.text = text;
                 view.state = SourceState::Loaded(cx.new(|_| {
-                    SelectableText::new(shown, ink, sel, theme.sf(12.0), theme.sf(17.0), false, true)
+                    SelectableText::new(
+                        shown,
+                        ink,
+                        sel,
+                        theme.text(filament_ui::TextStep::Value).into(),
+                        theme.text_leading(filament_ui::TextStep::Value).into(),
+                        false,
+                        true,
+                    )
                 }));
             }
             Err(err) => view.state = SourceState::Failed(err),

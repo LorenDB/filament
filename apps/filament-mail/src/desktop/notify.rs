@@ -10,7 +10,7 @@
 //! them through channels and the shared [`Book`].
 
 use super::{APP_ID, DesktopEvent, NoticeAction};
-use crate::new_mail::{NewMail, notification_text};
+use crate::new_mail::{NewMail, NotificationText, notification_text};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -288,7 +288,7 @@ impl Throttle {
 }
 
 enum Command {
-    Show(Vec<NewMail>),
+    Show(Vec<NewMail>, NotificationText),
     Withdraw(Vec<String>),
 }
 
@@ -365,11 +365,11 @@ impl Notifier {
                                 let _ = proxy.close_notification(id);
                             }
                         }
-                        Command::Show(arrivals) => {
+                        Command::Show(arrivals, text) => {
                             let Some(plan) = lock(&shared).plan(&arrivals) else {
                                 continue;
                             };
-                            let Some((mut summary, mut body)) = notification_text(&plan.mail)
+                            let Some((mut summary, mut body)) = notification_text(&plan.mail, text)
                             else {
                                 continue;
                             };
@@ -410,8 +410,8 @@ impl Notifier {
     }
 
     /// Announces newly arrived mail (newest first).
-    pub fn show(&self, mail: Vec<NewMail>) {
-        let _ = self.tx.send(Command::Show(mail));
+    pub fn show(&self, mail: Vec<NewMail>, text: NotificationText) {
+        let _ = self.tx.send(Command::Show(mail, text));
     }
 
     /// Whether any notification is on show.
@@ -788,7 +788,7 @@ mod tests {
         let mut one = mail(1);
         one.from = "A & B".into();
         one.snippet = "First <line>".into();
-        notifier.show(vec![one]);
+        notifier.show(vec![one], NotificationText::Full);
         wait_for("the first notification", || {
             (!lines(&log).is_empty()).then_some(())
         });
@@ -811,8 +811,8 @@ mod tests {
         assert!(first.contains("urgency=1"), "{first}");
 
         // A summary, then another one that replaces it.
-        notifier.show(vec![mail(4), mail(3)]);
-        notifier.show(vec![mail(6), mail(5)]);
+        notifier.show(vec![mail(4), mail(3)], NotificationText::Full);
+        notifier.show(vec![mail(6), mail(5)], NotificationText::Full);
         wait_for("both summaries", || (notifies(&log) == 3).then_some(()));
         let all = lines(&log);
         assert!(
@@ -857,7 +857,7 @@ mod tests {
         assert!(notifier.live().is_empty());
 
         // A click on a single message's notification opens it; an unknown id does nothing.
-        notifier.show(vec![mail(8)]);
+        notifier.show(vec![mail(8)], NotificationText::Full);
         wait_for("the next notification", || {
             (notifies(&log) == 4).then_some(())
         });
@@ -870,7 +870,7 @@ mod tests {
         assert!(events.try_recv().is_err());
 
         // The service closing a notification (the user dismissed it) forgets it.
-        notifier.show(vec![mail(9)]);
+        notifier.show(vec![mail(9)], NotificationText::Full);
         wait_for("another notification", || {
             (notifies(&log) == 5).then_some(())
         });
@@ -887,7 +887,7 @@ mod tests {
         let (_server, log) = serve(&bus, &["body"]);
         let (events_tx, _events) = flume::unbounded();
         let notifier = Notifier::start(bus.connect(None), events_tx);
-        notifier.show(vec![mail(1)]);
+        notifier.show(vec![mail(1)], NotificationText::Full);
         wait_for("the notification", || {
             (!lines(&log).is_empty()).then_some(())
         });

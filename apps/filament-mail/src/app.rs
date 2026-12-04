@@ -20,6 +20,7 @@ mod mobile;
 mod motion;
 mod moving;
 mod notices;
+mod notification_text;
 mod offline;
 mod outbox;
 mod suggest;
@@ -1791,6 +1792,9 @@ impl MailApp {
     pub(crate) fn background_settings(&self) -> crate::desktop::BackgroundSettings {
         crate::desktop::BackgroundSettings {
             notify_new_mail: self.config.notify_new_mail,
+            notification_text: crate::new_mail::NotificationText::from_config_str(
+                &self.config.notification_text,
+            ),
             badge_unread: self.config.badge_unread,
             close_to_tray: self.config.close_to_tray,
             start_in_tray: self.config.start_in_tray,
@@ -7411,7 +7415,7 @@ impl MailApp {
                     .pt(px(16.0))
                     .pb(px(4.0))
                     .text_color(theme.mute)
-                    .text_size(px(12.0))
+                    .text_size(theme.text(filament_ui::TextStep::Value))
                     .font_weight(FontWeight::MEDIUM)
                     .child(heading),
             );
@@ -7434,7 +7438,7 @@ impl MailApp {
                         .flex_1()
                         .min_w_0()
                         .text_color(theme.mute)
-                        .text_size(px(12.0))
+                        .text_size(theme.text(filament_ui::TextStep::Value))
                         .child("Changes are saved under [shortcuts] in config.toml."),
                 )
                 .child(
@@ -9459,7 +9463,7 @@ impl MailApp {
                         .child(
                             div()
                                 .text_color(theme.mute)
-                                .text_size(px(12.0))
+                                .text_size(theme.text(filament_ui::TextStep::Value))
                                 .child(format!("{} attachments", visible_attachments.len())),
                         )
                         .child(
@@ -10586,8 +10590,8 @@ impl MailApp {
                         .flex_1()
                         .min_w_0()
                         .text_color(theme.mute)
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
+                        .text_size(theme.text(filament_ui::TextStep::Value))
+                        .line_height(theme.text_leading(filament_ui::TextStep::Value))
                         .child(note.clone()),
                 );
             }
@@ -10878,7 +10882,7 @@ impl MailApp {
                 .child(
                     div()
                         .text_color(theme.mute)
-                        .text_size(px(12.0))
+                        .text_size(theme.text(filament_ui::TextStep::Value))
                         .child(summary),
                 )
                 .when(total_bytes > ATTACHMENT_WARN_BYTES, |row| {
@@ -11201,7 +11205,7 @@ impl MailApp {
                                     .child(
                                         div()
                                             .text_color(theme.mute)
-                                            .text_size(px(12.0))
+                                            .text_size(theme.text(filament_ui::TextStep::Value))
                                             .child(format!(
                                                 "{}:{} · {} ({})",
                                                 acc.imap_host,
@@ -11213,7 +11217,7 @@ impl MailApp {
                                     .child(
                                         div()
                                             .text_color(theme.mute)
-                                            .text_size(px(12.0))
+                                            .text_size(theme.text(filament_ui::TextStep::Value))
                                             .child(name_line),
                                     ),
                             )
@@ -11796,6 +11800,11 @@ impl MailApp {
                             .into_any_element(),
                     ));
                     background.push(setting_row(
+                        "Notification text",
+                        "What a notification shows. Hide it when your screen is shared or visible while locked.",
+                        self.render_notification_text_setting(theme, cx),
+                    ));
+                    background.push(setting_row(
                         "Unread count on the app icon",
                         "Show the number of unread Inbox conversations on the icon in your taskbar or dock, where it supports counts.",
                         toggle("set-badge-unread", self.config.badge_unread)
@@ -11916,13 +11925,15 @@ impl MailApp {
                             .child(
                                 div()
                                     .text_color(theme.mute)
-                                    .text_size(px(12.0))
+                                    .text_size(theme.text(filament_ui::TextStep::Value))
+                                    .font_family(filament_ui::FONT_MONO)
                                     .child(format!("Config: {cfg_path_str}")),
                             )
                             .child(
                                 div()
                                     .text_color(theme.mute)
-                                    .text_size(px(12.0))
+                                    .text_size(theme.text(filament_ui::TextStep::Value))
+                                    .font_family(filament_ui::FONT_MONO)
                                     .child(format!("Database: {db_path_str}")),
                             ),
                     )
@@ -12188,7 +12199,7 @@ fn render_list_footer(
         .items_center()
         .justify_center()
         .gap(px(8.0))
-        .text_size(px(12.0))
+        .text_size(theme.text(filament_ui::TextStep::Value))
         .text_color(theme.mute);
     let retry = |row: gpui::Stateful<gpui::Div>, cx: &mut Context<MailApp>| {
         row.cursor_pointer()

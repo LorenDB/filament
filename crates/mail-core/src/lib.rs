@@ -1,4 +1,5 @@
 pub mod account_problem;
+pub mod append_retry;
 pub mod autoconfig;
 pub mod compose_checks;
 pub mod config;

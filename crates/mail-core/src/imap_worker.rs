@@ -19,11 +19,13 @@
 //! allows it: the wait for the next signal in `run_worker` (`recv_timeout` while
 //! connected) is where a future version would IDLE on the open connection.
 
+use crate::append_retry::{self, AppendTries, SentCopy};
 use crate::config::AccountConfig;
 use crate::imap_smtp::{self, ServerCaps};
 use crate::model::FolderRole;
 use crate::pending_ops::PendingOp;
 use crate::storage::MailDb;
+use anyhow::Context;
 use imap::{Connection, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -709,6 +711,8 @@ pub struct ImapBackend {
     caps: ServerCaps,
     db: Option<MailDb>,
     role_cache: HashMap<FolderRole, Option<String>>,
+    /// The messages this worker has tried to APPEND, to spot a retry.
+    append_tries: AppendTries,
 }
 
 impl ImapBackend {
@@ -735,6 +739,7 @@ impl ImapBackend {
             caps: ServerCaps::default(),
             db: None,
             role_cache: HashMap::new(),
+            append_tries: AppendTries::default(),
         }
     }
 
@@ -946,8 +951,25 @@ impl WorkerBackend for ImapBackend {
                 let Some(sent) = self.resolve_role(FolderRole::Sent)? else {
                     anyhow::bail!("no Sent folder found on the server");
                 };
+                // An APPEND whose reply was lost may have been stored: before a
+                // retry, look for the message rather than filing it twice.
+                let message_id = imap_smtp::raw_message_id(raw);
+                let retry = message_id
+                    .as_deref()
+                    .is_some_and(|id| self.append_tries.note(&format!("sent:{id}")));
                 let session = self.session.as_mut().expect("connected");
-                let appended = imap_smtp::append_message(session, &sent, raw, true)?;
+                let mut validity = None;
+                let action = append_retry::sent_copy_action(retry, || {
+                    let id = message_id.as_deref().context("no Message-ID to look for")?;
+                    let (found_validity, uids) =
+                        imap_smtp::uids_with_message_id(session, &sent, id)?;
+                    validity = found_validity;
+                    Ok(uids)
+                });
+                let appended = match action {
+                    SentCopy::Append => imap_smtp::append_message(session, &sent, raw, true)?,
+                    SentCopy::AlreadyThere(uid) => validity.map(|validity| (validity, uid)),
+                };
                 let mut cache_changed = false;
                 if let (Some((validity, uid)), Some(local_id)) = (appended, local_row_id) {
                     let db = self.db()?;
@@ -968,6 +990,24 @@ impl WorkerBackend for ImapBackend {
                 let pending = self.db()?.pending_draft_raw(&cfg, message_id)?;
                 let mut cache_changed = false;
                 let mut stale: Vec<(String, u32)> = replaces.clone();
+                if let (Some((row_id, _)), Some(drafts)) = (&pending, &drafts) {
+                    // A retried upload may have left a copy the cache doesn't
+                    // know about: delete it, then upload the draft afresh.
+                    if self.append_tries.note(&format!("draft:{message_id}:{row_id}")) {
+                        let cached = self.db()?.local_uids(&account_id, drafts)?;
+                        let replaced: Vec<u32> = replaces
+                            .iter()
+                            .filter(|(m, _)| m == drafts)
+                            .map(|(_, uid)| *uid)
+                            .collect();
+                        let session = self.session.as_mut().expect("connected");
+                        let strays = append_retry::draft_strays(true, &replaced, &cached, || {
+                            imap_smtp::uids_with_message_id(session, drafts, message_id)
+                                .map(|(_, uids)| uids)
+                        });
+                        stale.extend(strays.into_iter().map(|uid| (drafts.clone(), uid)));
+                    }
+                }
                 if let Some((row_id, raw)) = pending {
                     let Some(drafts) = drafts else {
                         anyhow::bail!("no Drafts folder found on the server");

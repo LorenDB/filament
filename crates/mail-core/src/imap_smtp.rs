@@ -1624,6 +1624,34 @@ pub fn append_message(
     append_message_flagged(session, mailbox, raw, flags)
 }
 
+/// The Message-ID header of a formatted message, without angle brackets.
+pub fn raw_message_id(raw: &[u8]) -> Option<String> {
+    mail_parser::MessageParser::new()
+        .parse_headers(raw)
+        .and_then(|m| m.message_id().map(str::to_string))
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// The UIDs of the messages in `mailbox` whose Message-ID is `message_id`, and
+/// the mailbox's UIDVALIDITY (opened read-only). How a retried APPEND tells that
+/// the first try went through.
+pub fn uids_with_message_id(
+    session: &mut Session<Connection>,
+    mailbox: &str,
+    message_id: &str,
+) -> anyhow::Result<(Option<u32>, Vec<u32>)> {
+    let id = bracket_msg_id(message_id)
+        .filter(|id| !id.contains(['"', '\\']))
+        .context("the Message-ID can't be searched for")?;
+    let opened = session
+        .examine(mailbox)
+        .with_context(|| format!("opening {mailbox}"))?;
+    let found = session.uid_search(format!("HEADER Message-ID \"{id}\""))?;
+    let mut uids: Vec<u32> = found.into_iter().collect();
+    uids.sort_unstable();
+    Ok((opened.uid_validity, uids))
+}
+
 /// Like [`append_message`], with any flags (a draft gets `\Draft`).
 pub fn append_message_flagged(
     session: &mut Session<Connection>,

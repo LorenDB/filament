@@ -80,19 +80,69 @@ pub fn no_longer_new(store: &MailStore, live: &[(String, String)]) -> Vec<String
 /// Longest first line of a message shown in a notification.
 const PREVIEW_CHARS: usize = 100;
 
+/// How much of a message a notification may show, which matters on a shared
+/// screen or a lock screen. Stored in the config as `notification_text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationText {
+    /// Sender, subject and the first line of the message.
+    #[default]
+    Full,
+    /// Sender and subject.
+    Sender,
+    /// That there is new mail and how many, nothing else.
+    Hidden,
+}
+
+impl NotificationText {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Sender, Self::Hidden];
+
+    /// The config's value; anything unknown keeps today's behaviour.
+    pub fn from_config_str(value: &str) -> Self {
+        match value {
+            "sender" => Self::Sender,
+            "hidden" => Self::Hidden,
+            _ => Self::Full,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Sender => "sender",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Sender, subject and preview",
+            Self::Sender => "Sender and subject",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
 /// Summary and body of the notification for `mail` (newest first). One message
 /// shows its sender, and its subject and first line of text; several list the
-/// newest few.
+/// newest few. `text` limits what is shown; hidden, only the count is.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn notification_text(mail: &[NewMail]) -> Option<(String, String)> {
+pub fn notification_text(mail: &[NewMail], text: NotificationText) -> Option<(String, String)> {
     let subject = |m: &NewMail| {
         let s = m.subject.trim();
         if s.is_empty() { "(no subject)".to_string() } else { s.to_string() }
     };
+    if text == NotificationText::Hidden && !mail.is_empty() {
+        let body = match mail.len() {
+            1 => "1 new message".to_string(),
+            n => format!("{n} new messages"),
+        };
+        return Some(("New mail".to_string(), body));
+    }
     match mail {
         [] => None,
         [one] => {
             let line = one.snippet.lines().map(str::trim).find(|l| !l.is_empty());
+            let line = line.filter(|_| text == NotificationText::Full);
             let body = match line {
                 Some(line) if line.chars().count() > PREVIEW_CHARS => {
                     let cut: String = line.chars().take(PREVIEW_CHARS).collect();
@@ -192,28 +242,77 @@ mod tests {
             snippet: String::new(),
             sort_epoch: n,
         };
-        assert_eq!(notification_text(&[]), None);
+        assert_eq!(notification_text(&[], NotificationText::Full), None);
         assert_eq!(
-            notification_text(&[mail(1)]),
+            notification_text(&[mail(1)], NotificationText::Full),
             Some(("Sender 1".to_string(), "Hello 1".to_string()))
         );
         let mut with_line = mail(2);
         with_line.snippet = "  Are we still on for lunch?\nmore".into();
         assert_eq!(
-            notification_text(&[with_line]),
+            notification_text(&[with_line], NotificationText::Full),
             Some(("Sender 2".to_string(), "Hello 2\nAre we still on for lunch?".to_string()))
         );
         let mut long = mail(3);
         long.snippet = "x".repeat(300);
-        let (_, body) = notification_text(&[long]).unwrap();
+        let (_, body) = notification_text(&[long], NotificationText::Full).unwrap();
         assert_eq!(body.lines().nth(1).unwrap().chars().count(), PREVIEW_CHARS + 1);
         let mut no_subject = mail(4);
         no_subject.subject = "  ".into();
-        assert_eq!(notification_text(&[no_subject]).unwrap().1, "(no subject)");
-        let (summary, body) = notification_text(&(1..=5).map(mail).collect::<Vec<_>>()).unwrap();
+        assert_eq!(notification_text(&[no_subject], NotificationText::Full).unwrap().1, "(no subject)");
+        let (summary, body) = notification_text(&(1..=5).map(mail).collect::<Vec<_>>(), NotificationText::Full).unwrap();
         assert_eq!(summary, "5 new messages");
         assert_eq!(body.lines().count(), 4);
         assert!(body.ends_with("and 2 more"));
+    }
+
+    #[test]
+    fn notification_text_shows_only_as_much_as_asked() {
+        let mail = |n: i64| NewMail {
+            thread_id: format!("t{n}"),
+            message_id: format!("m{n}"),
+            from: format!("Sender {n}"),
+            subject: format!("Secret {n}"),
+            snippet: "the password is hunter2".into(),
+            sort_epoch: n,
+        };
+        let one = [mail(1)];
+        let many: Vec<NewMail> = (1..=5).map(mail).collect();
+        let text = |mail: &[NewMail], mode| notification_text(mail, mode).unwrap();
+
+        assert_eq!(
+            text(&one, NotificationText::Full),
+            ("Sender 1".to_string(), "Secret 1\nthe password is hunter2".to_string())
+        );
+        assert_eq!(
+            text(&one, NotificationText::Sender),
+            ("Sender 1".to_string(), "Secret 1".to_string())
+        );
+        assert_eq!(
+            text(&one, NotificationText::Hidden),
+            ("New mail".to_string(), "1 new message".to_string())
+        );
+
+        // A summary never includes message text, but names senders and subjects
+        // unless hidden.
+        let (summary, body) = text(&many, NotificationText::Full);
+        assert_eq!(summary, "5 new messages");
+        assert!(body.contains("Sender 1: Secret 1") && !body.contains("hunter2"));
+        assert_eq!(text(&many, NotificationText::Sender), (summary, body));
+        assert_eq!(
+            text(&many, NotificationText::Hidden),
+            ("New mail".to_string(), "5 new messages".to_string())
+        );
+        assert_eq!(notification_text(&[], NotificationText::Hidden), None);
+    }
+
+    #[test]
+    fn the_config_value_picks_the_mode_and_unknown_keeps_everything() {
+        for mode in NotificationText::ALL {
+            assert_eq!(NotificationText::from_config_str(mode.as_config_str()), mode);
+        }
+        assert_eq!(NotificationText::from_config_str(""), NotificationText::Full);
+        assert_eq!(NotificationText::from_config_str("future"), NotificationText::Full);
     }
 
     #[test]

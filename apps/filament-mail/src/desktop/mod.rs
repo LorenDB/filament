@@ -22,7 +22,7 @@ mod notify;
 mod tray;
 
 use crate::app::MailApp;
-use crate::new_mail::NewMail;
+use crate::new_mail::{NewMail, NotificationText};
 use crate::shell::AppShell;
 use gpui::{App, Entity, Global, WindowHandle};
 
@@ -68,6 +68,7 @@ pub enum DesktopEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BackgroundSettings {
     pub notify_new_mail: bool,
+    pub notification_text: NotificationText,
     /// The Inbox's unread count on the launcher icon.
     pub badge_unread: bool,
     pub close_to_tray: bool,
@@ -354,7 +355,7 @@ pub fn notify_new_mail(cx: &App, mail: &[NewMail], window_focused: bool) {
     }
     #[cfg(target_os = "linux")]
     if let Some(notifier) = &desktop.notifier {
-        notifier.show(mail.to_vec());
+        notifier.show(mail.to_vec(), desktop.settings.notification_text);
     }
 }
 
