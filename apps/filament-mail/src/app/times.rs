@@ -67,6 +67,30 @@ impl TimeCtx {
         }
     }
 
+    pub(super) fn now(&self) -> &Zoned {
+        &self.now
+    }
+
+    /// "25 Nov" rather than "Nov 25".
+    pub(super) fn day_first(&self) -> bool {
+        self.style.day_first
+    }
+
+    /// The time of day of `at`: "14:05" or "2:05 PM".
+    pub(super) fn clock(&self, at: &Zoned) -> String {
+        when::clock(at, self.style.twelve_hour)
+    }
+
+    /// When a scheduled message goes or a snoozed conversation comes back: "Tue 08:00".
+    pub(super) fn later(&self, epoch: i64) -> String {
+        mail_core::later::short_label(epoch, &self.now, self.style)
+    }
+
+    /// The same after a word in a sentence: "until tomorrow 08:00".
+    pub(super) fn later_phrase(&self, epoch: i64) -> String {
+        mail_core::later::phrase_label(epoch, &self.now, self.style)
+    }
+
     /// The unabbreviated date, for the expanded header and the tooltip. Empty for
     /// a message without a real date.
     pub(super) fn full(&self, msg: &Message) -> String {

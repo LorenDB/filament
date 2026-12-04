@@ -43,6 +43,7 @@ impl MailApp {
                     || self.store.mailboxes.iter().any(|m| {
                         m.role == Some(role) && scoped.is_none_or(|a| a == m.account_id)
                     })
+                    || self.local_role_has_items(role)
                     || self.store.threads.iter().any(|t| {
                         scoped.is_none_or(|a| a == t.account_id) && t.in_folder(role)
                     })

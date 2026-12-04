@@ -41,6 +41,11 @@ pub(super) struct SyncStatus {
 }
 
 impl Connectivity {
+    /// The system says there is no network.
+    pub(super) fn network_down(&self) -> bool {
+        self.network_down
+    }
+
     /// What to say about changes that haven't reached the server: nothing while
     /// the workers get through. `label` names an account the line speaks for, or
     /// says `None` to leave one out (removed, so its queue went with it, or
@@ -235,6 +240,9 @@ impl MailApp {
     /// queued at once, and syncs (every folder when `full`, else each INBOX).
     pub(super) fn reconnect(&mut self, full: bool, cx: &mut Context<Self>) {
         cx.notify();
+        // Waking may have passed a scheduled time; mail waiting out a backoff goes now.
+        self.review_snoozes(cx);
+        self.outbox_reconnected(cx);
         if self.demo_mode || self.config.accounts.is_empty() {
             return;
         }

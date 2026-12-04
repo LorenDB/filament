@@ -58,6 +58,10 @@ pub(super) enum ContextTarget {
         link: Option<String>,
         selection: Option<String>,
     },
+    /// The composer's Send later menu (`app/later.rs`).
+    SendLater,
+    /// The Snooze menu for these conversations.
+    Snooze(Vec<String>),
 }
 
 /// Printing and Save as PDF are offered where the print service is (the
@@ -137,6 +141,14 @@ pub(super) enum ContextAction {
     SpellReplace(usize),
     /// Add the misspelled word to the personal dictionary.
     SpellAddWord,
+    /// Send later or snooze until this ready-made time.
+    Later(mail_core::later::LaterChoice),
+    /// Send later or snooze: "Pick date & time…".
+    PickLater,
+    Unsnooze,
+    /// Open the Snooze menu (or Send later's) in this menu's place.
+    SnoozeMenu,
+    SendLaterMenu,
 }
 
 pub(super) struct ContextMenuState {
@@ -503,7 +515,10 @@ impl MailApp {
             // folder is chosen).
             let ends_selection = self.selection_mode_on()
                 && action != ContextAction::MoveTo
+                && action != ContextAction::SnoozeMenu
                 && matches!(&menu.target, ContextTarget::Thread(id) if self.multi_selected.contains(id));
+            // A submenu (Snooze…) opens where this menu was.
+            self.later.menu_at = menu.position;
             self.run_context_action(action, menu.target, cx);
             if ends_selection {
                 self.end_selection(cx);
@@ -643,6 +658,10 @@ impl MailApp {
         if right_edge {
             anchored_menu = anchored_menu.anchor(Corner::TopRight);
         }
+        // Send later's button is at the composer's foot: its menu opens upwards.
+        if *menu.target() == ContextTarget::SendLater {
+            anchored_menu = anchored_menu.anchor(Corner::BottomRight);
+        }
 
         // A full-window layer under the menu swallows the click that dismisses it, so
         // closing a menu never also clicks whatever was underneath.
@@ -698,6 +717,9 @@ impl MailApp {
                     m.item("Mark unread", None, A::MarkUnread);
                     m.item("Flag / unflag", None, A::ToggleFlag);
                     m.item("Move to…", self.hint(Cmd::MoveTo), A::MoveTo);
+                    if self.can_snooze(&self.multi_selected) {
+                        m.item("Snooze…", self.hint(Cmd::Snooze), A::SnoozeMenu);
+                    }
                     m.item(self.report_spam_label(), self.hint(Cmd::ReportSpam), A::ReportSpam);
                     m.separator();
                     let trash = self.folder_selection == FolderSelection::Role(FolderRole::Trash);
@@ -721,6 +743,17 @@ impl MailApp {
                     thread.folder != FolderRole::Archive,
                 );
                 m.item("Move to…", self.hint(Cmd::MoveTo), A::MoveTo);
+                if self.can_snooze(std::slice::from_ref(id)) {
+                    let snoozed = self.store.snoozed.contains_key(id);
+                    m.item(
+                        if snoozed { "Change snooze…" } else { "Snooze…" },
+                        self.hint(Cmd::Snooze),
+                        A::SnoozeMenu,
+                    );
+                    if snoozed {
+                        m.item("Unsnooze", None, A::Unsnooze);
+                    }
+                }
                 m.item(self.report_spam_label(), self.hint(Cmd::ReportSpam), A::ReportSpam);
                 m.item(
                     if thread.flagged { "Unflag" } else { "Flag" },
@@ -857,6 +890,10 @@ impl MailApp {
                 if self.mobile_layout && latest {
                     // A phone's reader has no room for these: its header scrolls away.
                     m.item("Move to\u{2026}", None, A::MoveTo);
+                    let open: Vec<String> = self.selected_thread_id.clone().into_iter().collect();
+                    if self.can_snooze(&open) {
+                        m.item("Snooze\u{2026}", None, A::SnoozeMenu);
+                    }
                     m.item(
                         "Find in conversation",
                         self.hint(Cmd::FindInMessage),
@@ -931,9 +968,29 @@ impl MailApp {
                     m.item(label, now, A::ComposeFrom(idx));
                 }
             }
+            ContextTarget::SendLater | ContextTarget::Snooze(_) => {
+                let snooze = matches!(target, ContextTarget::Snooze(_));
+                for (label, when, choice) in self.later_choices(snooze) {
+                    if self.mobile_layout {
+                        // A phone's sheet has no hint column: the time joins the label.
+                        m.item(format!("{label} · {when}"), None, A::Later(choice));
+                    } else {
+                        m.item(label, Some(when.into()), A::Later(choice));
+                    }
+                }
+                m.separator();
+                m.item("Pick date & time\u{2026}", None, A::PickLater);
+                if let ContextTarget::Snooze(ids) = target
+                    && ids.iter().any(|id| self.store.snoozed.contains_key(id))
+                {
+                    m.separator();
+                    m.item("Unsnooze", None, A::Unsnooze);
+                }
+            }
             ContextTarget::ComposeMenu => {
                 m.item("Attach files\u{2026}", None, A::AttachToCompose);
                 m.item("Save draft", None, A::SaveComposeDraft);
+                m.item("Send later\u{2026}", None, A::SendLaterMenu);
                 let choices = self.sender_choices();
                 if choices.len() > 1 {
                     m.separator();
@@ -1458,6 +1515,9 @@ impl MailApp {
             A::ComposeFrom(idx) => self.choose_compose_from(idx, cx),
             A::SpellReplace(idx) => self.replace_misspelling(idx, cx),
             A::SpellAddWord => self.add_misspelling_to_dictionary(cx),
+            A::Later(_) | A::PickLater | A::Unsnooze | A::SnoozeMenu | A::SendLaterMenu => {
+                self.run_later_action(action, target, cx)
+            }
         }
         cx.notify();
     }

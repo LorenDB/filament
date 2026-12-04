@@ -2106,28 +2106,79 @@ pub fn send_smtp(
     let message_id = generate_message_id(from_email);
     let email = build_outgoing_message(cfg, draft, &message_id)?;
     let envelope = smtp_envelope(cfg, &email)?;
-
-    let creds = Credentials::new(username_for_account(cfg).to_string(), secret.to_string());
-    let transport_builder = if cfg.smtp_port == 465 {
-        SmtpTransport::relay(&cfg.smtp_host)?.port(cfg.smtp_port)
-    } else {
-        SmtpTransport::starttls_relay(&cfg.smtp_host)?.port(cfg.smtp_port)
-    };
-
-    let mut mailer = transport_builder
-        .credentials(creds)
-        .timeout(Some(SMTP_TIMEOUT));
-    if let Some(mechanisms) = smtp_auth_mechanisms(cfg) {
-        mailer = mailer.authentication(mechanisms);
-    }
-    let mailer = mailer.build();
-    mailer
+    smtp_mailer(cfg, secret)?
         .send_raw(&envelope, &wire_copy(&email).formatted())
         .context("sending message over SMTP")?;
     Ok(SentMessage {
         message_id,
         raw: email.formatted(),
     })
+}
+
+/// The account's SMTP transport, signed in with `secret`.
+fn smtp_mailer(cfg: &AccountConfig, secret: &str) -> anyhow::Result<SmtpTransport> {
+    let creds = Credentials::new(username_for_account(cfg).to_string(), secret.to_string());
+    let transport_builder = if cfg.smtp_port == 465 {
+        SmtpTransport::relay(&cfg.smtp_host)?.port(cfg.smtp_port)
+    } else {
+        SmtpTransport::starttls_relay(&cfg.smtp_host)?.port(cfg.smtp_port)
+    };
+    let mut mailer = transport_builder
+        .credentials(creds)
+        .timeout(Some(SMTP_TIMEOUT));
+    if let Some(mechanisms) = smtp_auth_mechanisms(cfg) {
+        mailer = mailer.authentication(mechanisms);
+    }
+    Ok(mailer.build())
+}
+
+/// Sends a message already built for the Outbox: `raw` (no Bcc header) to
+/// every one of `recipients`, from the account's own address.
+pub fn send_raw_smtp(
+    cfg: &AccountConfig,
+    secret: &str,
+    recipients: &[String],
+    raw: &[u8],
+) -> anyhow::Result<()> {
+    let from: lettre::Address = cfg
+        .email
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid sender address: {}", cfg.email))?;
+    let to = recipients
+        .iter()
+        .map(|r| r.parse::<lettre::Address>().with_context(|| format!("invalid recipient: {r}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let envelope = Envelope::new(Some(from), to).context("building the SMTP envelope")?;
+    smtp_mailer(cfg, secret)?
+        .send_raw(&envelope, raw)
+        .context("sending message over SMTP")?;
+    Ok(())
+}
+
+/// Whether the account's Sent folder on the server holds a message with this
+/// Message-ID (bare or bracketed): how the Outbox tells whether a send cut short
+/// by the app closing went out, for providers that file sent mail themselves.
+pub fn sent_folder_has_message_id(
+    cfg: &AccountConfig,
+    secret: &str,
+    message_id: &str,
+) -> anyhow::Result<bool> {
+    let id = bracket_msg_id(message_id)
+        .filter(|id| !id.contains(['"', '\\']))
+        .context("the Message-ID can't be searched for")?;
+    let mut session = connect_imap(cfg, secret)?;
+    let result = (|| {
+        let sent = resolve_imap_mailbox(&mut session, FolderRole::Sent)?
+            .context("the server has no Sent folder")?;
+        session
+            .examine(&sent)
+            .with_context(|| format!("opening {sent}"))?;
+        let found = session.uid_search(format!("HEADER Message-ID \"{id}\""))?;
+        Ok(!found.is_empty())
+    })();
+    let _ = session.logout();
+    result
 }
 
 

@@ -105,6 +105,17 @@ impl MailDb {
         Ok((db, version))
     }
 
+    /// A cache that lives in memory only, for the sample inbox: nothing it holds
+    /// is written anywhere.
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        let db = Self {
+            conn: Connection::open_in_memory()?,
+        };
+        db.init_schema()?;
+        db.init_sync_state_schema()?;
+        Ok(db)
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1162,6 +1173,7 @@ const MIGRATIONS: &[(i32, &str, Migration)] = &[
     (7, "changes waiting for the server", crate::pending_ops::create_table),
     (8, "search recipients and attachment names", migrate_v8_search_recipients),
     (9, "list-unsubscribe headers and unsubscribed senders", migrate_v9_unsubscribe),
+    (10, "outbox and snoozed conversations", migrate_v10_outbox_snooze),
 ];
 
 fn column_exists(tx: &Transaction<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1300,6 +1312,11 @@ fn migrate_v9_unsubscribe(tx: &Transaction<'_>) -> anyhow::Result<()> {
          );",
     )?;
     Ok(())
+}
+
+fn migrate_v10_outbox_snooze(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    crate::outbox::create_table(tx)?;
+    crate::snooze::create_table(tx)
 }
 
 fn migrate_v1_headers(tx: &Transaction<'_>) -> anyhow::Result<()> {
@@ -1618,6 +1635,7 @@ fn rekey_thread(tx: &Transaction<'_>, account_id: &str, from: &str, to: &str) ->
         "UPDATE messages_fts SET thread_id = ?1 WHERE thread_id = ?2",
         params![format!("{account_id}::{to}"), format!("{account_id}::{from}")],
     )?;
+    crate::snooze::rekey(tx, &format!("{account_id}::{from}"), &format!("{account_id}::{to}"))?;
     Ok(())
 }
 
@@ -2979,6 +2997,76 @@ PDF\r\n\
         // Reopening changes nothing.
         let db = MailDb::open(&path).unwrap();
         assert_eq!(db.pending_ops(ACC).unwrap()[0].cmd, cmd);
+    }
+
+    #[test]
+    fn migration_10_adds_the_outbox_and_snoozed_conversations() {
+        let tmp = TempDir::new("migrate-v10");
+        let path = tmp.0.join("mail.db");
+        {
+            let mut db = tmp.db();
+            db.upsert_parsed_email(&inbox(1, &[("Message-ID", "<a@x>")], 20))
+                .unwrap();
+            // Back to how version 9 left a cache.
+            db.conn
+                .execute_batch("DROP TABLE outbox; DROP TABLE snoozed; PRAGMA user_version = 9;")
+                .unwrap();
+        }
+        let err = MailDb::open_read_only(&path).err().unwrap().to_string();
+        assert!(err.contains("schema version 9"), "{err}");
+
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), latest_schema_version());
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        db.snooze(&threads[0], 5000, 100).unwrap();
+        let msg = crate::outbox::NewOutboxMessage {
+            account_id: ACC.into(),
+            message_id: "m@x".into(),
+            raw: b"Subject: x\r\n\r\nbody".to_vec(),
+            sent_copy: None,
+            envelope_from: "me@x".into(),
+            recipients: vec!["you@x".into()],
+            draft: Default::default(),
+            send_at: None,
+        };
+        db.outbox_add(&msg, 1).unwrap();
+        drop(db);
+
+        // Filament MCP and bug reports open it once the app has.
+        let ro = MailDb::open_read_only(&path).unwrap();
+        assert_eq!(ro.load_threads().unwrap().len(), 1);
+        drop(ro);
+        let db = MailDb::open(&path).unwrap();
+        assert_eq!(db.snoozes().unwrap().len(), 1);
+        assert_eq!(db.outbox_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_snooze_follows_its_conversation_when_threads_merge() {
+        let tmp = TempDir::new("snooze-rekey");
+        let mut db = tmp.db();
+        // Two conversations: {c} and {e, a reply to d, which is missing}.
+        db.upsert_parsed_email(&inbox(3, &[("Message-ID", "<c@x>")], 3))
+            .unwrap();
+        db.upsert_parsed_email(&inbox(5, &[("Message-ID", "<e@x>"), ("In-Reply-To", "<d@x>")], 5))
+            .unwrap();
+        let replies = db
+            .load_threads()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id != format!("{ACC}::mid:c@x"))
+            .unwrap();
+        db.snooze(&replies, 5000, 100).unwrap();
+        // d answers c and is e's parent: the conversations merge into c's.
+        db.upsert_parsed_email(&inbox(4, &[("Message-ID", "<d@x>"), ("In-Reply-To", "<c@x>")], 4))
+            .unwrap();
+        let threads = db.load_threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        let snoozes = db.snoozes().unwrap();
+        assert_eq!(snoozes.len(), 1);
+        assert_eq!(snoozes[0].thread_id, threads[0].id);
     }
 
     /// Rewrites the full-text index the way version 7 kept it: no recipients, and

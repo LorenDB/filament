@@ -407,7 +407,8 @@ impl MailApp {
 
     // ---- sending, with the undo window -----------------------------------------
 
-    /// Sends now, or after the undo window when one is set.
+    /// Sends now, or after the undo window when one is set. A message with a time
+    /// (Send later) goes to the Outbox at once: Edit there takes it back.
     pub(super) fn queue_send(
         &mut self,
         cfg: AccountConfig,
@@ -415,6 +416,11 @@ impl MailApp {
         origin: SendOrigin,
         cx: &mut Context<Self>,
     ) {
+        if let Some(at) = self.outbox.schedule.take() {
+            self.sends_in_flight += 1;
+            self.put_in_outbox(cfg, draft, origin, Some(at), cx);
+            return;
+        }
         let delay = if self.demo_mode { 0 } else { self.config.undo_send_seconds };
         let id = self.next_send_id;
         self.next_send_id += 1;
@@ -451,11 +457,12 @@ impl MailApp {
         }
     }
 
+    /// The undo window has passed: the message goes to the Outbox, which sends it.
     fn start_send(&mut self, send: PendingSend, cx: &mut Context<Self>) {
         self.sends_in_flight += 1;
         self.set_status(format!("Sending via {}…", send.cfg.label));
         cx.notify();
-        self.spawn_smtp_send(send.cfg, send.draft, send.origin, cx);
+        self.put_in_outbox(send.cfg, send.draft, send.origin, None, cx);
     }
 
     /// Undo while a message is held: it comes back to where it was written.
@@ -538,9 +545,10 @@ impl MailApp {
 
     // ---- quitting ----------------------------------------------------------------
 
-    /// Whether the app may quit now. Held mail is sent first (the quit follows when
-    /// it is out); an edited message or reply is saved, and when that is impossible
-    /// the person is asked.
+    /// Whether the app may quit now. Held mail goes to the Outbox first (the quit
+    /// follows once it is stored there; the next start sends it if this one could
+    /// not); an edited message or reply is saved, and when that is impossible the
+    /// person is asked.
     pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.quit_prompt {
             // Asked already, and answered by the dialog.
@@ -556,7 +564,7 @@ impl MailApp {
                 for id in held {
                     self.release_send(id, cx);
                 }
-                self.set_status("Finishing sending · quitting when it is out");
+                self.set_status("Putting mail in the Outbox · quitting when it is stored");
                 cx.notify();
                 return false;
             }

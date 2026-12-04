@@ -38,12 +38,15 @@ pub enum Icon {
     ChevronUp,
     ChevronDown,
     ChevronRight,
+    ChevronLeft,
     Folder,
     Pencil,
     /// Four corners pointing outward: open the reply in the full composer.
     Expand,
     /// Four corners pointing inward: return a reply to the reply box.
     Collapse,
+    /// An octagonal clock face: send later, snooze.
+    Clock,
 }
 
 /// Paints a Filament vector icon scaled to fit `bounds`.
@@ -389,6 +392,9 @@ pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut 
         Icon::ChevronRight => {
             paint_stroke(window, &[(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)], false);
         }
+        Icon::ChevronLeft => {
+            paint_stroke(window, &[(10.0, 3.5), (5.5, 8.0), (10.0, 12.5)], false);
+        }
         Icon::Folder => {
             // Tabbed folder outline.
             paint_stroke(
@@ -432,6 +438,24 @@ pub fn paint_icon(icon: Icon, bounds: Bounds<Pixels>, color: Hsla, window: &mut 
             paint_stroke(window, &[(10.0, 2.5), (10.0, 6.0), (13.5, 6.0)], false);
             paint_stroke(window, &[(13.5, 10.0), (10.0, 10.0), (10.0, 13.5)], false);
             paint_stroke(window, &[(6.0, 13.5), (6.0, 10.0), (2.5, 10.0)], false);
+        }
+        Icon::Clock => {
+            // Octagonal face, hands at ten past four.
+            paint_stroke(
+                window,
+                &[
+                    (5.5, 2.0),
+                    (10.5, 2.0),
+                    (14.0, 5.5),
+                    (14.0, 10.5),
+                    (10.5, 14.0),
+                    (5.5, 14.0),
+                    (2.0, 10.5),
+                    (2.0, 5.5),
+                ],
+                true,
+            );
+            paint_stroke(window, &[(8.0, 4.5), (8.0, 8.0), (10.8, 9.8)], false);
         }
     }
 }

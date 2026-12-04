@@ -384,7 +384,7 @@ impl MailApp {
     /// A drop on a folder in the rail.
     pub(super) fn drop_on_folder(&mut self, drag: &ThreadDrag, selection: FolderSelection, cx: &mut Context<Self>) {
         let target = match selection {
-            FolderSelection::Role(FolderRole::Flagged) | FolderSelection::Role(FolderRole::Drafts) => {
+            FolderSelection::Role(FolderRole::Flagged | FolderRole::Drafts | FolderRole::Snoozed) => {
                 self.set_status("Conversations can't be moved there");
                 cx.notify();
                 return;

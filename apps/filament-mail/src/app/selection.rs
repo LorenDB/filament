@@ -33,6 +33,8 @@ enum BarAction {
     SetUnread(bool),
     Flag,
     Move,
+    /// The Snooze menu, for conversations in the Inbox.
+    Snooze,
     /// The conversation menu, for the selection.
     More,
 }
@@ -417,6 +419,9 @@ impl MailApp {
         actions.push(BarAction::SetUnread(!chosen().any(|t| t.unread)));
         actions.push(BarAction::Flag);
         actions.push(BarAction::Move);
+        if self.can_snooze(&self.multi_selected) {
+            actions.push(BarAction::Snooze);
+        }
         actions.push(BarAction::More);
         actions
     }
@@ -448,6 +453,11 @@ impl MailApp {
             }
             BarAction::More => {
                 self.open_context_menu(position, ContextTarget::Thread(ids[0].clone()), cx);
+                return;
+            }
+            BarAction::Snooze => {
+                // The selection stays until a time is chosen.
+                self.open_context_menu(position, ContextTarget::Snooze(ids), cx);
                 return;
             }
         }
@@ -485,6 +495,7 @@ impl MailApp {
             ),
             BarAction::Flag => ("sel-flag", Icon::Flag, "Flag", None),
             BarAction::Move => ("sel-move", Icon::Folder, "Move to…", None),
+            BarAction::Snooze => ("sel-snooze", Icon::Clock, "Snooze…", None),
             BarAction::More => ("sel-more", Icon::More, "More", None),
         };
         let button = if action == BarAction::Delete {

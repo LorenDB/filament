@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +76,9 @@ pub enum FolderRole {
     /// Virtual view of the `\Flagged` message flag. Gmail's Starred mailbox
     /// is this same role, not a second folder.
     Flagged,
+    /// Virtual view of the conversations snoozed on this computer
+    /// (`crate::snooze`). On the server they stay in the Inbox.
+    Snoozed,
     /// Gmail's Important label and the `\Important` special-use mailbox.
     Important,
     Sent,
@@ -94,9 +97,10 @@ pub enum FolderRole {
 }
 
 impl FolderRole {
-    pub const SIDEBAR_ROLES: [Self; 10] = [
+    pub const SIDEBAR_ROLES: [Self; 11] = [
         Self::Inbox,
         Self::Flagged,
+        Self::Snoozed,
         Self::Important,
         Self::Sent,
         Self::Drafts,
@@ -111,6 +115,7 @@ impl FolderRole {
         match self {
             Self::Inbox => "Inbox",
             Self::Flagged => "Flagged",
+            Self::Snoozed => "Snoozed",
             Self::Important => "Important",
             Self::Sent => "Sent",
             Self::Drafts => "Drafts",
@@ -127,6 +132,7 @@ impl FolderRole {
         match self {
             Self::Inbox => "inbox",
             Self::Flagged => "flagged",
+            Self::Snoozed => "snoozed",
             Self::Important => "important",
             Self::Sent => "sent",
             Self::Drafts => "drafts",
@@ -173,12 +179,14 @@ impl FolderRole {
             Self::Flagged => 8,
             Self::Custom => 9,
             Self::Archive => 10,
+            Self::Snoozed => 11,
         }
     }
 
     pub fn from_db_str(s: &str) -> Self {
         match s {
             "flagged" => Self::Flagged,
+            "snoozed" => Self::Snoozed,
             "important" => Self::Important,
             "sent" => Self::Sent,
             "drafts" => Self::Drafts,
@@ -218,7 +226,7 @@ impl FolderRole {
             Self::Archive => attr("All").then_some(1),
             Self::Flagged => attr("Flagged").then_some(0),
             Self::Important => attr("Important").then_some(0),
-            Self::Inbox | Self::Outbox | Self::Notes | Self::Custom => None,
+            Self::Inbox | Self::Snoozed | Self::Outbox | Self::Notes | Self::Custom => None,
         }
     }
 
@@ -918,6 +926,12 @@ pub struct MailStore {
     pub accounts: Vec<Account>,
     pub mailboxes: Vec<MailboxInfo>,
     pub threads: Vec<Thread>,
+    /// Snoozed conversations (thread id) and when they come back (Unix seconds):
+    /// in the Snoozed view, not the Inbox.
+    pub snoozed: HashMap<String, i64>,
+    /// Conversations back from a snooze and when they came back, so they sort at
+    /// the top of the Inbox by that time.
+    pub woken: HashMap<String, i64>,
     next_id: u64,
 }
 
@@ -928,8 +942,50 @@ impl MailStore {
             accounts,
             mailboxes: Vec::new(),
             threads,
+            snoozed: HashMap::new(),
+            woken: HashMap::new(),
             next_id,
         }
+    }
+
+    /// Whether `thread` shows in the `role` view: as in [`Thread::in_folder`], except
+    /// that a snoozed conversation shows in Snoozed instead of the Inbox.
+    pub fn shows_in(&self, thread: &Thread, role: FolderRole) -> bool {
+        match role {
+            FolderRole::Inbox => {
+                !self.snoozed.contains_key(&thread.id) && thread.in_folder(FolderRole::Inbox)
+            }
+            FolderRole::Snoozed => {
+                self.snoozed.contains_key(&thread.id) && thread.in_folder(FolderRole::Inbox)
+            }
+            other => thread.in_folder(other),
+        }
+    }
+
+    /// Takes in the snoozed and woken conversations (`crate::snooze`), and sorts
+    /// a woken one by the time it came back while that is newer than its mail.
+    pub fn set_snoozes(&mut self, entries: &[crate::snooze::SnoozeEntry]) {
+        self.snoozed.clear();
+        self.woken.clear();
+        for entry in entries {
+            match entry.woke_at {
+                None => self.snoozed.insert(entry.thread_id.clone(), entry.wake_at),
+                Some(at) => self.woken.insert(entry.thread_id.clone(), at),
+            };
+        }
+        self.sort_threads();
+    }
+
+    /// Newest first, a woken conversation counting from when it came back.
+    pub fn sort_threads(&mut self) {
+        let woken = &self.woken;
+        if woken.is_empty() {
+            return;
+        }
+        self.threads.sort_by_cached_key(|t| {
+            let latest = t.messages.iter().map(|m| m.sort_epoch).max().unwrap_or(0);
+            std::cmp::Reverse(woken.get(&t.id).map_or(latest, |&at| at.max(latest)))
+        });
     }
 
     pub fn account_by_id(&self, id: &str) -> Option<&Account> {
@@ -1027,7 +1083,7 @@ impl MailStore {
                     return false;
                 }
 
-                if !thread.in_folder(folder) {
+                if !self.shows_in(thread, folder) {
                     return false;
                 }
 
@@ -1082,7 +1138,7 @@ impl MailStore {
                 {
                     return false;
                 }
-                thread.unread && thread.in_folder(folder)
+                thread.unread && self.shows_in(thread, folder)
             })
             .count()
     }
@@ -1090,7 +1146,9 @@ impl MailStore {
     pub fn account_unread_count(&self, account_id: &str) -> usize {
         self.threads
             .iter()
-            .filter(|t| t.account_id == account_id && t.unread && t.in_folder(FolderRole::Inbox))
+            .filter(|t| {
+                t.account_id == account_id && t.unread && self.shows_in(t, FolderRole::Inbox)
+            })
             .count()
     }
 

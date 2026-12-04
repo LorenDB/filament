@@ -987,9 +987,7 @@ impl MailApp {
         let mut folder_list = div().flex().flex_col();
         for role in self.rail_roles() {
             let active = self.folder_selection == FolderSelection::Role(role);
-            let unread = self
-                .store
-                .unread_count(self.active_account.as_deref(), role);
+            let unread = self.rail_count(role);
             folder_list = folder_list.child(
                 div()
                     .id(SharedString::from(format!(

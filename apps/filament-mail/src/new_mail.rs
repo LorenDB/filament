@@ -58,15 +58,15 @@ impl NewMailTracker {
 }
 
 /// The message ids among `live` (`(thread id, message id)`) that are no longer new:
-/// read, archived, deleted or gone from the cache. One pass over the threads,
-/// however many ids there are.
+/// read, archived, deleted, snoozed or gone from the cache. One pass over the
+/// threads, however many ids there are.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn no_longer_new(store: &MailStore, live: &[(String, String)]) -> Vec<String> {
     let threads: HashSet<&str> = live.iter().map(|(thread, _)| thread.as_str()).collect();
     let still_new: HashSet<&str> = store
         .threads
         .iter()
-        .filter(|t| threads.contains(t.id.as_str()))
+        .filter(|t| threads.contains(t.id.as_str()) && !store.snoozed.contains_key(&t.id))
         .flat_map(|t| &t.messages)
         .filter(|m| m.unread && m.in_role(FolderRole::Inbox))
         .map(|m| m.id.as_str())

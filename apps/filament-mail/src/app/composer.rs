@@ -1266,6 +1266,7 @@ impl MailApp {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
+                    .when(!mobile, |row| row.child(self.render_send_later_button(theme, cx)))
                     .when(!mobile, |row| {
                         row.child(
                             div()

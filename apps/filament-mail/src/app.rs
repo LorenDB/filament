@@ -13,12 +13,14 @@ mod image_attachments;
 mod image_viewer;
 mod ime;
 mod keyboard;
+mod later;
 mod links;
 mod mobile;
 mod motion;
 mod moving;
 mod notices;
 mod offline;
+mod outbox;
 mod suggest;
 mod panes;
 mod paste_image;
@@ -32,6 +34,7 @@ mod search;
 mod selection;
 mod send_checks;
 mod shortcuts;
+mod snooze;
 mod source;
 mod swipe;
 mod times;
@@ -257,6 +260,14 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         label: "Toggle flag on selected conversation",
         command: Command::ToggleFlag,
+    },
+    PaletteCommand {
+        label: "Snooze selected conversation…",
+        command: Command::Snooze,
+    },
+    PaletteCommand {
+        label: "Send later…",
+        command: Command::SendLater,
     },
     PaletteCommand {
         label: "Toggle unread on selected conversation",
@@ -492,6 +503,8 @@ enum UndoAction {
     Many(Vec<UndoAction>),
     /// An address forgotten from the recipient suggestions: suggested again.
     ForgetAddress(String),
+    /// Snoozed or unsnoozed: each conversation's snooze as it was (`None`: none).
+    Snooze(Vec<(String, Option<i64>)>),
 }
 
 impl UndoAction {
@@ -1230,6 +1243,8 @@ pub struct MailApp {
     window_focused: bool,
     times: times::Times,
     title: title::WindowTitle,
+    outbox: outbox::Outbox,
+    later: later::LaterState,
 }
 
 /// Everything needed to put a composed message back if sending fails.
@@ -1701,11 +1716,15 @@ impl MailApp {
             window_focused: false,
             times: Default::default(),
             title: Default::default(),
+            outbox: Default::default(),
+            later: Default::default(),
         };
         // What is cached at startup is not new mail.
         app.new_mail.take(&app.store);
         // Replies typed before the app last closed.
         app.load_reply_drafts();
+        // Mail waiting to go, and conversations snoozed until later.
+        app.start_outbox_and_snoozes(cx);
         cx.observe_self(|this, cx| {
             this.render_rev = this.render_rev.wrapping_add(1);
             // Every state change that shows or hides the empty state notifies, so the
@@ -2949,6 +2968,8 @@ impl MailApp {
                 self.store.threads = threads;
             }
         }
+        // Before new mail is announced: new mail in a snoozed conversation wakes it.
+        self.review_snoozes(cx);
         self.contacts_cache.borrow_mut().take();
         self.ensure_valid_selection(cx);
         let arrived = self.new_mail.take(&self.store);
@@ -3176,6 +3197,7 @@ impl MailApp {
                     }
                 }
                 self.send_queued_changes(Some(&reached), true);
+                self.outbox_accounts_reached(&reached, cx);
                 if report.uidvalidity_resets > 0 {
                     // Purged caches start scrollback over.
                     self.older_exhausted.clear();
@@ -4795,6 +4817,12 @@ impl MailApp {
         let snapshot = self.compose_snapshot();
 
         if self.demo_mode {
+            if let Some(at) = self.outbox.schedule.take() {
+                self.schedule_demo_compose(
+                    snapshot, &to_raw, &cc_raw, &bcc_raw, &subj, &body, at, cx,
+                );
+                return;
+            }
             let att_metas = imap_smtp::attachment_meta_from_paths(&snapshot.attachments);
             if let Some(thread_id) = self.store.create_sent_thread_with_attachments(
                 &account_id,
@@ -4924,33 +4952,10 @@ impl MailApp {
         self.active_input = ActiveInput::ComposeBody;
     }
 
-    fn spawn_smtp_send(
-        &self,
-        cfg: AccountConfig,
-        draft: SendDraft,
-        origin: SendOrigin,
-        cx: &mut Context<Self>,
-    ) {
-        let send_cfg = cfg.clone();
-        let send_draft = draft.clone();
-        let job = run_blocking("smtp-send", move || -> Result<SentMessage, String> {
-            match oauth::load_session_secret(&send_cfg) {
-                Ok(secret) => imap_smtp::send_smtp(&send_cfg, &secret, &send_draft)
-                    .map_err(|e| format!("{e:#}")),
-                Err(err) => Err(err.to_string()),
-            }
-        });
-
-        cx.spawn(async move |this, cx| {
-            let result = job.await.and_then(|r| r);
-            let _ = this.update(cx, |app, cx| app.finish_send(cfg, draft, origin, result, cx));
-        })
-        .detach();
-    }
-
-    /// Completes a send: on success records the Sent copy (locally, and on
-    /// the server for providers that don't file it themselves); on failure
-    /// gives the text back and says so plainly.
+    /// Completes a send: on success (from the Outbox) records the Sent copy
+    /// (locally, and on the server for providers that don't file it themselves);
+    /// on failure (a message that could not be built for the Outbox) gives the
+    /// text back and says so plainly.
     fn finish_send(
         &mut self,
         cfg: AccountConfig,
@@ -5633,8 +5638,11 @@ impl MailApp {
 
     /// Closes whichever dialog is open (palette, compose, add account, settings).
     fn close_dialogs(&mut self, cx: &mut Context<Self>) {
-        if self.send_check.take().is_some() {
+        if self.send_check.take().is_some() || self.outbox.confirm_delete.take().is_some() {
             cx.notify();
+            return;
+        }
+        if self.close_time_picker(cx) {
             return;
         }
         if self.pending_permanent_delete.take().is_some() || self.pending_purge.take().is_some() {
@@ -5861,6 +5869,7 @@ impl MailApp {
                 self.set_address_forgotten(&email, false);
                 self.set_status("Undone");
             }
+            UndoAction::Snooze(before) => self.restore_snoozes(before, cx),
         }
     }
 
@@ -6115,6 +6124,8 @@ impl MailApp {
             || self.folder_dialog.is_some()
             || self.source_view.is_some()
             || self.unsubscribe_dialog.is_some()
+            || self.later.picker.is_some()
+            || self.outbox.confirm_delete.is_some()
     }
 
     fn set_filter(&mut self, mode: FilterMode, cx: &mut Context<Self>) {
@@ -6200,6 +6211,8 @@ impl MailApp {
             Command::ZoomOut => self.adjust_zoom(-(ZOOM_STEP_PERCENT as i16), cx),
             Command::ZoomReset => self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx),
             Command::ToggleSidebar => self.toggle_sidebar(cx),
+            Command::Snooze => self.open_snooze_menu(cx),
+            Command::SendLater => self.open_send_later_menu(cx),
             Command::Undo
             | Command::MoveTo
             | Command::ReportSpam
@@ -6582,6 +6595,12 @@ impl MailApp {
         // Send's "meant to attach a file?" question takes every key.
         if self.send_check.is_some() {
             self.send_check_key(key, ctrl_or_cmd, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // So do Send later's and Snooze's time picker, and "Delete this message?".
+        if self.time_picker_key(ks, cx) || self.outbox_delete_key(key, cx) {
             cx.stop_propagation();
             return;
         }
@@ -7803,9 +7822,7 @@ impl MailApp {
         let mut folder_list = div().flex().flex_col();
         for role in self.rail_roles() {
             let active = self.folder_selection == FolderSelection::Role(role);
-            let unread = self
-                .store
-                .unread_count(self.active_account.as_deref(), role);
+            let unread = self.rail_count(role);
             let row_bg = if active {
                 theme.selected
             } else {
@@ -8442,7 +8459,11 @@ impl MailApp {
         } else {
             None
         };
-        let list_body: AnyElement = if visible.is_empty() {
+        let list_body: AnyElement = if let Some(outbox) =
+            self.render_outbox_list(theme, mobile, visible.is_empty(), cx)
+        {
+            outbox
+        } else if visible.is_empty() {
             div()
                 .flex_1()
                 .w_full()
@@ -8591,7 +8612,9 @@ impl MailApp {
                                 .unwrap_or(&Address::from_email("unknown@unknown")),
                             &theme_copy,
                         );
-                        let row_time = times.thread(thread);
+                        let row_time = this
+                            .snooze_row_time(thread, &times)
+                            .unwrap_or_else(|| times.thread(thread));
 
                         let is_menu_target = menu_thread_id.as_deref() == Some(thread.id.as_str());
                         let row_bg = if is_selected {
@@ -9702,7 +9725,8 @@ impl MailApp {
                         theme,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_unread_selected(cx))),
-                );
+                )
+                .children(self.render_snooze_button(&thread.id, theme, cx));
         }
 
         // A phone has the menu in its top bar, which stays put while this scrolls away.
@@ -12326,7 +12350,12 @@ impl Render for MailApp {
         let resize_inset = RESIZE_INSET;
 
         let top_bar: AnyElement = if layout.mobile {
-            self.render_mobile_top_bar(&theme, visible.len(), window, cx)
+            let shown = if self.outbox_view_active(visible.is_empty()) {
+                self.outbox_count()
+            } else {
+                visible.len()
+            };
+            self.render_mobile_top_bar(&theme, shown, window, cx)
         } else {
             self.render_top_bar(&theme, layout.compact_top_bar, window, cx)
                 .into_any_element()
@@ -12485,6 +12514,14 @@ impl Render for MailApp {
         drop(inert);
         let dialog = if self.send_check.is_some() {
             Some(("send-check", false, self.render_send_check(&theme, viewport_w, cx)))
+        } else if self.later.picker.is_some() {
+            Some(("pick-time", false, self.render_time_picker(&theme, viewport_w, cx)))
+        } else if self.outbox.confirm_delete.is_some() {
+            Some((
+                "outbox-delete",
+                false,
+                self.render_outbox_delete_confirm(&theme, viewport_w, cx),
+            ))
         } else if self.quit_prompt {
             Some(("confirm-quit", false, self.render_quit_confirm(&theme, viewport_w, cx)))
         } else if self.pending_permanent_delete.is_some() {

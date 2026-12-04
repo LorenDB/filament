@@ -38,6 +38,10 @@ pub(super) enum Command {
     Delete,
     ToggleFlag,
     ToggleUnread,
+    /// Open the Snooze menu for the open (or chosen) conversations.
+    Snooze,
+    /// Open the composer's Send later menu.
+    SendLater,
     Search,
     FindInMessage,
     Print,
@@ -80,7 +84,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) const ALL: [Self; 48] = [
+    pub(super) const ALL: [Self; 50] = [
         Self::CommandPalette,
         Self::Settings,
         Self::ToggleTheme,
@@ -102,6 +106,8 @@ impl Command {
         Self::Delete,
         Self::ToggleFlag,
         Self::ToggleUnread,
+        Self::Snooze,
+        Self::SendLater,
         Self::Search,
         Self::FindInMessage,
         Self::Print,
@@ -151,6 +157,8 @@ impl Command {
             Self::Delete => "delete",
             Self::ToggleFlag => "toggle_flag",
             Self::ToggleUnread => "toggle_unread",
+            Self::Snooze => "snooze",
+            Self::SendLater => "send_later",
             Self::Search => "search",
             Self::FindInMessage => "find_in_message",
             Self::Print => "print",
@@ -205,6 +213,8 @@ impl Command {
             Self::Delete => "Delete",
             Self::ToggleFlag => "Flag / unflag",
             Self::ToggleUnread => "Mark read / unread",
+            Self::Snooze => "Snooze conversation…",
+            Self::SendLater => "Send later…",
             Self::Search => "Search",
             Self::FindInMessage => "Find in the open conversation",
             Self::Print => "Print the open conversation",
@@ -251,6 +261,7 @@ impl Command {
             | Self::ToggleSidebar
             | Self::ExpandReply
             | Self::ChooseFrom
+            | Self::SendLater
             | Self::Quit => Scope::Global,
             _ => Scope::List,
         }
@@ -277,6 +288,9 @@ impl Command {
             Self::Delete => &["delete", "backspace", "#"],
             Self::ToggleFlag => &["s"],
             Self::ToggleUnread => &["u"],
+            Self::Snooze => &["b"],
+            // In the composer, beside Ctrl+Enter's Send.
+            Self::SendLater => &["ctrl-shift-enter"],
             Self::Search => &["ctrl-shift-f"],
             Self::FindInMessage => &["ctrl-f"],
             Self::Print => &["ctrl-p"],

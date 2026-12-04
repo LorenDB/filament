@@ -22,6 +22,8 @@ pub(super) enum SendCheckTarget {
 pub(super) struct SendCheck {
     target: SendCheckTarget,
     reminders: SendReminders,
+    /// Send later's time, for "Send anyway".
+    send_at: Option<i64>,
 }
 
 impl MailApp {
@@ -56,7 +58,11 @@ impl MailApp {
         if !reminders.any() {
             return false;
         }
-        self.send_check = Some(SendCheck { target, reminders });
+        self.send_check = Some(SendCheck {
+            target,
+            reminders,
+            send_at: self.outbox.schedule.take(),
+        });
         cx.notify();
         true
     }
@@ -66,10 +72,12 @@ impl MailApp {
         let Some(check) = self.send_check.take() else {
             return;
         };
+        self.outbox.schedule = check.send_at;
         match check.target {
             SendCheckTarget::Compose => self.send_compose_with(true, cx),
             SendCheckTarget::QuickReply => self.send_quick_reply_with(true, cx),
         }
+        self.outbox.schedule = None;
         cx.notify();
     }
 

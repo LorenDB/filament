@@ -308,7 +308,10 @@ impl MailApp {
         }
         match (self.search_ui.scope, &self.folder_selection) {
             (SearchScope::AllMail, _) => true,
-            (SearchScope::ThisFolder, FolderSelection::Role(role)) => thread.in_folder(*role),
+            // Snoozed conversations are found in Snoozed (and All mail), not the Inbox.
+            (SearchScope::ThisFolder, FolderSelection::Role(role)) => {
+                self.store.shows_in(thread, *role)
+            }
             (
                 SearchScope::ThisFolder,
                 FolderSelection::Custom {
