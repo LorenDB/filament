@@ -140,5 +140,14 @@ Changes from upstream:
   `InteractiveElement::hover` replaces an earlier hover style instead of
   asserting in debug builds that there was none, so `fl_disabled` can turn a
   finished button's hover off.
+- `src/platform.rs`, `src/window.rs`, `src/platform/linux/wayland/window.rs`:
+  `Window::activate_window_with_token` raises a window with an xdg-activation
+  token that another process was given, for a second launch that hands its
+  files to the running instance along with its `XDG_ACTIVATION_TOKEN`
+  (Filament Edit, over `org.freedesktop.Application`). Upstream's
+  `activate_window` can only ask for a token of its own, which KWin and Mutter
+  turn into a request for attention unless the window was just clicked. The
+  Wayland window calls `xdg_activation_v1.activate` with the token; elsewhere
+  (and on Wayland without xdg-activation) it is `activate_window`.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

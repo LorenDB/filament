@@ -1,11 +1,23 @@
 //! Opening the links in a document: Ctrl+click, Ctrl+Enter with the caret on
 //! one, and "Open link" / "Copy link" in the editor's context menu (which is
-//! also what a long press shows on a touchscreen).
+//! also what a long press shows on a touchscreen). Reference links
+//! (`[text][ref]`) open what their definition points at, `mailto:` links and
+//! `<name@example.com>` the mail client, and links to Markdown files open in
+//! Edit, at the heading a `#fragment` names. While Ctrl is held over a link,
+//! it is underlined and the pointer is a hand.
 
 use super::{ActiveInput, EditApp, display_name};
-use crate::document::read_markdown_file;
+use crate::document::{DocId, read_markdown_file};
 use gpui::{ClipboardItem, Context, ModifiersChangedEvent, MouseMoveEvent, Pixels, Point, Window};
-use md_core::{Link, LinkTarget, anchor_offset, classify_target, file_uri, link_at};
+use md_core::{Link, LinkTarget, anchor_offset, classify_target, file_uri, link_at, link_fragment};
+use std::ops::Range;
+
+/// The link that Ctrl is held over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinkHover {
+    doc: DocId,
+    range: Range<usize>,
+}
 
 /// How much of a target a status message shows.
 const NOTICE_TARGET_CHARS: usize = 60;
@@ -59,11 +71,38 @@ impl EditApp {
         true
     }
 
-    /// Shows the pointing hand while Ctrl is held over a link.
-    fn set_link_cursor(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.link_cursor != on {
-            self.link_cursor = on;
+    /// Underlines the link that Ctrl is held over, and shows the pointing
+    /// hand there.
+    fn set_link_hover(&mut self, link: Option<Link>, cx: &mut Context<Self>) {
+        let hover = link.map(|link| LinkHover {
+            doc: self.doc.id,
+            range: link.range,
+        });
+        if self.link_hover != hover {
+            self.link_hover = hover;
             cx.notify();
+        }
+    }
+
+    /// The link to underline: the one Ctrl is held over, if the text has
+    /// not changed under it since.
+    pub(super) fn hovered_link(&self) -> Option<Range<usize>> {
+        let hover = self.link_hover.as_ref().filter(|h| h.doc == self.doc.id)?;
+        let editor = &self.doc.editor;
+        link_at(&editor.doc, editor.buffer.as_str(), hover.range.start)
+            .filter(|link| link.range == hover.range)
+            .map(|link| link.range)
+    }
+
+    /// The pointer left the editor.
+    pub(super) fn on_editor_hover(
+        &mut self,
+        hovered: &bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !*hovered {
+            self.set_link_hover(None, cx);
         }
     }
 
@@ -73,10 +112,10 @@ impl EditApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let on = event.modifiers.control
-            && event.pressed_button.is_none()
-            && self.link_at_point(event.position).is_some();
-        self.set_link_cursor(on, cx);
+        let link = (event.modifiers.control && event.pressed_button.is_none())
+            .then(|| self.link_at_point(event.position))
+            .flatten();
+        self.set_link_hover(link, cx);
     }
 
     pub(super) fn on_modifiers_changed(
@@ -85,8 +124,12 @@ impl EditApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let on = event.modifiers.control && self.link_at_point(window.mouse_position()).is_some();
-        self.set_link_cursor(on, cx);
+        let link = event
+            .modifiers
+            .control
+            .then(|| self.link_at_point(window.mouse_position()))
+            .flatten();
+        self.set_link_hover(link, cx);
     }
 
     pub(super) fn copy_link(&mut self, target: &str, cx: &mut Context<Self>) {
@@ -113,29 +156,38 @@ impl EditApp {
                 if !path.exists() {
                     self.set_notice(format!("{} does not exist", display_name(&path)), cx);
                 } else if markdown && path.is_file() && read_markdown_file(&path).is_ok() {
+                    let opened = crate::workspace::normalize_path(&path);
                     self.open_path(path, cx);
+                    if let Some(anchor) = link_fragment(target)
+                        && self.doc.path.as_deref() == Some(opened.as_path())
+                    {
+                        self.go_to_anchor(&anchor, cx);
+                    }
                 } else {
                     self.set_notice(format!("Opening {}", display_name(&path)), cx);
                     cx.open_url(&file_uri(&path));
                 }
             }
-            Some(LinkTarget::Anchor(anchor)) => {
-                match anchor_offset(&self.doc.editor.doc.outline, &anchor) {
-                    Some(offset) => {
-                        let line = self.doc.editor.line_index_for_byte(offset);
-                        self.doc.editor.jump_to_line(line);
-                        self.active_input = ActiveInput::Editor;
-                        cx.notify();
-                    }
-                    None => self.set_notice(format!("No heading “{}”", shorten(&anchor)), cx),
-                }
-            }
+            Some(LinkTarget::Anchor(anchor)) => self.go_to_anchor(&anchor, cx),
             None if target.trim().is_empty() => {}
             None if base.is_none() => self.set_notice(
                 "Save the document first: this link is relative to its folder",
                 cx,
             ),
             None => self.set_notice(format!("Cannot open {}", shorten(target)), cx),
+        }
+    }
+
+    /// Moves to the heading in the active document that `anchor` names.
+    fn go_to_anchor(&mut self, anchor: &str, cx: &mut Context<Self>) {
+        match anchor_offset(&self.doc.editor.doc.outline, anchor) {
+            Some(offset) => {
+                let line = self.doc.editor.line_index_for_byte(offset);
+                self.doc.editor.jump_to_line(line);
+                self.active_input = ActiveInput::Editor;
+                cx.notify();
+            }
+            None => self.set_notice(format!("No heading “{}”", shorten(anchor)), cx),
         }
     }
 }

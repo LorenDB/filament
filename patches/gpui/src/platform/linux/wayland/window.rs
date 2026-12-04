@@ -1057,6 +1057,15 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn activate_with_token(&self, token: &str) {
+        let state = self.borrow();
+        let Some(activation) = state.globals.activation.clone() else {
+            drop(state);
+            return self.activate();
+        };
+        activation.activate(token.to_string(), &state.surface);
+    }
+
     fn is_active(&self) -> bool {
         self.borrow().active
     }

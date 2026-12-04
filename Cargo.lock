@@ -2160,6 +2160,7 @@ dependencies = [
  "md-core",
  "notify",
  "rfd",
+ "zbus",
 ]
 
 [[package]]
@@ -4373,6 +4374,7 @@ dependencies = [
 name = "md-core"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "libc",
  "regex",
  "serde",

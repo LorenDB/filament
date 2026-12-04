@@ -711,6 +711,9 @@ pub struct RenderOptions<'a> {
     /// Blank space below the last line, so the end of the text can be
     /// scrolled up from the bottom edge.
     pub overscroll: Pixels,
+    /// A link to underline as one that a click opens (Ctrl is held over
+    /// it): its byte range in the document.
+    pub hovered_link: Option<Range<usize>>,
 }
 
 impl Default for RenderOptions<'_> {
@@ -724,6 +727,7 @@ impl Default for RenderOptions<'_> {
             markdown: true,
             placeholder: "Start writing Markdown…",
             overscroll: px(120.0),
+            hovered_link: None,
         }
     }
 }
@@ -1565,6 +1569,7 @@ impl MarkdownEditor {
             markdown,
             placeholder,
             overscroll,
+            hovered_link,
         } = options;
         let text = self.buffer.as_str();
         let cursor = self.buffer.cursor();
@@ -1725,6 +1730,7 @@ impl MarkdownEditor {
                     find_matches,
                     active_match,
                     &misspelled,
+                    hovered_link.as_ref(),
                 )
             };
 
@@ -1950,6 +1956,7 @@ fn build_line_runs(
     find_matches: &[Range<usize>],
     active_match: Option<usize>,
     misspelled: &[Range<usize>],
+    hovered_link: Option<&Range<usize>>,
 ) -> Vec<TextRun> {
     let len = raw.len();
     let line_start = line.byte_range.start;
@@ -1995,6 +2002,12 @@ fn build_line_runs(
         cuts.push(r.end.min(len));
     }
 
+    let local_link = hovered_link.and_then(|l| intersect_local(l, line_start, line_end));
+    if let Some(ref r) = local_link {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+
     cuts.sort_unstable();
     cuts.dedup();
 
@@ -2036,6 +2049,17 @@ fn build_line_runs(
                 thickness: px(1.0),
                 color: Some(theme.danger),
                 wavy: true,
+            });
+        }
+
+        if let Some(ref lr) = local_link
+            && lr.start <= a
+            && b <= lr.end
+        {
+            underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(theme.sig),
+                wavy: false,
             });
         }
 

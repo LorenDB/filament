@@ -18,6 +18,9 @@ pub struct EditorConfig {
     /// Reopen the last session's documents and folders when started without
     /// files to open.
     pub restore_session: bool,
+    /// Where pasted and dropped images go: a folder relative to the
+    /// document (`images`, `../assets`), or empty for the document's own.
+    pub pasted_images_folder: String,
     /// Why the file could not be read, when it exists but is unreadable or
     /// invalid. Such a config holds the defaults and is never saved, so the
     /// person's file is left for them to fix.
@@ -39,6 +42,7 @@ impl Default for EditorConfig {
             spell_check: true,
             spell_language: None,
             restore_session: true,
+            pasted_images_folder: crate::images::DEFAULT_IMAGES_FOLDER.to_string(),
             load_error: None,
         }
     }
@@ -192,13 +196,16 @@ mod tests {
         assert_eq!(config.theme, "dark");
         assert_eq!(config.zoom_percent, 120);
         assert!(config.restore_session);
+        assert_eq!(config.pasted_images_folder, "images");
         config.restore_session = false;
+        config.pasted_images_folder = "../assets".to_string();
         config.push_recent(PathBuf::from("/notes/a.md"));
         config.save_to(&path).unwrap();
         let again = EditorConfig::load_from(&path);
         assert!(!again.restore_session);
         assert_eq!(again.recent_files, vec![PathBuf::from("/notes/a.md")]);
         assert_eq!(again.theme, "dark");
+        assert_eq!(again.pasted_images_folder, "../assets");
     }
 
     #[test]

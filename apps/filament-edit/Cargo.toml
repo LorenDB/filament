@@ -16,3 +16,6 @@ notify = "8.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 # Moving files to the Trash goes through the XDG desktop portal.
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+# One window per session: later launches hand their files over the session
+# bus (`org.freedesktop.Application`). Already built for gpui and Mail.
+zbus = "5"

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod editing;
+pub mod export;
 pub mod file_ops;
 pub mod files;
 pub mod find;
@@ -8,6 +9,7 @@ pub mod frontmatter;
 pub mod fuzzy;
 pub mod html;
 pub mod hugo;
+pub mod images;
 pub mod links;
 pub mod recovery;
 pub mod session;
@@ -20,6 +22,7 @@ pub use editing::{
     LinePrefix, TextEdit, indent_selection, smart_enter, toggle_checkbox, toggle_heading,
     toggle_line_prefix,
 };
+pub use export::{ExportImages, ExportedHtml, MAX_EMBEDDED_IMAGE_BYTES, export_html};
 pub use find::{
     FindError, FindOptions, Finder, Replaced, escape_regex, find_matches_with, replace_all,
     replace_one,
@@ -30,7 +33,10 @@ pub use frontmatter::{
 };
 pub use html::{document_html, email_html};
 pub use hugo::{HugoSite, detect_hugo_site};
-pub use links::{Link, LinkTarget, anchor_offset, classify_target, file_uri, link_at};
+pub use links::{
+    Link, LinkDefinition, LinkTarget, anchor_offset, classify_target, file_uri, link_at,
+    link_definitions, link_fragment, normalize_label,
+};
 pub use spell::{SpellChecker, prose_words};
 pub use stats::{DocStats, compute_stats, find_matches, line_col_at};
 pub use syntax::{

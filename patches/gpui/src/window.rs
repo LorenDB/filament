@@ -4142,6 +4142,13 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Filament patch: like [`Window::activate_window`], with an activation
+    /// token that another process was launched with (`XDG_ACTIVATION_TOKEN`)
+    /// and handed over, so that the compositor lets the window come forward.
+    pub fn activate_window_with_token(&self, token: &str) {
+        self.platform_window.activate_with_token(token);
+    }
+
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();

@@ -36,9 +36,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod export;
 mod file_ops;
 mod find_in_files;
 mod links;
+mod paste_image;
 mod quick_open;
 mod session;
 
@@ -137,6 +139,7 @@ enum PaletteAction {
     SaveAs,
     Print,
     ExportPdf,
+    ExportHtml(md_core::ExportImages),
     CloseDocument,
     NextDocument,
     PreviousDocument,
@@ -253,6 +256,16 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Export as PDF…",
         shortcut: "",
         action: PaletteAction::ExportPdf,
+    },
+    PaletteEntry {
+        label: "Export as HTML…",
+        shortcut: "",
+        action: PaletteAction::ExportHtml(md_core::ExportImages::Embed),
+    },
+    PaletteEntry {
+        label: "Export as HTML with linked images…",
+        shortcut: "",
+        action: PaletteAction::ExportHtml(md_core::ExportImages::Link),
     },
     PaletteEntry {
         label: "Close document",
@@ -436,6 +449,8 @@ enum AfterSave {
     Nothing,
     CloseDoc(DocId),
     CloseWindow,
+    /// Put in the images that waited for the document to have a folder.
+    InsertImages,
 }
 
 /// What an "unsaved changes" prompt is guarding.
@@ -668,8 +683,8 @@ pub struct EditApp {
     system_appearance: WindowAppearance,
     /// The title last given to the window, to set it only when it changes.
     window_title: String,
-    /// Whether Ctrl is held over a link, which shows the pointing hand.
-    link_cursor: bool,
+    /// The link Ctrl is held over: underlined, with the pointing hand.
+    link_hover: Option<links::LinkHover>,
     zoom_percent: u16,
 
     /// The document in the editor. Other open documents wait in
@@ -746,6 +761,9 @@ pub struct EditApp {
 
     /// Copies of unsaved text and the session (see `session.rs`).
     persistence: session::Persistence,
+    /// Pasted and dropped images being written, or waiting for an
+    /// untitled document to be saved.
+    images: paste_image::ImageState,
     /// A settings save waiting for window resizing to pause.
     config_save: Option<Task<()>>,
 }
@@ -792,7 +810,7 @@ impl EditApp {
             theme_mode,
             system_appearance: WindowAppearance::Dark,
             window_title: String::new(),
-            link_cursor: false,
+            link_hover: None,
             zoom_percent,
             doc_order: vec![first_doc.id],
             doc: first_doc,
@@ -835,6 +853,7 @@ impl EditApp {
             printing: false,
             status_notice: None,
             persistence: Default::default(),
+            images: Default::default(),
             config_save: None,
         };
         app.load_spell_checker(cx);
@@ -1877,6 +1896,7 @@ impl EditApp {
                 }
             }
             AfterSave::CloseWindow => self.close_window(cx),
+            AfterSave::InsertImages => self.insert_pending_images(cx),
         }
     }
 
@@ -2294,6 +2314,9 @@ impl EditApp {
         let Some(action) = menu.action(idx).filter(|_| menu.doc == self.doc.id) else {
             return;
         };
+        if action == MenuAction::Paste && self.paste_image_from_clipboard(cx) {
+            return;
+        }
         match &action {
             MenuAction::OpenLink(target) => return self.open_link(target, cx),
             MenuAction::CopyLink(target) => return self.copy_link(target, cx),
@@ -2478,6 +2501,7 @@ impl EditApp {
             PaletteAction::SaveAs => self.save_as_dialog(AfterSave::Nothing, cx),
             PaletteAction::Print => self.print_document(cx),
             PaletteAction::ExportPdf => self.export_pdf_dialog(cx),
+            PaletteAction::ExportHtml(images) => self.export_html_dialog(images, cx),
             PaletteAction::CloseDocument => self.close_doc(self.doc.id, cx),
             PaletteAction::NextDocument => self.cycle_doc(1, cx),
             PaletteAction::PreviousDocument => self.cycle_doc(-1, cx),
@@ -2979,6 +3003,11 @@ impl EditApp {
                     self.commit_fm_field(idx, cx);
                 }
             }
+            return;
+        }
+
+        if self.active_input == ActiveInput::Editor && self.try_paste_image(ks, cx) {
+            cx.stop_propagation();
             return;
         }
 
@@ -5326,6 +5355,7 @@ impl Render for EditApp {
                 active_match,
                 frontmatter_collapsed: self.doc.frontmatter_collapsed,
                 spell: self.active_spell(),
+                hovered_link: self.hovered_link(),
                 ..RenderOptions::default()
             },
             on_toggle_task,
@@ -5334,11 +5364,12 @@ impl Render for EditApp {
 
         let editor_scroll_body = div()
             .id("editor-scroll")
-            .cursor(if self.link_cursor {
+            .cursor(if self.link_hover.is_some() {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
             })
+            .on_hover(cx.listener(Self::on_editor_hover))
             .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_editor_mouse_down))
             .on_mouse_down(
@@ -5424,15 +5455,8 @@ impl Render for EditApp {
             .fl_focus_root(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                for path in paths.paths() {
-                    if path.is_dir() {
-                        this.add_root(path.clone(), cx);
-                    } else {
-                        this.open_path(path.clone(), cx);
-                    }
-                }
-                cx.notify();
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx);
             }))
             .size_full()
             .relative()

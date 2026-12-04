@@ -493,6 +493,13 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Filament patch: brings the window forward with an activation token
+    /// that another process was given (`XDG_ACTIVATION_TOKEN`), which the
+    /// compositor honours where a token the window asks for itself may only
+    /// mark it as wanting attention. Where tokens mean nothing, `activate`.
+    fn activate_with_token(&self, _token: &str) {
+        self.activate();
+    }
     fn is_active(&self) -> bool;
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);

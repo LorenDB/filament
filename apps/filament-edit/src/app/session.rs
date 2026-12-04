@@ -11,7 +11,7 @@
 //! session, and copies left by an Edit that did not exit normally come back
 //! as documents with unsaved changes, with a banner saying so.
 
-use super::{EditApp, FolderRoot, display_name};
+use super::{ActiveInput, EditApp, FolderRoot, display_name};
 use crate::document::{DiskState, DocId, Document, read_disk, read_markdown_file};
 use crate::workspace::normalize_path;
 use filament_ui::{
@@ -265,16 +265,7 @@ impl EditApp {
         }
 
         for path in paths {
-            let path = normalize_path(&path);
-            if path.is_dir() {
-                self.add_root(path, cx);
-            } else if path.exists() {
-                self.open_path(path, cx);
-            } else if self.find_doc_by_path(&path).is_none() {
-                // A file to be created, named on the command line.
-                let id = self.alloc_doc_id();
-                self.add_doc(Document::not_created(id, path), cx);
-            }
+            self.open_launch_path(path, cx);
         }
 
         for rec in recovered {
@@ -312,6 +303,33 @@ impl EditApp {
         if let Some(notice) = self.launch_notice(&restored, &missing) {
             self.status_notice = Some((notice, Instant::now() + LAUNCH_NOTICE));
         }
+    }
+
+    /// Opens a file or folder named on a command line: a folder into the
+    /// sidebar, a file in the editor, and a file that does not exist yet as
+    /// a new document that saving creates.
+    fn open_launch_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = normalize_path(&path);
+        if path.is_dir() {
+            self.add_root(path, cx);
+        } else if path.exists() {
+            self.open_path(path, cx);
+        } else if self.find_doc_by_path(&path).is_none() {
+            let id = self.alloc_doc_id();
+            self.add_doc(Document::not_created(id, path), cx);
+        }
+    }
+
+    /// Opens what a later launch of Edit asked for (see `instance.rs`).
+    pub fn open_from_elsewhere(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        for path in paths {
+            self.open_launch_path(path, cx);
+        }
+        self.active_input = ActiveInput::Editor;
+        cx.notify();
     }
 
     fn reopen_folders(&mut self, session: &Session, cx: &mut Context<Self>) {

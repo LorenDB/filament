@@ -3,7 +3,7 @@ Type=Application
 Name=Filament Edit
 GenericName=Markdown Editor
 Comment=A fast, native Markdown editor for Linux
-Exec=filament-edit %f
+Exec=filament-edit %F
 Icon=dev.lorendb.FilamentEdit
 Terminal=false
 Categories=Utility;TextEditor;Development;
@@ -11,3 +11,8 @@ Keywords=markdown;editor;notes;writing;hugo;
 StartupNotify=true
 StartupWMClass=dev.lorendb.FilamentEdit
 MimeType=text/markdown;text/x-markdown;text/plain;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=filament-edit --new-window
