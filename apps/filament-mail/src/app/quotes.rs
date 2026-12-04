@@ -31,6 +31,16 @@ impl QuoteToggles {
     pub(super) fn keep_found(&mut self) {
         self.shown.extend(self.found.drain());
     }
+
+    /// Find's search matches (`open`) or doesn't match inside `message_id`'s quoted
+    /// history, as its HTML view found. Returns whether that changed anything.
+    pub(super) fn set_found(&mut self, message_id: &str, open: bool) -> bool {
+        if open {
+            self.found.insert(message_id.to_string())
+        } else {
+            self.found.remove(message_id)
+        }
+    }
 }
 
 /// Index of the first plain-text view (an entry of `plain_views`) of block `block`.
@@ -174,9 +184,29 @@ impl MailApp {
             .is_none_or(|head| super::find::find_ranges(&head, needle).len() < total)
     }
 
+    /// Whether `msg` has an HTML view, its quoted history shown or hidden.
+    fn has_html_view(&self, msg: &Message) -> bool {
+        let key = self.html_view_key(msg);
+        [QuoteMode::Hide, QuoteMode::Show]
+            .into_iter()
+            .any(|quotes| {
+                self.html_views.contains(&HtmlViewKey {
+                    quotes,
+                    ..key.clone()
+                })
+            })
+    }
+
     /// Find: messages whose hidden quoted history holds a match of `needle`.
-    /// Call with Find's own openings dropped (`quotes.found` empty).
-    pub(super) fn quotes_with_matches(&self, needle: &str, cx: &gpui::App) -> HashSet<String> {
+    /// Call with Find's own openings dropped (`quotes.found` empty); `before` holds
+    /// them. An HTML message with a view keeps its opening until its view's
+    /// results for `needle` decide (`MailApp::html_find_results`).
+    pub(super) fn quotes_with_matches(
+        &self,
+        needle: &str,
+        before: &HashSet<String>,
+        cx: &gpui::App,
+    ) -> HashSet<String> {
         let mut out = HashSet::new();
         let Some(idx) = self.selected_thread_index() else {
             return out;
@@ -189,8 +219,12 @@ impl MailApp {
                 continue;
             }
             let hit = if self.config.prefer_html && msg.raw_html.is_some() {
-                let total = super::find::find_ranges(&msg.plain_text(), needle).len();
-                self.html_match_in_hidden_quotes(msg, needle, total, cx)
+                if self.has_html_view(msg) {
+                    before.contains(&msg.id)
+                } else {
+                    let total = super::find::find_ranges(&msg.plain_text(), needle).len();
+                    self.html_match_in_hidden_quotes(msg, needle, total, cx)
+                }
             } else {
                 match (
                     self.hidden_plain_views_from(msg),
@@ -214,7 +248,7 @@ impl MailApp {
     /// earlier search). Returns whether anything changed.
     pub(super) fn open_quotes_for_find(&mut self, needle: &str, cx: &mut Context<Self>) -> bool {
         let before = std::mem::take(&mut self.quotes.found);
-        let found = self.quotes_with_matches(needle, cx);
+        let found = self.quotes_with_matches(needle, &before, cx);
         let changed = found != before;
         self.quotes.found = found;
         if changed {

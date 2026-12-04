@@ -13,6 +13,7 @@
 
 use super::{
     HtmlPalette, HtmlRenderOptions, QuoteMode,
+    find::{Found, HtmlSearch},
     tiles::{LayoutKey, tiles_for_range, total_px},
     worker::{self, Cmd, CreateArgs, ViewEvent, ViewId},
 };
@@ -54,6 +55,8 @@ struct Harness {
     menus: Vec<Option<String>>,
     /// The worker reported quoted history.
     quoted: bool,
+    /// The latest Find results: search, layout, what was found.
+    found: Option<(u64, LayoutKey, Found)>,
 }
 
 impl Harness {
@@ -93,6 +96,7 @@ impl Harness {
                 links: Vec::new(),
                 menus: Vec::new(),
                 quoted: false,
+                found: None,
             },
             ui_cost,
         )
@@ -159,7 +163,25 @@ impl Harness {
             ViewEvent::OpenLink(url) => self.links.push(url),
             ViewEvent::ContextMenu { link, .. } => self.menus.push(link),
             ViewEvent::QuotedHistory => self.quoted = true,
+            ViewEvent::FindResults { search, key, found } => {
+                self.found = Some((search, key, found))
+            }
             _ => {}
+        }
+    }
+
+    /// Waits for Find results of `search` measured in a layout `key` was requested as.
+    fn wait_found(&mut self, search: u64, key: LayoutKey, limit: Duration) -> Option<Found> {
+        let start = Instant::now();
+        loop {
+            if let Some((s, k, found)) = &self.found
+                && *s == search
+                && k.requested() == key.requested()
+            {
+                return Some(found.clone());
+            }
+            let left = limit.checked_sub(start.elapsed())?;
+            self.pump(left);
         }
     }
 
@@ -502,6 +524,54 @@ fn worker_hides_quoted_history_and_shows_it_again() {
     assert!(!found, "Off doesn't look for history");
     assert_eq!(key, off_key);
     assert!(shown_h > 500.0 && (shown_h - off_h).abs() < 0.5, "{shown_h} vs {off_h}");
+}
+
+#[test]
+fn worker_finds_text_and_measures_it_again_in_a_new_layout() {
+    let html = r#"<html><body style="margin:0;font-size:14px;line-height:20px">
+        <p style="margin:0">Say foo <b>bar</b> twice: foo bar.</p>
+        <div style="height:300px"></div>
+        <p style="margin:0">foo bar</p></body></html>"#;
+    let (mut h, _) = Harness::new(html.to_string());
+    // Asked before the first layout: answered once there is one.
+    let search = HtmlSearch::text("foo bar");
+    let _ = h.tx.send(Cmd::Find {
+        id: h.id,
+        search: Some(search.clone()),
+    });
+    let wide = LayoutKey::new(600.0, 1.0, 1.0);
+    h.viewport(600.0, 1.0, (0.0, 600.0));
+    let found = h
+        .wait_found(search.id, wide, Duration::from_secs(60))
+        .expect("results");
+    assert_eq!(found.rects.len(), 3, "{found:?}");
+    assert!(found.rects.iter().all(|r| r.len() == 1), "{found:?}");
+    let last = found.rects[2][0];
+    assert!((last.y - 320.0).abs() < 1.0, "{last:?}");
+
+    // Narrower: the first paragraph wraps, and the matches are measured again.
+    let narrow = LayoutKey::new(90.0, 1.0, 1.0);
+    h.viewport(90.0, 1.0, (0.0, 600.0));
+    let again = h
+        .wait_found(search.id, narrow, Duration::from_secs(60))
+        .expect("new results");
+    assert_eq!(again.rects.len(), 3, "{again:?}");
+    assert!(again.rects[2][0].y > last.y, "{again:?}");
+
+    // Hidden quoted history isn't marked, but is counted.
+    let mut o = opts();
+    o.quotes = QuoteMode::Hide;
+    let (mut h, _) = Harness::new_with_opts(GMAIL_REPLY.to_string(), o);
+    let search = HtmlSearch::text("friday");
+    let _ = h.tx.send(Cmd::Find {
+        id: h.id,
+        search: Some(search.clone()),
+    });
+    h.viewport(600.0, 1.0, (0.0, 600.0));
+    let found = h
+        .wait_found(search.id, wide, Duration::from_secs(60))
+        .expect("results");
+    assert_eq!((found.rects.len(), found.quoted), (1, 1), "{found:?}");
 }
 
 // ---------------------------------------------------------------------------

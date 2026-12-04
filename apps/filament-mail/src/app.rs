@@ -1032,6 +1032,7 @@ pub struct MailApp {
     find_query: TextBuffer,
     find_matches: Vec<find::FindMatch>,
     find_current: usize,
+    find_html: find::HtmlFind,
     reader_header_children: Vec<(String, usize)>,
     /// The highlighted recipient suggestion, and whether Esc put the list away.
     suggest_index: usize,
@@ -1583,6 +1584,7 @@ impl MailApp {
             find_query: TextBuffer::new(),
             find_matches: Vec::new(),
             find_current: 0,
+            find_html: Default::default(),
             reader_header_children: Vec::new(),
             suggest_index: 0,
             suggest_hidden: false,
@@ -2563,6 +2565,7 @@ impl MailApp {
         for view in active_views {
             view.update(cx, |v, cx| v.set_zoom(zoom, cx));
         }
+        self.sync_html_marks(&active, theme, cx);
 
         self.set_active_html_views(active, cx);
     }
@@ -2608,6 +2611,7 @@ impl MailApp {
                 selection.clone(),
                 cx,
             ),
+            HtmlViewEvent::FindResults => self.html_find_results(message_id, cx),
         }
     }
 

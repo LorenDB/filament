@@ -254,7 +254,7 @@ fn location_label(location: &Location) -> String {
 
 impl MailApp {
     /// The query the listed matches are for, while the list shows a search.
-    fn active_search(&self) -> Option<&SearchQuery> {
+    pub(super) fn active_search(&self) -> Option<&SearchQuery> {
         self.fts_hits.as_ref()?;
         self.search_ui.query.as_deref()
     }

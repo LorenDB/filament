@@ -57,16 +57,31 @@ pub fn quoted_history(doc: &BaseDocument) -> Option<Vec<NodeId>> {
     own_text_above.then_some(roots)
 }
 
-/// Takes the quoted history out of the document. Returns whether there was any.
-pub fn hide_quoted_history(doc: &mut BaseDocument) -> bool {
-    let Some(roots) = quoted_history(doc) else {
-        return false;
-    };
+/// Takes the quoted history out of the document. Returns its text (for Find to
+/// tell whether a search matches in it), or `None` when there was none.
+pub fn hide_quoted_history(doc: &mut BaseDocument) -> Option<String> {
+    let roots = quoted_history(doc)?;
+    let text = roots
+        .iter()
+        .map(|root| shown_text(doc, *root))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut mutator = doc.mutate();
     for root in roots {
         mutator.remove_node(root);
     }
-    true
+    Some(text)
+}
+
+/// The text under `id` as it reads, spaces collapsed, without scripts or styles.
+fn shown_text(doc: &BaseDocument, id: NodeId) -> String {
+    let mut nodes = Vec::new();
+    preorder(doc, id, &mut nodes);
+    let raw: String = nodes
+        .into_iter()
+        .filter_map(|id| doc.get_node(id)?.text_data().map(|t| t.content.clone()))
+        .collect();
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `id` and every node below it, in document order, leaving out what is never
@@ -244,9 +259,7 @@ mod tests {
     /// The text left after hiding the quoted history, or `None` if nothing was hidden.
     fn after_hiding(html: &str) -> Option<String> {
         let mut doc = parse(html);
-        if !hide_quoted_history(&mut doc) {
-            return None;
-        }
+        hide_quoted_history(&mut doc)?;
         let body = doc.query_selector("body").unwrap().unwrap();
         let text = doc.get_node(body).unwrap().text_content();
         Some(text.split_whitespace().collect::<Vec<_>>().join(" "))

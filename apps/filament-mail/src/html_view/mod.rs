@@ -7,8 +7,11 @@
 //!   scale factor. There is no height or width cap.
 //! * [`net`]: shared fetch pool, byte-bounded LRU cache and image limits.
 //! * [`cache`]: the app-side LRU of message views.
+//! * [`find`]: Find in message: the worker searches the laid-out text and the
+//!   view marks the matches over its tiles.
 
 mod cache;
+mod find;
 mod net;
 mod quotes;
 mod tiles;
@@ -18,6 +21,7 @@ mod worker;
 mod bench;
 
 pub use cache::{HtmlViewCache, HtmlViewKey};
+pub use find::{HtmlSearch, MarkColors, find_ranges};
 pub use worker::prewarm;
 
 use blitz_dom::{BaseDocument, DocumentConfig, UserAgentStylesheet};
@@ -221,6 +225,9 @@ pub enum HtmlViewEvent {
         link: Option<String>,
         selection: Option<String>,
     },
+    /// Results of the search given to [`BlitzHtmlView::set_find_marks`] came in
+    /// (or moved with a new layout).
+    FindResults,
 }
 
 /// UI-side tile store, shared with the canvas closures.
@@ -250,6 +257,8 @@ struct TileStore {
     bar_grab: Option<Pixels>,
     /// Whether the sideways thumb was last painted in its hover color.
     bar_hot: bool,
+    /// Find's marks, drawn over the tiles.
+    marks: find::Marks,
 }
 
 impl TileStore {
@@ -394,6 +403,7 @@ impl BlitzHtmlView {
             scroll_x: 0.0,
             bar_grab: None,
             bar_hot: false,
+            marks: find::Marks::default(),
         }));
 
         let events = cx.spawn(async move |this, cx| {
@@ -477,6 +487,83 @@ impl BlitzHtmlView {
         cx.notify();
     }
 
+    /// Marks what `search` finds in the email (nothing for `None`), match
+    /// `current` stronger than the rest. Cheap when nothing changed.
+    pub fn set_find_marks(
+        &mut self,
+        search: Option<&HtmlSearch>,
+        current: Option<usize>,
+        colors: MarkColors,
+        cx: &mut Context<Self>,
+    ) {
+        let mut store = self.store.borrow_mut();
+        let id = search.map(|s| s.id);
+        let mut changed = false;
+        if store.marks.sent != id {
+            store.marks.sent = id;
+            store.marks.found = None;
+            let _ = self.tx.send(Cmd::Find {
+                id: self.id,
+                search: search.cloned(),
+            });
+            changed = true;
+        }
+        if store.marks.current != current || store.marks.colors != colors {
+            store.marks.current = current;
+            store.marks.colors = colors;
+            changed = true;
+        }
+        drop(store);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// How many matches search `id` found, and how many of them are in the
+    /// email's quoted history, once its results are in.
+    pub fn find_count(&self, id: u64) -> Option<(usize, usize)> {
+        let store = self.store.borrow();
+        store.marks.found(id).map(|f| (f.rects.len(), f.quoted))
+    }
+
+    /// Where match `index` was drawn in the last frame, in window coordinates.
+    pub fn find_match_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
+        let store = self.store.borrow();
+        if store.bounds.size.width <= px(0.0) {
+            return None;
+        }
+        let origin = point(
+            store.bounds.origin.x - px(store.scroll_x),
+            store.bounds.origin.y,
+        );
+        find::match_rects_px(&store, index)?
+            .into_iter()
+            .map(|b| b + origin)
+            .reduce(|a, b| a.union(&b))
+    }
+
+    /// Scrolls an email wider than the pane sideways so match `index` shows.
+    pub fn reveal_find_match(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut store = self.store.borrow_mut();
+        let Some(first) = find::match_rects_px(&store, index).and_then(|r| r.first().copied())
+        else {
+            return;
+        };
+        let (left, right) = (f32::from(first.left()), f32::from(first.right()));
+        let (x, width) = (store.scroll_x, f32::from(store.bounds.size.width));
+        let margin = 24.0;
+        let to = if left < x {
+            left - margin
+        } else if right > x + width {
+            right - width + margin
+        } else {
+            return;
+        };
+        if store.set_scroll_x(to) {
+            cx.notify();
+        }
+    }
+
     /// Whether the view is currently displayed. Inactive views keep only
     /// their last visible tiles so switching back is instant.
     pub fn set_active(&mut self, active: bool) {
@@ -550,6 +637,12 @@ impl BlitzHtmlView {
                     }),
                     ViewEvent::Clipboard(text) => clipboard = Some(text),
                     ViewEvent::QuotedHistory => self.quoted_history = true,
+                    ViewEvent::FindResults { search, key, found } => {
+                        if store.marks.sent == Some(search) {
+                            store.marks.found = Some((key, found));
+                            emits.push(HtmlViewEvent::FindResults);
+                        }
+                    }
                 }
             }
         }
@@ -840,6 +933,7 @@ impl Render for BlitzHtmlView {
                             false,
                         );
                     }
+                    find::paint_marks(&store, point(ox, oy), window);
                 });
                 drop(store);
                 if let Some(bar) = bar {

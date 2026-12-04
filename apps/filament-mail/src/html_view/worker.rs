@@ -9,6 +9,7 @@
 
 use super::{
     HtmlRenderOptions, QuoteMode, email_ua_stylesheet,
+    find::{self, Found, HtmlSearch, QuoteText},
     net::{DocNet, EmailNetProvider},
     quotes,
     tiles::{
@@ -122,6 +123,12 @@ pub enum Cmd {
     ClearSelection {
         id: ViewId,
     },
+    /// Search the text for this (`None`: stop); results come back as
+    /// [`ViewEvent::FindResults`], again whenever the layout moves them.
+    Find {
+        id: ViewId,
+        search: Option<HtmlSearch>,
+    },
     SetActive {
         id: ViewId,
         active: bool,
@@ -162,6 +169,12 @@ pub enum ViewEvent {
     /// The email has trailing quoted history; with [`QuoteMode::Hide`] it was
     /// left out. Sent once, before the first layout.
     QuotedHistory,
+    /// What search `search` found, measured in layout `key`.
+    FindResults {
+        search: u64,
+        key: LayoutKey,
+        found: Found,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +308,11 @@ fn handle_cmd(docs: &mut HashMap<ViewId, DocSlot>, cmd: Cmd, self_tx: &flume::Se
                 d.clear_selection(now);
             }
         }
+        Cmd::Find { id, search } => {
+            if let Some(d) = docs.get_mut(&id) {
+                d.set_search(search);
+            }
+        }
         Cmd::SetActive { id, active } => {
             if let Some(d) = docs.get_mut(&id) {
                 d.active = active;
@@ -324,7 +342,7 @@ fn handle_cmd(docs: &mut HashMap<ViewId, DocSlot>, cmd: Cmd, self_tx: &flume::Se
 /// that happens once per render thread. Copies share the system font list and
 /// the loaded font files; fonts an email registers (`@font-face`) stay in its
 /// own copy.
-fn document_fonts() -> FontContext {
+pub(super) fn document_fonts() -> FontContext {
     thread_local! {
         static FONTS: FontContext = {
             let mut collection = Collection::new(CollectionOptions {
@@ -436,6 +454,12 @@ struct DocSlot {
     last_selection: Option<String>,
     last_hover: Option<String>,
     timing: bool,
+
+    /// Find: what to look for, the email's quoted history, and the results last
+    /// sent (so a relayout that moves nothing sends nothing).
+    search: Option<HtmlSearch>,
+    quote: QuoteText,
+    found_sent: Option<(u64, LayoutKey, Found)>,
 }
 
 impl DocSlot {
@@ -473,12 +497,13 @@ impl DocSlot {
             .adapt_dark
             .then(|| html_dark::dark_support(&args.html));
         let mut doc = super::parse_email_html(&args.html, config);
-        let quoted = match args.opts.quotes {
-            QuoteMode::Off => false,
-            QuoteMode::Hide => quotes::hide_quoted_history(&mut doc),
-            QuoteMode::Show => quotes::quoted_history(&doc).is_some(),
+        let quote = match args.opts.quotes {
+            QuoteMode::Off => None,
+            QuoteMode::Hide => quotes::hide_quoted_history(&mut doc).map(QuoteText::Hidden),
+            QuoteMode::Show => quotes::quoted_history(&doc)
+                .map(|roots| QuoteText::Shown(roots.into_iter().collect())),
         };
-        if quoted {
+        if quote.is_some() {
             let _ = args.events.send(ViewEvent::QuotedHistory);
         }
         let timing = super::timing_enabled();
@@ -520,6 +545,9 @@ impl DocSlot {
             last_selection: None,
             last_hover: None,
             timing,
+            search: None,
+            quote: quote.unwrap_or(QuoteText::None),
+            found_sent: None,
         }
     }
 
@@ -747,6 +775,7 @@ impl DocSlot {
             key,
             content_h: self.content_h,
         });
+        self.run_search();
         if self.timing {
             eprintln!(
                 "[html] layout {}x{:.0} css @{}x fit {} in {:.1} ms ({} since create)",
@@ -784,6 +813,8 @@ impl DocSlot {
             self.image_damage(&urls)
         };
         self.apply_damage(damage);
+        // What loaded may have moved text (an image's box, a web font).
+        self.run_search();
         if self.timing {
             eprintln!(
                 "[html] {} resource(s) applied in {:.1} ms, damage {damage:?}",
@@ -848,11 +879,48 @@ impl DocSlot {
                 key,
                 content_h: self.content_h,
             });
+            self.run_search();
             Damage::Full
         } else {
             damage
         };
         self.apply_damage(damage);
+    }
+
+    fn set_search(&mut self, search: Option<HtmlSearch>) {
+        self.search = search;
+        self.found_sent = None;
+        self.run_search();
+    }
+
+    /// Searches the current layout and sends the results if they changed. Before
+    /// the first layout there is nothing to measure; that layout runs it.
+    fn run_search(&mut self) {
+        let (Some(search), Some(key)) = (&self.search, self.key) else {
+            return;
+        };
+        let started = Instant::now();
+        let found = find::search(&self.doc, search, &self.quote);
+        if self
+            .found_sent
+            .as_ref()
+            .is_some_and(|(id, k, f)| *id == search.id && *k == key && *f == found)
+        {
+            return;
+        }
+        if self.timing {
+            eprintln!(
+                "[html] find: {} match(es) in {:.2} ms",
+                found.rects.len(),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        self.found_sent = Some((search.id, key, found.clone()));
+        self.send(ViewEvent::FindResults {
+            search: search.id,
+            key,
+            found,
+        });
     }
 
     fn apply_damage(&mut self, damage: Damage) {
