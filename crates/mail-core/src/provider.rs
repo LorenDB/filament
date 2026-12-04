@@ -19,6 +19,9 @@ pub struct SendDraft {
     /// The alias the message goes out as (From, and Reply-To when it has one),
     /// from `AccountConfig::alias_identity`. `None` sends as the account itself.
     pub identity: Option<crate::identity::Identity>,
+    /// A calendar part sent beside the text, as `(METHOD, iCalendar text)`: the
+    /// iTIP answer to an invitation (RFC 6047). `None` for other mail.
+    pub calendar: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

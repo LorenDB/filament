@@ -9,6 +9,7 @@ pub mod identity;
 pub mod imap_smtp;
 pub mod imap_worker;
 pub mod inbox_watch;
+pub mod invite;
 pub mod later;
 pub mod mime;
 pub mod mock;

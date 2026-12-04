@@ -1713,7 +1713,18 @@ pub fn guess_mime_type(path: &std::path::Path) -> &'static str {
 }
 
 fn guess_content_type(path: &std::path::Path) -> ContentType {
-    ContentType::parse(guess_mime_type(path)).unwrap_or(ContentType::TEXT_PLAIN)
+    let mime = guess_mime_type(path);
+    // A calendar file names its METHOD in its type too (RFC 6047), which is how
+    // the organizer's calendar knows an attached `invite.ics` is an answer.
+    if mime.starts_with("text/calendar")
+        && let Some(method) = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| crate::invite::calendar_method(&bytes))
+        && let Ok(ct) = ContentType::parse(&format!("{mime}; method={method}"))
+    {
+        return ct;
+    }
+    ContentType::parse(mime).unwrap_or(ContentType::TEXT_PLAIN)
 }
 
 /// Reads local file paths into [`crate::mime::ParsedAttachment`]s for storing in
@@ -1995,13 +2006,11 @@ fn build_message_with_parts(
         builder = builder.bcc(bcc_mb);
     }
 
+    let alternative = text_alternative(draft)?;
     let email = if attachments.is_empty() {
-        if let Some(html) = &draft.body_html {
+        if let Some(alternative) = alternative {
             builder
-                .multipart(MultiPart::alternative_plain_html(
-                    draft.body_text.clone(),
-                    html.clone(),
-                ))
+                .multipart(alternative)
                 .context("building multipart/alternative message")?
         } else {
             builder
@@ -2010,11 +2019,8 @@ fn build_message_with_parts(
                 .context("building plain MIME message")?
         }
     } else {
-        let mut mixed = if let Some(html) = &draft.body_html {
-            MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
-                draft.body_text.clone(),
-                html.clone(),
-            ))
+        let mut mixed = if let Some(alternative) = alternative {
+            MultiPart::mixed().multipart(alternative)
         } else {
             MultiPart::mixed().singlepart(SinglePart::plain(draft.body_text.clone()))
         };
@@ -2033,6 +2039,34 @@ fn build_message_with_parts(
             .context("building multipart/mixed message")?
     };
     Ok(email)
+}
+
+/// The text's multipart/alternative: the plain text, then its HTML version and
+/// the calendar part (`text/calendar; method=…`, as RFC 6047 puts an iTIP
+/// message beside the text) when the draft has them. `None` for plain text alone.
+fn text_alternative(draft: &SendDraft) -> anyhow::Result<Option<MultiPart>> {
+    if draft.body_html.is_none() && draft.calendar.is_none() {
+        return Ok(None);
+    }
+    let mut alternative =
+        MultiPart::alternative().singlepart(SinglePart::plain(draft.body_text.clone()));
+    if let Some(html) = &draft.body_html {
+        alternative = alternative.singlepart(SinglePart::html(html.clone()));
+    }
+    if let Some((method, ics)) = &draft.calendar {
+        let method = method.trim().to_ascii_uppercase();
+        anyhow::ensure!(
+            !method.is_empty()
+                && method
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid calendar method: {method}"
+        );
+        let ct = ContentType::parse(&format!("text/calendar; charset=utf-8; method={method}"))
+            .context("calendar part type")?;
+        alternative = alternative.singlepart(SinglePart::builder().header(ct).body(ics.clone()));
+    }
+    Ok(Some(alternative))
 }
 
 /// Body of a forwarded `message/rfc822` part. RFC 2046 allows only 7bit, 8bit or
@@ -2405,6 +2439,7 @@ mod tests {
             in_reply_to: Some("parent@example.org".to_string()),
             references: vec!["root@example.org".to_string(), "<parent@example.org>".to_string()],
             identity: None,
+            calendar: None,
         }
     }
 
@@ -2822,6 +2857,84 @@ mod tests {
         assert_eq!(parsed.attachments[1].meta.filename, "metrics.csv");
         assert_eq!(parsed.attachments[1].meta.mime_type, "text/csv");
         assert_eq!(parsed.attachments[1].bytes, b"a,b\n1,2\n");
+    }
+
+    #[test]
+    fn an_attached_calendar_answer_names_its_method() {
+        let dir = std::env::temp_dir().join(format!("filament-ics-method-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ics = dir.join("invite.ics");
+        let body = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:u\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(&ics, body).unwrap();
+        let mut d = draft();
+        d.attachments = vec![ics];
+        let raw = build_outgoing_message(&account(None), &d, "ics@example.com")
+            .unwrap()
+            .formatted();
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("Content-Type: text/calendar; charset=utf-8; method=REPLY"),
+            "{text}"
+        );
+        let parsed = parse_rfc822(&raw, "me", FolderRole::Sent, "Sent", 1, false, false);
+        assert_eq!(parsed.attachments[0].meta.filename, "invite.ics");
+        assert_eq!(parsed.attachments[0].bytes, body.as_bytes());
+    }
+
+    #[test]
+    fn a_calendar_answer_goes_beside_the_text() {
+        let ics = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:u\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mut d = draft();
+        d.body_text = "Ana Lima has accepted this invitation.".to_string();
+        d.calendar = Some(("reply".to_string(), ics.to_string()));
+        let raw = build_outgoing_message(&account(None), &d, "ics@example.com")
+            .unwrap()
+            .formatted();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("Content-Type: multipart/alternative"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Content-Type: text/calendar; charset=utf-8; method=REPLY"),
+            "{text}"
+        );
+        let parsed = parse_rfc822(&raw, "me", FolderRole::Sent, "Sent", 1, false, false);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].meta.filename, "invite.ics");
+        assert_eq!(parsed.attachments[0].bytes, ics.as_bytes());
+        assert!(
+            format!("{:?}", parsed.body_blocks).contains("has accepted"),
+            "the text still reads as the body"
+        );
+
+        // With an HTML version and a file, the alternative sits in the mixed part.
+        d.body_html = Some("<p>Accepted</p>".to_string());
+        let raw = build_outgoing_message_with_parts(
+            &account(None),
+            &d,
+            "ics@example.com",
+            &[("notes.txt".into(), "text/plain".into(), b"hi".to_vec())],
+        )
+        .unwrap()
+        .formatted();
+        let text = String::from_utf8_lossy(&raw);
+        let mixed = text.find("multipart/mixed").unwrap();
+        let alternative = text.find("multipart/alternative").unwrap();
+        let calendar = text.find("text/calendar").unwrap();
+        let html = text.find("text/html").unwrap();
+        assert!(mixed < alternative && html < calendar, "{text}");
+        assert_eq!(
+            parse_rfc822(&raw, "me", FolderRole::Sent, "Sent", 1, false, false)
+                .attachments
+                .len(),
+            2
+        );
+
+        d.calendar = Some(("REPLY\r\nX-Evil: 1".to_string(), ics.to_string()));
+        assert!(build_outgoing_message(&account(None), &d, "ics@example.com").is_err());
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod identities;
 mod image_attachments;
 mod image_viewer;
 mod ime;
+mod invite;
 mod keyboard;
 mod later;
 mod links;
@@ -1131,6 +1132,8 @@ pub struct MailApp {
     reader_width: f32,
     /// Decoded thumbnails of image attachments, and the thread decoding them.
     pictures: RefCell<image_attachments::Pictures>,
+    /// Meeting invitations read from calendar parts, and the answers given.
+    invites: RefCell<invite::Invites>,
     /// The full-window picture viewer, while open.
     image_viewer: Option<image_viewer::ImageViewer>,
     is_syncing: bool,
@@ -1650,6 +1653,7 @@ impl MailApp {
             layout_class: LayoutClass::Wide,
             reader_width: 0.0,
             pictures: RefCell::default(),
+            invites: RefCell::default(),
             image_viewer: None,
             is_syncing: false,
             spinner_frame: 0,
@@ -3976,6 +3980,7 @@ impl MailApp {
             references: outgoing.references,
             in_reply_to: outgoing.in_reply_to,
             identity: cfg.alias_identity(&outgoing.from),
+            calendar: None,
         };
         let origin = SendOrigin::QuickReply {
             thread_id: id,
@@ -4884,6 +4889,7 @@ impl MailApp {
             references: snapshot.references.clone(),
             in_reply_to: snapshot.in_reply_to.clone(),
             identity: cfg.alias_identity(&snapshot.from),
+            calendar: None,
         };
 
         if let Some(thread) = snapshot.reply_thread.clone() {
@@ -9431,6 +9437,7 @@ impl MailApp {
                 },
                 cx,
             )
+            .children(self.render_invite_card(msg, theme, cx))
             .child(body_el);
 
         let visible_attachments = msg.visible_attachments_indexed();

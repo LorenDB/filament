@@ -365,6 +365,41 @@ pub fn seed_store() -> MailStore {
                 ..Default::default()
             }],
         },
+        // An answer to an invitation Jordan sent.
+        Thread {
+            id: "thr-11".to_string(),
+            account_id: "mail".to_string(),
+            folder: FolderRole::Inbox,
+            imap_mailbox: None,
+            subject: "Accepted: Q4 planning review".to_string(),
+            snippet: "Priya Shah has accepted this invitation.".to_string(),
+            last_timestamp: "Yesterday".to_string(),
+            unread: false,
+            flagged: false,
+            messages: vec![Message {
+                id: "msg-113".to_string(),
+                from: Address::new("Priya Shah", "priya@northwind.example"),
+                to: vec![Address::new("Jordan Hale", "jordan@northwind.example")],
+                cc: vec![],
+                timestamp: "Yesterday 16:20".to_string(),
+                body_blocks: vec![BodyBlock::Paragraph(
+                    "Priya Shah has accepted this invitation.".to_string(),
+                )],
+                raw_html: None,
+                has_remote_images: false,
+                attachments: vec![Attachment {
+                    filename: "invite.ics".to_string(),
+                    mime_type: "text/calendar".to_string(),
+                    size_bytes: demo_calendar("msg-113").map_or(0, |ics| ics.len() as u64),
+                    ..Default::default()
+                }],
+                imap_uid: None,
+                imap_mailbox: None,
+                message_id: Some("q4-review-accepted@northwind.example".to_string()),
+                sort_epoch: 16,
+                ..Default::default()
+            }],
+        },
         Thread {
             id: "thr-5".to_string(),
             account_id: "gmail".to_string(),
@@ -420,13 +455,15 @@ pub fn seed_store() -> MailStore {
                 ..Default::default()
             }],
         },
+        // A meeting invitation: Alex asks Jordan's Outlook address to a weekly review.
         Thread {
             id: "thr-6".to_string(),
             account_id: "outlook".to_string(),
             folder: FolderRole::Inbox,
             imap_mailbox: None,
-            subject: "Design review — Tuesday at 10:30".to_string(),
-            snippet: "Conference room B. The latest pages are attached.".to_string(),
+            subject: "Invitation: Design review".to_string(),
+            snippet: "Let's walk through the visitor guide pages before they go to print."
+                .to_string(),
             last_timestamp: "Nov 24".to_string(),
             unread: false,
             flagged: false,
@@ -434,23 +471,26 @@ pub fn seed_store() -> MailStore {
                 id: "msg-107".to_string(),
                 from: Address::new("Alex Rivera", "alex@studio.example"),
                 to: vec![Address::new("Jordan Hale", "jordan@outlook.example")],
-                cc: vec![],
+                cc: vec![Address::new("Priya Shah", "priya@northwind.example")],
                 timestamp: "Nov 24 11:30".to_string(),
-                body_blocks: vec![BodyBlock::Paragraph(
-                    "Design review is Tuesday at 10:30 in conference room B. The latest pages are attached. Reply if you need to move it."
-                        .to_string(),
-                )],
+                body_blocks: vec![
+                    BodyBlock::Paragraph(
+                        "Let's walk through the visitor guide pages before they go to print. Join from the Meet link, or come by conference room B if you are at the studio."
+                            .to_string(),
+                    ),
+                    BodyBlock::Paragraph("Alex".to_string()),
+                ],
                 raw_html: None,
                 has_remote_images: false,
                 attachments: vec![Attachment {
-                    filename: "review.ics".to_string(),
+                    filename: "invite.ics".to_string(),
                     mime_type: "text/calendar".to_string(),
-                    size_bytes: 1_240,
+                    size_bytes: demo_calendar("msg-107").map_or(0, |ics| ics.len() as u64),
                     ..Default::default()
                 }],
                 imap_uid: None,
                 imap_mailbox: None,
-                message_id: None,
+                message_id: Some("design-review-invite@studio.example".to_string()),
                 sort_epoch: 15,
                 ..Default::default()
             }],
@@ -640,15 +680,125 @@ fn demo_image_attachments(message_id: &str) -> Vec<Attachment> {
 
 /// The bytes of a sample message's attachment, as
 /// [`crate::MailDb::load_attachment_by_index`] gives a cached one's: its media
-/// type and contents. Only the sample pictures have bytes; the other sample
-/// attachments (the PDFs) are names only.
+/// type and contents. Only the sample pictures and invitations have bytes; the
+/// other sample attachments (the PDFs) are names only.
 pub fn attachment_bytes(message_id: &str, part_index: usize) -> Option<(String, Vec<u8>)> {
+    if part_index == 0
+        && let Some(ics) = demo_calendar(message_id)
+    {
+        return Some(("text/calendar".to_string(), ics.into_bytes()));
+    }
     let img = DEMO_IMAGES
         .iter()
         .find(|img| img.message_id == message_id && img.part_index == part_index)?;
     let mut canvas = Canvas::new(img.width, img.height, 0xffffff);
     (img.draw)(&mut canvas);
     Some(("image/png".to_string(), canvas.png()))
+}
+
+/// The calendar part of a sample invitation (`msg-107`) or answer (`msg-113`),
+/// dated a few days ahead so the reader always shows a meeting still to come.
+fn demo_calendar(message_id: &str) -> Option<String> {
+    use jiff::civil::Weekday;
+    let today = jiff::Zoned::now().date();
+    // The first `weekday` at least `min_days` after today.
+    let next = |min_days: i64, weekday: Weekday| {
+        today
+            .checked_add(jiff::Span::new().days(min_days - 1))
+            .and_then(|day| day.nth_weekday(1, weekday))
+            .ok()
+    };
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let lines: Vec<String> = match message_id {
+        "msg-107" => {
+            let day = next(2, Weekday::Tuesday)?.strftime("%Y%m%d").to_string();
+            [
+                "BEGIN:VCALENDAR",
+                "PRODID:-//Google Inc//Google Calendar 70.9054//EN",
+                "VERSION:2.0",
+                "CALSCALE:GREGORIAN",
+                "METHOD:REQUEST",
+                "BEGIN:VTIMEZONE",
+                "TZID:America/Los_Angeles",
+                "X-LIC-LOCATION:America/Los_Angeles",
+                "BEGIN:DAYLIGHT",
+                "TZOFFSETFROM:-0800",
+                "TZOFFSETTO:-0700",
+                "TZNAME:PDT",
+                "DTSTART:19700308T020000",
+                "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU",
+                "END:DAYLIGHT",
+                "BEGIN:STANDARD",
+                "TZOFFSETFROM:-0700",
+                "TZOFFSETTO:-0800",
+                "TZNAME:PST",
+                "DTSTART:19701101T020000",
+                "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU",
+                "END:STANDARD",
+                "END:VTIMEZONE",
+                "BEGIN:VEVENT",
+                format!("DTSTART;TZID=America/Los_Angeles:{day}T103000").as_str(),
+                format!("DTEND;TZID=America/Los_Angeles:{day}T113000").as_str(),
+                "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=4",
+                format!("DTSTAMP:{stamp}").as_str(),
+                "ORGANIZER;CN=Alex Rivera:mailto:alex@studio.example",
+                "UID:design-review-4f1c@studio.example",
+                "ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED;CN=Alex Rivera:mailto:alex@studio.example",
+                "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Jordan Hale:",
+                " mailto:jordan@outlook.example",
+                "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Priya Shah:mailto:priya@",
+                " northwind.example",
+                "ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=TENTATIVE;CN=Sam Okafor:mailto:sam@st",
+                " udio.example",
+                "ATTENDEE;CUTYPE=ROOM;ROLE=NON-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Conference r",
+                " oom B:mailto:room-b@studio.example",
+                "X-GOOGLE-CONFERENCE:https://meet.google.com/xvf-qpzr-kdm",
+                "DESCRIPTION:Walk through the visitor guide pages before they go to print.\\n",
+                " \\nJoin with Google Meet: https://meet.google.com/xvf-qpzr-kdm",
+                "LOCATION:Conference room B\\, https://meet.google.com/xvf-qpzr-kdm",
+                "SEQUENCE:0",
+                "STATUS:CONFIRMED",
+                "SUMMARY:Design review",
+                "TRANSP:OPAQUE",
+                "END:VEVENT",
+                "END:VCALENDAR",
+            ]
+            .map(str::to_string)
+            .to_vec()
+        }
+        "msg-113" => {
+            let start = next(1, Weekday::Friday)?
+                .at(10, 30, 0, 0)
+                .to_zoned(jiff::tz::TimeZone::system())
+                .ok()?
+                .timestamp();
+            let end = start.checked_add(jiff::Span::new().hours(1)).ok()?;
+            let utc = |t: jiff::Timestamp| t.strftime("%Y%m%dT%H%M%SZ").to_string();
+            [
+                "BEGIN:VCALENDAR",
+                "PRODID:-//Apple Inc.//macOS 15.1//EN",
+                "VERSION:2.0",
+                "METHOD:REPLY",
+                "BEGIN:VEVENT",
+                format!("DTSTART:{}", utc(start)).as_str(),
+                format!("DTEND:{}", utc(end)).as_str(),
+                format!("DTSTAMP:{stamp}").as_str(),
+                "UID:q4-review-91d2@northwind.example",
+                "SEQUENCE:1",
+                "SUMMARY:Q4 planning review",
+                "ORGANIZER;CN=Jordan Hale:mailto:jordan@northwind.example",
+                "ATTENDEE;PARTSTAT=ACCEPTED;CN=Priya Shah:mailto:priya@northwind.example",
+                "END:VEVENT",
+                "END:VCALENDAR",
+            ]
+            .map(str::to_string)
+            .to_vec()
+        }
+        _ => return None,
+    };
+    Some(lines.join("\r\n") + "\r\n")
 }
 
 /// An RGB picture drawn from rectangles and gradients.
@@ -906,6 +1056,50 @@ mod tests {
             assert!(bytes.ends_with(&[0xae, 0x42, 0x60, 0x82]), "IEND's CRC");
         }
         assert!(attachment_bytes("msg-101", 0).is_none());
+    }
+
+    #[test]
+    fn sample_invitations_read_as_calendar_parts() {
+        use crate::invite::{self, Method, PartStat};
+        let store = seed_store();
+        let attached = |id: &str| {
+            let msg = store
+                .threads
+                .iter()
+                .flat_map(|t| &t.messages)
+                .find(|m| m.id == id)
+                .unwrap();
+            let att = &msg.attachments[0];
+            assert!(invite::is_calendar_attachment(
+                &att.mime_type,
+                &att.filename
+            ));
+            let (mime, bytes) = attachment_bytes(id, 0).unwrap();
+            assert_eq!(mime, "text/calendar");
+            assert_eq!(bytes.len() as u64, att.size_bytes);
+            invite::parse(&bytes).unwrap()
+        };
+
+        let request = attached("msg-107");
+        assert_eq!(request.method, Method::Request);
+        let mine = ["jordan@outlook.example".to_string()];
+        assert!(request.asks(&mine));
+        assert_eq!(
+            request.join_url().as_deref(),
+            Some("https://meet.google.com/xvf-qpzr-kdm")
+        );
+        assert!(matches!(request.start, Some(invite::EventTime::At { .. })));
+        let reply = invite::build_reply(&request, "jordan@outlook.example", PartStat::Accepted);
+        assert_eq!(reply.unwrap().subject, "Accepted: Design review");
+
+        let answer = attached("msg-113");
+        assert_eq!(answer.method, Method::Reply);
+        assert_eq!(
+            answer
+                .reply_line(&["jordan@northwind.example".to_string()])
+                .as_deref(),
+            Some("Priya Shah accepted")
+        );
     }
 
     #[test]

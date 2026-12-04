@@ -999,6 +999,7 @@ mod tests {
             in_reply_to: None,
             references: Vec::new(),
             identity: None,
+            calendar: None,
         };
         let built = build_message(&cfg, &draft, OutboxDraft::default(), Some(42)).unwrap();
         let wire = String::from_utf8_lossy(&built.raw).to_string();

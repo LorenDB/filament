@@ -100,6 +100,11 @@ impl TimeCtx {
             String::new()
         }
     }
+
+    /// How this frame writes times.
+    pub(super) fn style(&self) -> TimeStyle {
+        self.style
+    }
 }
 
 impl MailApp {

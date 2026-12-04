@@ -423,6 +423,9 @@ pub fn parse_rfc822(
             .or_else(|| {
                 if mime_type.eq_ignore_ascii_case("message/rfc822") {
                     Some("message.eml".to_string())
+                } else if mime_type.eq_ignore_ascii_case("text/calendar") {
+                    // An invitation's calendar part, sent beside the text.
+                    Some("invite.ics".to_string())
                 } else {
                     content_id.clone()
                 }
@@ -474,6 +477,69 @@ pub fn parse_rfc822(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invitations_calendar_parts_are_kept_as_attachments() {
+        // As Google sends one: the calendar beside the text in the alternative,
+        // and again as a named file.
+        let raw = "From: Ana Lima <ana@example.com>\r\n\
+            To: me@example.org\r\n\
+            Subject: Invitation: Standup\r\n\
+            Message-ID: <inv-1@example.com>\r\n\
+            MIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"outer\"\r\n\
+            \r\n\
+            --outer\r\n\
+            Content-Type: multipart/alternative; boundary=\"alt\"\r\n\
+            \r\n\
+            --alt\r\n\
+            Content-Type: text/plain; charset=UTF-8\r\n\
+            \r\n\
+            You have been invited to Standup.\r\n\
+            --alt\r\n\
+            Content-Type: text/calendar; charset=UTF-8; method=REQUEST\r\n\
+            \r\n\
+            BEGIN:VCALENDAR\r\n\
+            METHOD:REQUEST\r\n\
+            BEGIN:VEVENT\r\n\
+            UID:standup-1@example.com\r\n\
+            END:VEVENT\r\n\
+            END:VCALENDAR\r\n\
+            --alt--\r\n\
+            --outer\r\n\
+            Content-Type: application/ics; name=\"invite.ics\"\r\n\
+            Content-Disposition: attachment; filename=\"invite.ics\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            QkVHSU46VkNBTEVOREFSDQpNRVRIT0Q6UkVRVUVTVA0KRU5EOlZDQUxFTkRBUg0K\r\n\
+            --outer--\r\n";
+        let parsed = parse_rfc822(
+            raw.as_bytes(),
+            "me",
+            FolderRole::Inbox,
+            "INBOX",
+            1,
+            true,
+            false,
+        );
+        let calendars: Vec<_> = parsed
+            .attachments
+            .iter()
+            .filter(|a| crate::invite::is_calendar_attachment(&a.meta.mime_type, &a.meta.filename))
+            .collect();
+        assert_eq!(calendars.len(), 2, "{:?}", parsed.attachments);
+        assert_eq!(calendars[0].meta.mime_type, "text/calendar");
+        assert_eq!(calendars[0].meta.filename, "invite.ics");
+        let invite = crate::invite::parse(&calendars[0].bytes).unwrap();
+        assert_eq!(invite.uid, "standup-1@example.com");
+        assert!(
+            parsed
+                .body_blocks
+                .iter()
+                .all(|b| !format!("{b:?}").contains("BEGIN:VCALENDAR")),
+            "the calendar is not read as text"
+        );
+    }
 
     #[test]
     fn normalize_subject_strips_reply_and_forward_prefixes() {

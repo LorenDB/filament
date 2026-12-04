@@ -186,6 +186,7 @@ fn send_draft_of(entry: &OutboxEntry, cfg: &AccountConfig) -> SendDraft {
         in_reply_to: d.in_reply_to.clone(),
         references: d.references.clone(),
         identity: cfg.alias_identity(&d.from),
+        calendar: None,
     }
 }
 
@@ -443,7 +444,7 @@ impl MailApp {
         }
     }
 
-    fn outbox_account(&self, account_id: &str) -> Option<AccountConfig> {
+    pub(super) fn outbox_account(&self, account_id: &str) -> Option<AccountConfig> {
         if self.demo_mode {
             let acc = self.store.account_by_id(account_id)?;
             let mut cfg = AccountConfig::imap_preset(acc.id.clone(), acc.email.clone());
@@ -864,6 +865,7 @@ impl MailApp {
             in_reply_to: snapshot.in_reply_to.clone(),
             references: snapshot.references.clone(),
             identity: None,
+            calendar: None,
         };
         let origin = SendOrigin::Compose(snapshot);
         let keep = keep_for_outbox(&draft, &origin);
@@ -1305,6 +1307,7 @@ fn seed_demo_outbox(db: &MailDb, acc: &mail_core::Account, now: i64, tomorrow: O
             in_reply_to: None,
             references: Vec::new(),
             identity: None,
+            calendar: None,
         };
         let keep = OutboxDraft {
             to: to.to_string(),
@@ -1382,6 +1385,7 @@ mod tests {
             in_reply_to: snap.in_reply_to.clone(),
             references: snap.references.clone(),
             identity: None,
+            calendar: None,
         }
     }
 

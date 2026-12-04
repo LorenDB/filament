@@ -564,6 +564,7 @@ mod tests {
             in_reply_to: None,
             references: Vec::new(),
             identity: None,
+            calendar: None,
         };
         assert_eq!(draft.sender(&acc).display_full(), "Work <me@example.com>");
         draft.identity = Some(Identity {

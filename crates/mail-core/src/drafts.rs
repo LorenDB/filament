@@ -191,6 +191,7 @@ impl DraftContent {
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             identity: None,
+            calendar: None,
         }
     }
 }
@@ -640,6 +641,7 @@ mod tests {
             in_reply_to: Some("<parent@x.com>".into()),
             references: vec!["<root@x.com>".into(), "<parent@x.com>".into()],
             identity: None,
+            calendar: None,
         };
         let from = Address::new("Me", "me@example.com");
         let id = db

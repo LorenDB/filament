@@ -270,6 +270,7 @@ impl MailApp {
             references: Vec::new(),
             in_reply_to: None,
             identity: cfg.alias_identity(&dialog.address),
+            calendar: None,
         };
         self.sends_in_flight += 1;
         self.set_status(format!(

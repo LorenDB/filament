@@ -487,6 +487,7 @@ impl MailApp {
         origin: SendOrigin,
         cx: &mut Context<Self>,
     ) -> Unsent {
+        self.invite_answer_unsent(draft);
         match origin {
             SendOrigin::Compose(snap) => {
                 let busy = self.compose_open
