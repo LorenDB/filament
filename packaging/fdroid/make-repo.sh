@@ -56,9 +56,18 @@ done
 
 # SHA-256 of a key's certificate: for the app key, what apksigner reports for a
 # signed APK; for the repository key, the fingerprint F-Droid checks.
+# keytool prints its errors on stdout, so they would vanish into sha256sum.
 cert_sha256() {
-  keytool -exportcert -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$1" |
-    sha256sum | cut -d' ' -f1
+  local cert out
+  cert=$(mktemp)
+  if ! out=$(keytool -exportcert -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+    -alias "$1" -file "$cert" 2>&1); then
+    rm -f "$cert"
+    echo "could not read the key '$1' from $keystore: $out" >&2
+    exit 1
+  fi
+  sha256sum "$cert" | cut -d' ' -f1
+  rm -f "$cert"
 }
 app_cert=$(cert_sha256 "$app_alias")
 fingerprint=$(cert_sha256 "$repo_alias" | tr '[:lower:]' '[:upper:]')

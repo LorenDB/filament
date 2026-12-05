@@ -252,10 +252,20 @@ jobs:
         if: env.HAS_ANDROID_KEY == 'true'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          (umask 077 && base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$RUNNER_TEMP/android.keystore")
-          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/android.keystore" >> "$GITHUB_ENV"
+          keystore=$RUNNER_TEMP/android.keystore
+          (umask 077 && base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$keystore")
+          # Both keys must open with the password, or the build and the
+          # F-Droid repository fail later with less to go on.
+          for alias in filamentmail fdroid; do
+            if ! out=$(keytool -list -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$alias" 2>&1); then
+              echo "::error::The key '$alias' can't be read from ANDROID_KEYSTORE_BASE64 with ANDROID_KEYSTORE_PASSWORD (${out//$'\n'/ }). Set both secrets again from the same keystore; see packaging/fdroid/README.md."
+              exit 1
+            fi
+          done
+          echo "ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
 
       - name: Note the missing signing key
         if: env.HAS_ANDROID_KEY != 'true'
