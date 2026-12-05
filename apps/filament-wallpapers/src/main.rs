@@ -11,6 +11,7 @@ mod config;
 mod controls;
 mod portal;
 mod preview;
+mod settings;
 mod ui;
 
 use app::{DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, WallpapersApp};

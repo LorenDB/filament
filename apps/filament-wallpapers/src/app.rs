@@ -95,6 +95,8 @@ pub struct WallpapersApp {
     pub size_choice: Option<(u32, u32)>,
     pub screen: Option<(u32, u32)>,
     pub focused: Control,
+    /// The Settings dialog (`settings.rs`) is open.
+    pub settings_open: bool,
     pub view: View,
     /// Centre of the 1:1 view, as fractions of the wallpaper.
     pub centre: (f32, f32),
@@ -201,6 +203,7 @@ impl WallpapersApp {
             last_edit: None,
             screen: None,
             focused: Control::Foreground,
+            settings_open: false,
             view: View::Fit,
             centre: (0.5, 0.5),
             generation: 0,
@@ -1097,12 +1100,27 @@ impl WallpapersApp {
         .detach();
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.toggle();
-        self.theme_pref = match self.theme_mode {
+    pub fn theme_pref(&self) -> ThemePreference {
+        self.theme_pref
+    }
+
+    /// Ctrl+Shift+T: the other of Light and Dark.
+    pub fn toggle_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let pref = match self.theme_mode.toggle() {
             ThemeMode::Dark => ThemePreference::Dark,
             ThemeMode::Light => ThemePreference::Light,
         };
+        self.set_theme_preference(pref, window, cx);
+    }
+
+    pub fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_pref = pref;
+        self.theme_mode = pref.resolve(window.appearance());
         self.schedule_save(cx);
         cx.notify();
     }
@@ -1122,6 +1140,12 @@ impl WallpapersApp {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         if ks.modifiers.alt {
+            return;
+        }
+        // The Settings dialog takes every key while it is open.
+        if self.settings_open {
+            self.settings_key(ks, window, cx);
+            cx.stop_propagation();
             return;
         }
         // A button tabbed to: Tab moves on, back round into the panel after the last
@@ -1157,7 +1181,8 @@ impl WallpapersApp {
             (true, "o") => self.open_recipe_dialog(cx),
             (true, "e") => self.export_sizes_dialog(cx),
             (true, "b") => self.set_wallpaper(cx),
-            (true, "t") if shift => self.toggle_theme(cx),
+            (true, "t") if shift => self.toggle_theme(window, cx),
+            (true, ",") => self.open_settings(cx),
             (true, "q" | "w") => self.close(window),
             (false, "up" | "k") => self.move_focus(-1, cx),
             (false, "down" | "j") => self.move_focus(1, cx),

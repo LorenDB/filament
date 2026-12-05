@@ -6,8 +6,8 @@ use crate::controls::{self, Control, Section};
 use crate::preview::{self, Job, Target, View};
 use filament_ui::FlFocusRoot;
 use filament_ui::{
-    ButtonVariant, FONT_MONO, FONT_SANS, FilamentTheme, Icon, ThemeMode, fl_button, fl_icon_button,
-    fl_kbd, fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
+    ButtonVariant, FONT_MONO, FONT_SANS, FilamentTheme, Icon, fl_button, fl_icon_button, fl_kbd,
+    fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
 };
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, CursorStyle, Decorations, Div, ElementId, FontWeight,
@@ -253,19 +253,19 @@ impl WallpapersApp {
             )
             .child(
                 fl_icon_button(
-                    "btn-theme",
-                    if self.theme_mode == ThemeMode::Dark {
-                        Icon::Sun
+                    "btn-settings",
+                    Icon::Settings,
+                    "Settings",
+                    Some("Ctrl+,".into()),
+                    if self.settings_open {
+                        ButtonVariant::Secondary
                     } else {
-                        Icon::Moon
+                        ButtonVariant::Ghost
                     },
-                    "Toggle theme",
-                    Some("Ctrl+Shift+T".into()),
-                    ButtonVariant::Ghost,
                     None,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
             .when(is_csd, |d| {
                 d.child(fl_window_controls(
@@ -960,6 +960,9 @@ impl Render for WallpapersApp {
         let (l, t, r, b) =
             filament_ui::csd_edge_insets(window.window_decorations(), window.is_maximized());
         let has_inset = [l, t, r, b].iter().any(|v| *v > px(0.0));
+        // Built first: what is under the dialog stays out of Tab order.
+        let settings = self.settings_open.then(|| self.render_settings(&theme, cx));
+        let _inert = filament_ui::fl_inert_scope(self.settings_open);
 
         let frame = div()
             .id("filament-wallpapers-root")
@@ -972,6 +975,7 @@ impl Render for WallpapersApp {
                 cx.listener(|this, _, _, cx| this.end_drag(cx)),
             )
             .size_full()
+            .relative()
             .overflow_hidden()
             .bg(theme.bg)
             .text_color(theme.ink)
@@ -991,7 +995,8 @@ impl Render for WallpapersApp {
                     .child(self.render_panel(&theme, cx))
                     .child(self.render_preview(&theme, cx)),
             )
-            .child(self.render_status_bar(&theme, window));
+            .child(self.render_status_bar(&theme, window))
+            .children(settings);
 
         fl_window_resize_frame(frame, window)
     }

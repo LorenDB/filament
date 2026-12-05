@@ -1,10 +1,12 @@
 //! The settings window: an app list on the left and, for the selected app,
-//! its switch, options, tools and how to connect a client.
+//! its switch, options, tools and how to connect a client; below the apps, the
+//! Activity page and the window's Appearance.
 //!
 //! Every change is saved at once. Running servers read the file before each
 //! request, so agents see a change on their next call.
 
 mod activity;
+mod appearance;
 
 use crate::apps::{AppKind, Options};
 use crate::config::McpConfig;
@@ -14,13 +16,13 @@ use activity::ActivityState;
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, FONT_MONO, FONT_SANS, FieldSlot,
     FilamentTheme, FlFocusRoot, Icon, StatusKind, ThemeMode, ThemePreference, canonical_key,
-    fl_button, fl_button_with_icon, fl_icon_button, fl_kbd, fl_status_square, fl_window_controls,
-    fl_window_resize_frame, fl_yscroll_overlay,
+    fl_button, fl_button_with_icon, fl_icon_button, fl_kbd, fl_setting_row, fl_status_square,
+    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Decorations, Div, Entity, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, Task, Window, WindowControlArea,
-    div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Decorations, Div, ElementId, Entity, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, Stateful, Task,
+    Window, WindowControlArea, div, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,6 +32,15 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 480.0);
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (920.0, 680.0);
 const RAIL_WIDTH: f32 = 236.0;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
+
+/// What the right side of the window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// The selected app's switch, options, tools and how to connect.
+    App,
+    Activity,
+    Appearance,
+}
 
 /// What the settings window knows about an app, worked out off the UI thread.
 #[derive(Clone)]
@@ -149,7 +160,7 @@ pub struct McpApp {
     notice_task: Option<Task<()>>,
     page_scroll: ScrollHandle,
     launch: Launch,
-    /// The Activity page, and whether it is the one showing.
+    page: Page,
     activity: ActivityState,
 }
 
@@ -181,6 +192,7 @@ impl McpApp {
             notice_task: None,
             page_scroll: ScrollHandle::new(),
             launch: Launch::detect(),
+            page: Page::App,
             activity: ActivityState::new(activity::log_paths()),
         };
         app.refresh_status(cx);
@@ -324,8 +336,8 @@ impl McpApp {
     }
 
     fn select(&mut self, app: AppKind, cx: &mut Context<Self>) {
-        if self.selected != app || self.activity.open {
-            self.activity.open = false;
+        if self.selected != app || self.page != Page::App {
+            self.page = Page::App;
             self.selected = app;
             self.page_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
             cx.notify();
@@ -333,30 +345,41 @@ impl McpApp {
     }
 
     fn select_step(&mut self, step: isize, cx: &mut Context<Self>) {
-        // The Activity page follows the apps.
+        // The Activity and Appearance pages follow the apps.
         let all = AppKind::ALL;
-        let at = match self.activity.open {
-            true => all.len(),
-            false => all.iter().position(|a| *a == self.selected).unwrap_or(0),
+        let at = match self.page {
+            Page::App => all.iter().position(|a| *a == self.selected).unwrap_or(0),
+            Page::Activity => all.len(),
+            Page::Appearance => all.len() + 1,
         } as isize;
-        let next = (at + step).clamp(0, all.len() as isize) as usize;
+        let next = (at + step).clamp(0, all.len() as isize + 1) as usize;
         match all.get(next) {
             Some(app) => self.select(*app, cx),
-            None => self.show_activity(cx),
+            None if next == all.len() => self.show_activity(cx),
+            None => self.show_appearance(cx),
         }
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let mode = self.theme_mode.toggle();
-        self.theme_mode = mode;
-        self.theme_pref = match mode {
+    /// Ctrl+Shift+T: the other of Light and Dark.
+    fn toggle_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let pref = match self.theme_mode.toggle() {
             ThemeMode::Dark => ThemePreference::Dark,
             ThemeMode::Light => ThemePreference::Light,
         };
-        let pref = self.theme_pref.as_config_str().to_string();
+        self.set_theme_preference(pref, window, cx);
+    }
+
+    fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_pref = pref;
+        self.theme_mode = pref.resolve(window.appearance());
         self.sync_field_theme(cx);
         if self.config_error.is_none() {
-            self.config.theme = pref;
+            self.config.theme = pref.as_config_str().to_string();
             let _ = self.config.save_to(&self.settings_path);
         }
         cx.notify();
@@ -422,7 +445,7 @@ impl McpApp {
                 true
             }
             (false, false, "escape") if self.cancel_clear_activity(cx) => true,
-            (false, false, "space") if !self.activity.open => {
+            (false, false, "space") if self.page == Page::App => {
                 self.toggle_app(self.selected, cx);
                 true
             }
@@ -445,7 +468,7 @@ impl McpApp {
                 true
             }
             (true, true, "t") => {
-                self.toggle_theme(cx);
+                self.toggle_theme(window, cx);
                 true
             }
             (true, false, "q" | "w") => {
@@ -488,22 +511,6 @@ impl McpApp {
                     this.refresh_status(cx);
                     this.show_notice("Checked again", cx);
                 })),
-            )
-            .child(
-                fl_icon_button(
-                    "btn-theme",
-                    if self.theme_mode == ThemeMode::Dark {
-                        Icon::Sun
-                    } else {
-                        Icon::Moon
-                    },
-                    "Toggle theme",
-                    Some("Ctrl+Shift+T".into()),
-                    ButtonVariant::Ghost,
-                    None,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
             )
             .when(is_csd, |d| {
                 d.child(fl_window_controls(
@@ -567,62 +574,26 @@ impl McpApp {
         let mut list = div().flex().flex_col().gap(px(2.0));
         for app in AppKind::ALL {
             let on = self.config_error.is_none() && app.enabled(&self.config);
-            let selected = app == self.selected && !self.activity.open;
+            let selected = app == self.selected && self.page == Page::App;
             let problem = on && self.status.get(&app).is_some_and(|s| !s.health.ok);
+            let mark = fl_status_square(
+                match (on, problem) {
+                    (false, _) => StatusKind::Idle,
+                    (true, true) => StatusKind::Warning,
+                    (true, false) => StatusKind::Active,
+                },
+                theme,
+            );
             list = list.child(
-                div()
-                    .id(SharedString::from(format!("rail-{}", app.id())))
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .border_l_2()
-                    .border_color(if selected {
-                        theme.sig
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(selected, |d| d.bg(theme.selected))
-                    .hover(move |s| {
-                        s.bg(if selected {
-                            theme.selected
-                        } else {
-                            theme.hover
-                        })
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(app, cx)))
-                    .child(fl_status_square(
-                        match (on, problem) {
-                            (false, _) => StatusKind::Idle,
-                            (true, true) => StatusKind::Warning,
-                            (true, false) => StatusKind::Active,
-                        },
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme.sz(13.0))
-                            .font_weight(if selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected { theme.ink } else { theme.mute })
-                            .truncate()
-                            .child(app.title()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.sz(11.5))
-                            .text_color(theme.mute)
-                            .child(if on { "On" } else { "Off" }),
-                    ),
+                rail_entry(
+                    SharedString::from(format!("rail-{}", app.id())),
+                    selected,
+                    mark,
+                    app.title(),
+                    if on { "On" } else { "Off" },
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select(app, cx))),
             );
         }
 
@@ -643,7 +614,8 @@ impl McpApp {
                     .border_color(theme.line)
                     .child(section_label("APPS", theme).px(px(14.0)).pt(px(14.0)))
                     .child(list)
-                    .child(self.render_activity_rail(theme, cx)),
+                    .child(self.render_activity_rail(theme, cx))
+                    .child(self.render_appearance_rail(theme, cx)),
             )
             // The Braille field shows through this empty stretch.
             .child(
@@ -685,8 +657,10 @@ impl McpApp {
     }
 
     fn render_page(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
-        if self.activity.open {
-            return self.render_activity_page(theme, cx);
+        match self.page {
+            Page::App => {}
+            Page::Activity => return self.render_activity_page(theme, cx),
+            Page::Appearance => return self.render_appearance_page(theme, cx),
         }
         let app = self.selected;
         let on = self.config_error.is_none() && app.enabled(&self.config);
@@ -879,7 +853,7 @@ impl McpApp {
 
     fn render_mail_settings(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> AnyElement {
         let fetch = self.config.mail.fetch_from_server;
-        setting_row(
+        fl_setting_row(
             "Fetch from the mail server",
             "Lets get_message_source and export_message download a message's original source \
              over IMAP, read-only, so it stays unread. Off keeps agents to what Filament Mail \
@@ -968,7 +942,7 @@ impl McpApp {
         div()
             .flex()
             .flex_col()
-            .child(setting_row(
+            .child(fl_setting_row(
                 "Recent files",
                 "Also share the files Filament Edit lists as recently opened, wherever they are.",
                 switch("set-edit-recent", recent, theme)
@@ -978,7 +952,7 @@ impl McpApp {
                     .into_any_element(),
                 theme,
             ))
-            .child(setting_row(
+            .child(fl_setting_row(
                 "Shared folders",
                 "Agents can read the Markdown and text documents in these folders and the \
                  folders inside them, except hidden and build folders, as Filament Edit's \
@@ -1169,41 +1143,61 @@ fn section_owned(label: String, theme: &FilamentTheme, body: AnyElement) -> Div 
         .child(body)
 }
 
-fn setting_row(
-    title: &'static str,
-    detail: &'static str,
-    control: AnyElement,
+/// A row of the rail: a mark, the label, and a short detail at the right.
+fn rail_entry(
+    id: impl Into<ElementId>,
+    selected: bool,
+    mark: Div,
+    label: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
     theme: &FilamentTheme,
-) -> Div {
+) -> Stateful<Div> {
+    let theme = *theme;
     div()
-        .py(px(11.0))
+        .id(id)
+        .w_full()
+        .px(px(12.0))
+        .py(px(9.0))
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(16.0))
+        .gap(px(10.0))
+        .cursor_pointer()
+        .border_l_2()
+        .border_color(if selected {
+            theme.sig
+        } else {
+            gpui::transparent_black()
+        })
+        .when(selected, |d| d.bg(theme.selected))
+        .hover(move |s| {
+            s.bg(if selected {
+                theme.selected
+            } else {
+                theme.hover
+            })
+        })
+        .child(mark)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_color(theme.ink)
-                        .text_size(theme.sz(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_color(theme.mute)
-                        .text_size(theme.sz(12.0))
-                        .child(detail),
-                ),
+                .text_size(theme.sz(13.0))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { theme.ink } else { theme.mute })
+                .truncate()
+                .child(label.into()),
         )
-        .child(control)
+        .child(
+            div()
+                .text_size(theme.sz(11.5))
+                .text_color(theme.mute)
+                .child(detail.into()),
+        )
 }
 
 /// An On/Off button, as in Filament Mail's settings.

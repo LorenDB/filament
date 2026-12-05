@@ -8,13 +8,13 @@ use crate::workspace::{
 };
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, DRAG_TICK,
-    DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, ICON_SIZE, Icon, InputKeyOutcome,
-    MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit,
-    StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key,
-    clamp_zoom_percent, csd_edge_insets, fl_button, fl_button_with_icon, fl_icon, fl_icon_button,
-    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_square_button, fl_status_square,
-    fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
-    menu_first_selectable, menu_step,
+    DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT,
+    MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit, StatusKind, TextBuffer,
+    ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent,
+    csd_edge_insets, fl_button, fl_button_with_icon, fl_icon, fl_icon_button,
+    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square, fl_tooltip,
+    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay, menu_first_selectable,
+    menu_step,
 };
 use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
 use futures::StreamExt;
@@ -45,6 +45,7 @@ mod links;
 mod paste_image;
 mod quick_open;
 mod session;
+mod settings;
 
 use file_ops::TreeTarget;
 
@@ -52,9 +53,7 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (640.0, 440.0);
 /// Height of a row in the sidebar's open-documents list: tall enough for a
 /// finger on its close button.
 const OPEN_DOC_ROW_HEIGHT: f32 = 32.0;
-/// The current local time as Hugo writes it: RFC 3339 to the second with the
-/// UTC offset, e.g. `2026-12-02T09:30:00-05:00`.
-/// The theme choice after `pref` when the title-bar button is pressed.
+/// The theme choice after `pref` when Ctrl+Shift+T is pressed.
 fn next_theme_preference(pref: ThemePreference) -> ThemePreference {
     match pref {
         ThemePreference::System => ThemePreference::Light,
@@ -71,33 +70,12 @@ fn theme_label(pref: ThemePreference, mode: ThemeMode) -> String {
     }
 }
 
-/// A small monitor outline: the title-bar glyph for following the system theme.
-fn system_theme_glyph(theme: &FilamentTheme) -> AnyElement {
-    let size = theme.sf(ICON_SIZE);
-    div()
-        .w(px(size))
-        .h(px(size))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(1.0))
-        .child(
-            div()
-                .w(px(size * 0.9))
-                .h(px(size * 0.62))
-                .border_1()
-                .border_color(theme.mute),
-        )
-        .child(div().w(px(size * 0.4)).h(px(1.5)).bg(theme.mute))
-        .into_any_element()
-}
-
 fn theme_notice(pref: ThemePreference, mode: ThemeMode) -> String {
     format!("Theme: {}", theme_label(pref, mode))
 }
 
+/// The current local time as Hugo writes it: RFC 3339 to the second with the
+/// UTC offset, e.g. `2026-12-02T09:30:00-05:00`.
 pub(super) fn hugo_now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -151,6 +129,7 @@ enum PaletteAction {
     ToggleFocusMode,
     ToggleFind,
     ToggleReplace,
+    OpenSettings,
     ToggleTheme,
     SetTheme(ThemePreference),
     ZoomIn,
@@ -339,6 +318,11 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Toggle focus mode",
         shortcut: "Ctrl+Shift+F",
         action: PaletteAction::ToggleFocusMode,
+    },
+    PaletteEntry {
+        label: "Settings…",
+        shortcut: "Ctrl+,",
+        action: PaletteAction::OpenSettings,
     },
     PaletteEntry {
         label: "Cycle theme (System, Light, Dark)",
@@ -773,6 +757,8 @@ pub struct EditApp {
 
     palette_open: bool,
     palette_input: TextBuffer,
+    /// The Settings dialog (`app/settings.rs`).
+    settings_open: bool,
     palette_selected: usize,
     /// Go to file, while open.
     quick_open: Option<quick_open::QuickOpen>,
@@ -876,6 +862,7 @@ impl EditApp {
             find_error: None,
             find_status: None,
             palette_open: false,
+            settings_open: false,
             palette_input: TextBuffer::new(),
             palette_selected: 0,
             quick_open: None,
@@ -2630,6 +2617,7 @@ impl EditApp {
             }
             PaletteAction::ToggleFind => self.open_find(false, cx),
             PaletteAction::ToggleReplace => self.open_find(true, cx),
+            PaletteAction::OpenSettings => self.open_settings(cx),
             PaletteAction::ToggleTheme => self.toggle_theme(cx),
             PaletteAction::SetTheme(pref) => self.set_theme_preference(pref, cx),
             PaletteAction::ZoomIn => self.adjust_zoom(ZOOM_STEP_PERCENT as i16, cx),
@@ -2713,6 +2701,12 @@ impl EditApp {
         // the text and then does what it always does.
         if filament_ui::fl_route_control_key(&self.focus_handle, ks, window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        // The Settings dialog takes every key while it is open.
+        if self.settings_open {
+            cx.stop_propagation();
+            self.settings_key(ks, window, cx);
             return;
         }
         // Tab indents in the editor; right after Escape it moves to the buttons.
@@ -2953,6 +2947,10 @@ impl EditApp {
                 }
                 "t" if shift => {
                     self.toggle_theme(cx);
+                    return;
+                }
+                "," if !shift => {
+                    self.open_settings(cx);
                     return;
                 }
                 "=" | "+" => {
@@ -3386,14 +3384,14 @@ impl EditApp {
     }
 
     fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.settings_open {
             return None;
         }
         self.input_buffer_mut(self.active_input)
     }
 
     fn active_buffer(&self) -> Option<&TextBuffer> {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.settings_open {
             return None;
         }
         self.input_buffer(self.active_input)
@@ -3567,30 +3565,20 @@ impl EditApp {
                 })),
             )
             .child(
-                fl_square_button(
-                    "btn-theme",
-                    match self.theme_pref {
-                        ThemePreference::System => system_theme_glyph(theme),
-                        ThemePreference::Light => {
-                            fl_icon(Icon::Sun, theme.sf(ICON_SIZE), theme.mute)
-                        }
-                        ThemePreference::Dark => {
-                            fl_icon(Icon::Moon, theme.sf(ICON_SIZE), theme.mute)
-                        }
+                fl_icon_button(
+                    "btn-settings",
+                    Icon::Settings,
+                    "Settings",
+                    Some("Ctrl+,".into()),
+                    if self.settings_open {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
                     },
-                    ButtonVariant::Ghost,
+                    None,
                     theme,
                 )
-                .tooltip(fl_tooltip(
-                    format!(
-                        "Theme: {}. Click for {}",
-                        theme_label(self.theme_pref, self.theme_mode),
-                        next_theme_preference(self.theme_pref).label()
-                    ),
-                    Some("Ctrl+Shift+T".into()),
-                    theme,
-                ))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
             .child(
                 fl_icon_button(
@@ -5079,7 +5067,8 @@ impl Render for EditApp {
         let theme = FilamentTheme::from_mode(self.theme_mode).with_scale(self.zoom_scale());
         // Built first: what is under the Trash question stays out of Tab order.
         let file_overlays = self.render_file_overlays(&theme, cx);
-        let _inert = filament_ui::fl_inert_scope(self.file_modal_open());
+        let settings = self.settings_open.then(|| self.render_settings(&theme, cx));
+        let _inert = filament_ui::fl_inert_scope(self.file_modal_open() || self.settings_open);
         let title = self.doc.window_title();
         if title != self.window_title {
             window.set_window_title(&title);
@@ -5123,7 +5112,9 @@ impl Render for EditApp {
         let editor_lines = self.doc.editor.render_lines(
             &theme,
             RenderOptions {
-                focused: self.active_input == ActiveInput::Editor && !self.palette_open,
+                focused: self.active_input == ActiveInput::Editor
+                    && !self.palette_open
+                    && !self.settings_open,
                 find_matches: matches_slice,
                 active_match,
                 frontmatter_collapsed: self.doc.frontmatter_collapsed,
@@ -5256,6 +5247,7 @@ impl Render for EditApp {
                 d.child(self.render_confirm(prompt, &theme, cx))
             })
             .children(file_overlays)
+            .children(settings)
             .child(
                 canvas(
                     |bounds, _, _| bounds,

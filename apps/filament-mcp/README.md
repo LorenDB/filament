@@ -18,6 +18,8 @@ Run `filament-mcp` with no arguments (or open **Filament MCP** from the app menu
   - **Edit** — *Recent files* shares the documents Filament Edit lists as recently opened; *Shared folders* shares every Markdown document under the folders you add. Hidden folders, build folders (`node_modules`, `target`, …) and symlinked folders are skipped, as in Edit's sidebar.
 - the tools agents get, and the command and JSON to connect a client.
 
+Below the apps, **Activity** lists what agents asked for, and **Appearance** sets the window's theme: System (the desktop's light or dark style), Light or Dark.
+
 | Key | Action |
 |---|---|
 | `↑`/`↓` (`k`/`j`) | Choose an app |
@@ -26,7 +28,7 @@ Run `filament-mcp` with no arguments (or open **Filament MCP** from the app menu
 | `Ctrl+Shift+C` | Copy the JSON client config for the chosen app |
 | `Ctrl+O` | Share a folder (Edit) |
 | `Ctrl+R`, `F5` | Re-read the settings and check the apps again |
-| `Ctrl+Shift+T` | Switch between light and dark |
+| `Ctrl+Shift+T` | Switch between light and dark (Appearance also offers System) |
 | `Ctrl+Q`, `Ctrl+W` | Close |
 
 Apps are on by default. Edit shares only its recent files until you add a folder.

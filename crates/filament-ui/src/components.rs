@@ -2,6 +2,7 @@ use crate::control::FlControl;
 use crate::icons::{ICON_SIZE, Icon, fl_icon, paint_icon};
 use crate::tokens::{
     BRACKET_LEN, FONT_SANS, FilamentTheme, MARK, SPACE_4, SPACE_8, SPACE_12, SPACE_16, TextStep,
+    ThemePreference,
 };
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, HitboxBehavior, Hsla, PathBuilder, Pixels,
@@ -718,6 +719,81 @@ fn notice(
         row = row.child(el);
     }
 
+    row
+}
+
+/// A row of a settings page: its title and a line about it on the left, its control
+/// on the right.
+pub fn fl_setting_row(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    control: impl IntoElement,
+    theme: &FilamentTheme,
+) -> Div {
+    div()
+        .py(px(11.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_color(theme.ink)
+                        .text_size(theme.sz(14.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_color(theme.mute)
+                        .text_size(theme.sz(12.0))
+                        .child(detail.into()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+/// The theme choice every app's settings offer: System (the desktop's light or dark
+/// style), Light and Dark, with the current one pressed. `on_pick` gets the one
+/// chosen.
+pub fn fl_theme_choice(
+    current: ThemePreference,
+    theme: &FilamentTheme,
+    on_pick: impl Fn(ThemePreference, &mut Window, &mut App) + 'static,
+) -> Div {
+    let on_pick = std::rc::Rc::new(on_pick);
+    let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+    for pref in ThemePreference::ALL {
+        let variant = if pref == current {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        };
+        let id = SharedString::from(format!("theme-choice-{}", pref.as_config_str()));
+        let button = match pref {
+            ThemePreference::System => fl_button(id, pref.label(), None, variant, theme),
+            ThemePreference::Light => {
+                fl_button_with_icon(id, Icon::Sun, pref.label(), None, variant, theme)
+            }
+            ThemePreference::Dark => {
+                fl_button_with_icon(id, Icon::Moon, pref.label(), None, variant, theme)
+            }
+        };
+        let on_pick = on_pick.clone();
+        row = row.child(
+            button
+                .h(theme.target(32.0))
+                .on_click(move |_, window, cx| on_pick(pref, window, cx)),
+        );
+    }
     row
 }
 

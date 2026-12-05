@@ -425,10 +425,6 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.minimal_top_bar() {
-            let toggle_icon = match theme.mode.toggle() {
-                ThemeMode::Light => Icon::Sun,
-                ThemeMode::Dark => Icon::Moon,
-            };
             return div()
                 .id("mobile-top-bar-onboard")
                 .h(px(MOBILE_TOP_BAR_HEIGHT))
@@ -440,25 +436,12 @@ impl MailApp {
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .child(
                     div()
                         .text_color(theme.ink)
                         .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Filament Mail"),
-                )
-                .child(
-                    fl_button_with_icon(
-                        "mobile-btn-theme-onboard",
-                        toggle_icon,
-                        theme.mode.toggle().label(),
-                        None,
-                        ButtonVariant::Ghost,
-                        theme,
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
                 )
                 .into_any_element();
         }

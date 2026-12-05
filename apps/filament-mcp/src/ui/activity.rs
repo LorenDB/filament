@@ -4,7 +4,7 @@
 //! The page polls the log's files about once a second and reads them again,
 //! off the UI thread, only when one changed.
 
-use super::{McpApp, section_label, switch};
+use super::{McpApp, Page, rail_entry, section_label, switch};
 use crate::activity::{self, Entry, SHOWN};
 use crate::apps::AppKind;
 use crate::locate::{self, Env};
@@ -42,8 +42,6 @@ impl Filter {
 }
 
 pub struct ActivityState {
-    /// The Activity page is the one showing, rather than an app's.
-    pub open: bool,
     /// The logs the page reads: this install's, then any other install's.
     sources: Vec<PathBuf>,
     /// The newest entries, newest first.
@@ -72,7 +70,6 @@ pub fn log_paths() -> Vec<PathBuf> {
 impl ActivityState {
     pub fn new(sources: Vec<PathBuf>) -> Self {
         Self {
-            open: false,
             sources,
             entries: Arc::new(Vec::new()),
             filter: Filter::All,
@@ -121,8 +118,8 @@ impl McpApp {
     }
 
     pub(super) fn show_activity(&mut self, cx: &mut Context<Self>) {
-        if !self.activity.open {
-            self.activity.open = true;
+        if self.page != Page::Activity {
+            self.page = Page::Activity;
             cx.notify();
         }
     }
@@ -175,7 +172,6 @@ impl McpApp {
         theme: &FilamentTheme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let selected = self.activity.open;
         let on = self.config_error.is_none() && self.config.activity_log;
         let detail = match (on, self.activity.len()) {
             (false, _) => "Off".to_string(),
@@ -183,64 +179,28 @@ impl McpApp {
             (true, n) if n >= SHOWN => format!("{SHOWN}+"),
             (true, n) => n.to_string(),
         };
+        let mark = fl_status_square(
+            if on {
+                StatusKind::Active
+            } else {
+                StatusKind::Idle
+            },
+            theme,
+        );
         div()
             .flex()
             .flex_col()
             .child(section_label("HISTORY", theme).px(px(14.0)).pt(px(12.0)))
             .child(
-                div()
-                    .id("rail-activity")
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .border_l_2()
-                    .border_color(if selected {
-                        theme.sig
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(selected, |d| d.bg(theme.selected))
-                    .hover(move |s| {
-                        s.bg(if selected {
-                            theme.selected
-                        } else {
-                            theme.hover
-                        })
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.show_activity(cx)))
-                    .child(fl_status_square(
-                        if on {
-                            StatusKind::Active
-                        } else {
-                            StatusKind::Idle
-                        },
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme.sz(13.0))
-                            .font_weight(if selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected { theme.ink } else { theme.mute })
-                            .truncate()
-                            .child("Activity"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.sz(11.5))
-                            .text_color(theme.mute)
-                            .child(detail),
-                    ),
+                rail_entry(
+                    "rail-activity",
+                    self.page == Page::Activity,
+                    mark,
+                    "Activity",
+                    detail,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_activity(cx))),
             )
     }
 

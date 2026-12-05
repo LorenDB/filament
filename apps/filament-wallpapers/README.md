@@ -49,6 +49,7 @@ packaging/flatpak/build.sh wallpapers --install
 | `Ctrl+S` / `Ctrl+E` | Save a PNG / save every size |
 | `Ctrl+Shift+S` / `Ctrl+O` | Save / open a recipe |
 | `Ctrl+B` | Set as wallpaper |
+| `Ctrl+,` | Settings: the window's theme (System, Light or Dark) |
 | `Ctrl+Shift+T` | Light or dark theme |
 | `Ctrl+Q` / `Ctrl+W` | Close |
 

@@ -72,8 +72,9 @@ use filament_ui::{
     fl_button, fl_button_with_icon, fl_chip, fl_divider_h, fl_icon,
     fl_icon_button, fl_icon_button_hover, fl_icon_button_untipped,
     fl_icon_button_untipped_hover, fl_kbd, fl_notice, fl_notice_stacked, fl_panel, fl_scrollbar,
-    fl_spinner, fl_square_button, fl_status_square, fl_tooltip, fl_window_maximize_glyph,
-    fl_yscroll, fl_yscroll_max, fl_yscroll_overlay, sticky_header_translate,
+    fl_spinner, fl_square_button, fl_status_square, fl_theme_choice, fl_tooltip,
+    fl_window_maximize_glyph, fl_yscroll, fl_yscroll_max, fl_yscroll_overlay,
+    sticky_header_translate,
 };
 use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
 use gpui::{
@@ -7241,23 +7242,6 @@ impl MailApp {
                             this.open_context_menu(pos, ContextTarget::AppMenu, cx);
                         })),
                 );
-        } else {
-            let toggle_icon = match theme.mode.toggle() {
-                ThemeMode::Light => Icon::Sun,
-                ThemeMode::Dark => Icon::Moon,
-            };
-            right_cluster = right_cluster.child(
-                fl_button_with_icon(
-                    "btn-theme-onboard",
-                    toggle_icon,
-                    theme.mode.toggle().label(),
-                    None,
-                    ButtonVariant::Ghost,
-                    theme,
-                )
-                .tooltip(fl_tooltip("Toggle theme", self.hint(Command::ToggleTheme), theme))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-            );
         }
 
         if is_csd {
@@ -11395,42 +11379,10 @@ impl MailApp {
                     );
                 }
 
-                let mut theme_btns = div().flex().flex_row().gap(px(6.0));
-                for pref in ThemePreference::ALL {
-                    let active = self.theme_pref == pref;
-                    let variant = if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    };
-                    let id = SharedString::from(format!("set-theme-{}", pref.as_config_str()));
-                    let btn = match pref {
-                        ThemePreference::System => {
-                            fl_button(id, pref.label(), None, variant, theme)
-                        }
-                        ThemePreference::Light => fl_button_with_icon(
-                            id,
-                            Icon::Sun,
-                            pref.label(),
-                            None,
-                            variant,
-                            theme,
-                        ),
-                        ThemePreference::Dark => fl_button_with_icon(
-                            id,
-                            Icon::Moon,
-                            pref.label(),
-                            None,
-                            variant,
-                            theme,
-                        ),
-                    };
-                    theme_btns = theme_btns.child(
-                        btn.h(theme.target(32.0)).on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_theme_preference(pref, cx);
-                        })),
-                    );
-                }
+                let weak = cx.entity().downgrade();
+                let theme_btns = fl_theme_choice(self.theme_pref, theme, move |pref, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.set_theme_preference(pref, cx));
+                });
 
                 let zoom_pct = self.zoom_percent;
                 let zoom_btns = div()
