@@ -18,6 +18,7 @@ pub mod limits {
 
     pub const OFFSET: RangeInclusive<f32> = -0.6..=0.6;
     pub const ZOOM: RangeInclusive<f32> = 0.4..=2.5;
+    pub const TILT: RangeInclusive<f32> = -180.0..=180.0;
     pub const WARMTH: RangeInclusive<f32> = 0.0..=2.0;
     pub const STRENGTH: RangeInclusive<f32> = 0.0..=1.6;
     pub const DENSITY: RangeInclusive<f32> = 0.0..=1.0;
@@ -227,6 +228,53 @@ impl Recipe {
                 "Amber",
                 preset("Pulsar map", F::Pulsars, B::None, |_, _| {}),
             ),
+            preset("Attractor", F::Attractor, B::Flow, |f, b| {
+                f.seed = 1;
+                b.strength = 0.6;
+                b.density = 0.3;
+                b.scale = 1.6;
+                b.seed = 4;
+            }),
+            preset("Limb", F::Limb, B::MilkyWay, |f, b| {
+                f.seed = 2;
+                b.strength = 0.8;
+                b.density = 0.3;
+                b.seed = 1;
+            }),
+            preset("Event horizon", F::BlackHole, B::Stars, |_, b| {
+                b.density = 0.3;
+                b.moment = 40.0;
+            }),
+            in_palette(
+                "Glacier",
+                preset("Comet", F::Comet, B::Stars, |f, b| {
+                    f.seed = 1;
+                    b.density = 0.3;
+                    b.moment = 40.0;
+                }),
+            ),
+            in_palette(
+                "Blueprint",
+                preset("Bubble chamber", F::Tracks, B::None, |f, _| f.seed = 1),
+            ),
+            in_palette(
+                "Dusk",
+                preset("Vanishing point", F::BlackHole, B::Grid, |f, b| {
+                    f.y = -0.12;
+                    f.zoom = 0.8;
+                    b.tone = Tone::Accent;
+                    b.strength = 0.8;
+                    b.density = 0.3;
+                }),
+            ),
+            in_palette(
+                "Moss",
+                preset("Specimen", F::Ripple, B::Cells, |_, b| {
+                    b.strength = 0.7;
+                    b.density = 0.3;
+                    b.seed = 3;
+                }),
+            ),
         ]
     }
 
@@ -265,6 +313,7 @@ impl Recipe {
         clamp(&mut f.x, limits::OFFSET, d.x);
         clamp(&mut f.y, limits::OFFSET, d.y);
         clamp(&mut f.zoom, limits::ZOOM, d.zoom);
+        clamp(&mut f.tilt, limits::TILT, d.tilt);
         clamp(&mut f.warmth, limits::WARMTH, d.warmth);
         f.turn = f.quarter_turns() * 90;
         let d = BackgroundSpec::default();
@@ -313,6 +362,7 @@ impl Recipe {
                 y: rng.range(-0.05, 0.05),
                 zoom: rng.range(0.9, 1.2),
                 turn: 0,
+                tilt: 0.0,
                 mirror: rng.chance(0.5),
                 warmth: if rng.chance(0.7) {
                     1.0

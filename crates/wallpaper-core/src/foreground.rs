@@ -7,9 +7,14 @@
 //! dithering, crisp strokes lit at a flat threshold, and how much of the
 //! background it hides there.
 
-use crate::field::{Rng, SHEET as LH, bayer2, fbm, hash32, smoothstep, sq, unit, value_noise};
+use crate::field::{
+    Raster, Rng, SHEET as LH, bayer2, fbm, hash32, smoothstep, sq, unit, value_noise,
+};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
+
+mod sky;
+mod traced;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,10 +39,15 @@ pub enum Foreground {
     Mars,
     Moon,
     Pulsars,
+    Attractor,
+    Limb,
+    BlackHole,
+    Comet,
+    Tracks,
 }
 
 impl Foreground {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 24] = [
         Self::None,
         Self::Horizon,
         Self::Twist,
@@ -57,6 +67,11 @@ impl Foreground {
         Self::Mars,
         Self::Moon,
         Self::Pulsars,
+        Self::Attractor,
+        Self::Limb,
+        Self::BlackHole,
+        Self::Comet,
+        Self::Tracks,
     ];
 
     pub fn id(self) -> &'static str {
@@ -80,6 +95,11 @@ impl Foreground {
             Self::Mars => "mars",
             Self::Moon => "moon",
             Self::Pulsars => "pulsars",
+            Self::Attractor => "attractor",
+            Self::Limb => "limb",
+            Self::BlackHole => "blackhole",
+            Self::Comet => "comet",
+            Self::Tracks => "tracks",
         }
     }
 
@@ -108,6 +128,11 @@ impl Foreground {
             Self::Mars => "Mars",
             Self::Moon => "Moon",
             Self::Pulsars => "Pulsar map",
+            Self::Attractor => "Attractor",
+            Self::Limb => "Limb",
+            Self::BlackHole => "Black hole",
+            Self::Comet => "Comet",
+            Self::Tracks => "Tracks",
         }
     }
 
@@ -132,6 +157,11 @@ impl Foreground {
             Self::Mars => "Mars in rust and maroon: dark plains, canyons and volcanoes",
             Self::Moon => "The cratered Moon, gibbous, its seas and terminator",
             Self::Pulsars => "The Voyager record's pulsar map: fourteen periods in binary",
+            Self::Attractor => "A strange attractor's orbit, crowding hot where it lingers",
+            Self::Limb => "A planet's edge from orbit at sunrise, its cities lit below",
+            Self::BlackHole => "A black hole, its disc bent over and under the shadow",
+            Self::Comet => "A comet's coma, straight ion tail and curving dust tail",
+            Self::Tracks => "Particle tracks in a bubble chamber, curling in its field",
         }
     }
 
@@ -148,6 +178,10 @@ impl Foreground {
                 | Self::Jupiter
                 | Self::Mars
                 | Self::Moon
+                | Self::Attractor
+                | Self::Limb
+                | Self::Comet
+                | Self::Tracks
         )
     }
 }
@@ -168,6 +202,9 @@ pub struct ForegroundSpec {
     /// Quarter turns clockwise, in degrees: 0, 90, 180 or 270. A turned
     /// subject runs along the wallpaper's height, for portrait screens.
     pub turn: u16,
+    /// Turns the subject clockwise by this many degrees, on top of `turn`.
+    #[serde(serialize_with = "crate::recipe::tidy")]
+    pub tilt: f32,
     /// Flips the subject left to right.
     pub mirror: bool,
     /// How much of the subject is drawn in the accent: 0 is all ink, 1 as
@@ -185,6 +222,7 @@ impl Default for ForegroundSpec {
             y: 0.0,
             zoom: 1.0,
             turn: 0,
+            tilt: 0.0,
             mirror: false,
             warmth: 1.0,
             seed: 1,
@@ -263,6 +301,7 @@ pub(crate) struct PreparedForeground {
     phases: [f32; 4],
     globe: Option<Globe>,
     craters: Vec<Crater>,
+    raster: Option<Raster>,
 }
 
 impl PreparedForeground {
@@ -280,6 +319,7 @@ impl PreparedForeground {
             phases: [0.0; 4],
             globe: None,
             craters: Vec::new(),
+            raster: None,
         };
         match spec.effect {
             Foreground::Threads => {
@@ -409,6 +449,18 @@ impl PreparedForeground {
                     })
                     .collect();
             }
+            Foreground::Attractor => fg.raster = Some(traced::trace_attractor(spec.seed, w)),
+            Foreground::Tracks => fg.raster = Some(traced::trace_tracks(spec.seed, w)),
+            Foreground::Comet => {
+                fg.phases = std::array::from_fn(|_| rng.range(0.0, TAU));
+                fg.rays = (0..7)
+                    .map(|i| Ray {
+                        angle: (i as f32 - 3.0) * 0.02 + rng.range(-0.01, 0.01),
+                        len: rng.range(900.0, 1700.0),
+                        bright: rng.range(0.65, 1.0),
+                    })
+                    .collect();
+            }
             _ => {}
         }
         fg
@@ -447,6 +499,17 @@ impl PreparedForeground {
                 moon(s, g, &self.phases, &self.craters, self.seed)
             }),
             Foreground::Pulsars => pulsars(s, w),
+            Foreground::Attractor => self
+                .raster
+                .as_ref()
+                .map_or_else(Layers::default, |r| traced::attractor(s, r)),
+            Foreground::Limb => sky::limb(s, w, self.seed),
+            Foreground::BlackHole => sky::black_hole(s, w),
+            Foreground::Comet => sky::comet(s, w, &self.rays, &self.phases),
+            Foreground::Tracks => self
+                .raster
+                .as_ref()
+                .map_or_else(Layers::default, |r| traced::tracks(s, r)),
         }
     }
 }

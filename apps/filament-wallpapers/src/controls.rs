@@ -14,6 +14,7 @@ pub enum Control {
     FgWarmth,
     FgSeed,
     FgTurn,
+    FgTilt,
     FgMirror,
     Background,
     BgTone,
@@ -92,6 +93,14 @@ fn hue(v: f32) -> String {
     format!("{v:.0}°")
 }
 
+fn angle(v: f32) -> String {
+    if v == 0.0 {
+        "0°".to_string()
+    } else {
+        format!("{v:+.0}°")
+    }
+}
+
 const SEED: RangeInclusive<f32> = 0.0..=999.0;
 
 impl Control {
@@ -99,7 +108,7 @@ impl Control {
         use Control::*;
         match self {
             Preset => Section::Presets,
-            Foreground | FgX | FgY | FgZoom | FgWarmth | FgSeed | FgTurn | FgMirror => {
+            Foreground | FgX | FgY | FgZoom | FgWarmth | FgSeed | FgTurn | FgTilt | FgMirror => {
                 Section::Foreground
             }
             Background | BgTone | BgStrength | BgDensity | BgScale | BgMoment | BgSeed | BgFade => {
@@ -124,6 +133,7 @@ impl Control {
             FgWarmth => "Warmth",
             FgSeed | BgSeed => "Seed",
             FgTurn => "Turn",
+            FgTilt => "Tilt",
             FgMirror => "Mirror",
             BgTone => "Colour",
             BgStrength => "Strength",
@@ -158,6 +168,7 @@ impl Control {
         match self {
             FgX | FgY => spec(limits::OFFSET, 0.01, 0.1, signed),
             FgZoom => spec(limits::ZOOM, 0.05, 0.25, times),
+            FgTilt => spec(limits::TILT, 1.0, 15.0, angle),
             FgWarmth => spec(limits::WARMTH, 0.05, 0.25, percent),
             FgSeed | BgSeed => spec(SEED, 1.0, 10.0, whole),
             BgStrength => spec(limits::STRENGTH, 0.05, 0.2, percent),
@@ -194,7 +205,7 @@ impl Control {
             if fg.seeded() {
                 rows.push(FgSeed);
             }
-            rows.extend([FgTurn, FgMirror]);
+            rows.extend([FgTurn, FgTilt, FgMirror]);
         }
         rows.push(Control::Background);
         let bg = recipe.background.effect;
@@ -237,6 +248,7 @@ pub fn slider_value(recipe: &Recipe, control: Control) -> f32 {
         Control::FgX => f.x,
         Control::FgY => f.y,
         Control::FgZoom => f.zoom,
+        Control::FgTilt => f.tilt,
         Control::FgWarmth => f.warmth,
         Control::FgSeed => f.seed as f32,
         Control::BgStrength => b.strength,
@@ -261,6 +273,7 @@ pub fn set_slider(recipe: &mut Recipe, control: Control, value: f32) {
         Control::FgX => f.x = v,
         Control::FgY => f.y = v,
         Control::FgZoom => f.zoom = v,
+        Control::FgTilt => f.tilt = v,
         Control::FgWarmth => f.warmth = v,
         Control::FgSeed => f.seed = v as u32,
         Control::BgStrength => b.strength = v,

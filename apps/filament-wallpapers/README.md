@@ -4,8 +4,8 @@ Makes wallpapers in Filament's Braille dot style: every picture is a field of do
 
 ## Highlights
 
-- **Mix and match**: pick a **foreground** (Horizon, Twist, Helix, Filament, Ripple, Splash, Threads, Ribbon, Ridges, Orbits, Nova, Waveform, Galaxy, Saturn, Jupiter, Mars, Moon, Pulsar map), move it across and down the sheet, zoom, turn and mirror it, and change its warmth and seed. Behind it goes a **background** (Drift, Stars, Aurora, Rain, Lava, Contours, Clouds, Glow) with its own colour, strength, density, scale, moment and seed, faded towards an edge or into a vignette if you like. Then a **palette** (Filament, Filament Light, Ember, Amber, Glacier, Moss, Dusk, Rose, Blueprint, Mono, Paper, Newsprint, Mars), or ground, ink and accent colours of your own: take any palette's, or mix any colour from a hex value or hue, saturation and lightness. Last, the dots' size and grid spacing.
-- **Presets** to start from, each shown as a thumbnail in the current palette: the original generator's nine designs plus Orbit, Nova, Waveform, Galaxy, Aurora, Downpour, Survey, Saturn, Jupiter, Mars, Moon and Pulsar map. Picking one keeps your palette and dots.
+- **Mix and match**: pick a **foreground** (Horizon, Twist, Helix, Filament, Ripple, Splash, Threads, Ribbon, Ridges, Orbits, Nova, Waveform, Galaxy, Saturn, Jupiter, Mars, Moon, Pulsar map, Attractor, Limb, Black hole, Comet, Tracks), move it across and down the sheet, zoom it, turn it a quarter at a time or tilt it to any angle, mirror it, and change its warmth and seed. Behind it goes a **background** (Drift, Stars, Aurora, Rain, Lava, Contours, Clouds, Glow, Milky Way, Grid, Flow, Cells) with its own colour, strength, density, scale, moment and seed, faded towards an edge or into a vignette if you like. Then a **palette** (Filament, Filament Light, Ember, Amber, Glacier, Moss, Dusk, Rose, Blueprint, Mono, Paper, Newsprint, Mars), or ground, ink and accent colours of your own: take any palette's, or mix any colour from a hex value or hue, saturation and lightness. Last, the dots' size and grid spacing.
+- **Presets** to start from, each shown as a thumbnail in the current palette: the original generator's nine designs plus Orbit, Nova, Waveform, Galaxy, Aurora, Downpour, Survey, Saturn, Jupiter, Mars, Moon, Pulsar map, Attractor, Limb, Event horizon, Comet, Bubble chamber, Vanishing point and Specimen. Picking one keeps your palette and dots.
 - **Shuffle** (`R`) makes a random wallpaper; **Vary** (`V`) nudges the current one.
 - **A live preview** at the wallpaper's exact size, fitted to the window or at 1:1. Drag in the preview to move the subject and scroll to zoom it; at 1:1, drag or scroll to look around.
 - **Every size**: wallpapers are made at your screen's size or any common size, and drawn for that size rather than scaled, so the dots stay crisp.
@@ -62,7 +62,7 @@ packaging/flatpak/build.sh wallpapers --install
 
 ## Code
 
-- `crates/wallpaper-core` — the UI-free renderer: the Braille dot field and its dithering (`field.rs`), foreground and background effects (`foreground.rs`, `background.rs`), palettes, recipes (`recipe.rs`), the renderer (`render.rs`) and a linear-light downscaler for previews (`scale.rs`).
+- `crates/wallpaper-core` — the UI-free renderer: the Braille dot field and its dithering (`field.rs`), foreground and background effects (`foreground.rs` and its `foreground/` modules, `background.rs`), palettes, recipes (`recipe.rs`), the renderer (`render.rs`) and a linear-light downscaler for previews (`scale.rs`).
 - `apps/filament-wallpapers` — the GPUI app (`app.rs` state, `ui.rs` rendering, `controls.rs` the panel's controls, `preview.rs` the preview and thumbnail jobs, `portal.rs` the wallpaper portal) and the `render` command (`cli.rs`).
 - It is built on the shared `crates/filament-ui` design system.
 

@@ -5,9 +5,9 @@
 //! Backgrounds are sampled in screen space, so rain falls down and an
 //! aurora hangs from the top whichever way the foreground is turned.
 
-use crate::field::{fbm, hash32, smoothstep, sq, twinkle, unit};
+use crate::field::{Raster, Rng, bayer, fbm, hash32, smoothstep, sq, twinkle, unit};
 use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -22,6 +22,10 @@ pub enum Background {
     Contours,
     Clouds,
     Glow,
+    MilkyWay,
+    Grid,
+    Flow,
+    Cells,
 }
 
 /// A background setting that an effect may use; the app only shows the
@@ -36,7 +40,7 @@ pub enum BgParam {
 }
 
 impl Background {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::None,
         Self::Drift,
         Self::Stars,
@@ -46,6 +50,10 @@ impl Background {
         Self::Contours,
         Self::Clouds,
         Self::Glow,
+        Self::MilkyWay,
+        Self::Grid,
+        Self::Flow,
+        Self::Cells,
     ];
 
     pub fn id(self) -> &'static str {
@@ -59,6 +67,10 @@ impl Background {
             Self::Contours => "contours",
             Self::Clouds => "clouds",
             Self::Glow => "glow",
+            Self::MilkyWay => "milkyway",
+            Self::Grid => "grid",
+            Self::Flow => "flow",
+            Self::Cells => "cells",
         }
     }
 
@@ -77,6 +89,10 @@ impl Background {
             Self::Contours => "Contours",
             Self::Clouds => "Clouds",
             Self::Glow => "Glow",
+            Self::MilkyWay => "Milky Way",
+            Self::Grid => "Grid",
+            Self::Flow => "Flow",
+            Self::Cells => "Cells",
         }
     }
 
@@ -91,13 +107,20 @@ impl Background {
             Self::Contours => "Topographic lines, every fifth one heavier",
             Self::Clouds => "Drifting halftone cloud cover",
             Self::Glow => "A halftone glow rising from the bottom edge",
+            Self::MilkyWay => "A band of star clouds and dust lanes across the sky",
+            Self::Grid => "A perspective grid running to the horizon",
+            Self::Flow => "Evenly spaced streamlines swirling across the sheet",
+            Self::Cells => "Cell walls and the odd nucleus, like tissue under glass",
         }
     }
 
     /// Whether values are Bayer-dithered (soft fields) or lit at a flat
     /// threshold (thin strokes and points, which dithering breaks up).
     pub fn dithered(self) -> bool {
-        !matches!(self, Self::Stars | Self::Rain | Self::Contours)
+        !matches!(
+            self,
+            Self::Stars | Self::Rain | Self::Contours | Self::Grid | Self::Flow | Self::Cells
+        )
     }
 
     pub fn params(self) -> &'static [BgParam] {
@@ -107,8 +130,12 @@ impl Background {
             Self::Drift | Self::Aurora | Self::Lava => &[Strength, Density, Scale, Moment],
             Self::Stars => &[Strength, Density, Moment, Seed],
             Self::Rain => &[Strength, Density, Scale, Moment, Seed],
-            Self::Contours | Self::Clouds => &[Strength, Density, Scale, Moment, Seed],
+            Self::Contours | Self::Clouds | Self::Flow | Self::Cells => {
+                &[Strength, Density, Scale, Moment, Seed]
+            }
             Self::Glow => &[Strength, Scale],
+            Self::MilkyWay => &[Strength, Density, Scale, Seed],
+            Self::Grid => &[Strength, Density, Scale, Moment],
         }
     }
 }
@@ -234,6 +261,8 @@ pub(crate) struct PreparedBackground {
     density_gain: f32,
     salt: u32,
     lava: [(f32, f32, f32); LAVA_BLOBS.len()],
+    /// Flow's lines, traced over the sheet.
+    flow: Option<Raster>,
 }
 
 impl PreparedBackground {
@@ -250,17 +279,19 @@ impl PreparedBackground {
                 r * r,
             )
         });
+        let salt = if spec.seed == 0 {
+            0
+        } else {
+            hash32(spec.seed.wrapping_mul(0x632b_e5ab))
+        };
         Self {
             spec: spec.clone(),
             w,
             h,
             density_gain: 0.35 + spec.density.max(0.0) * 1.3,
-            salt: if spec.seed == 0 {
-                0
-            } else {
-                hash32(spec.seed.wrapping_mul(0x632b_e5ab))
-            },
+            salt,
             lava,
+            flow: (spec.effect == Background::Flow).then(|| trace_flow(spec, w, h, salt)),
         }
     }
 
@@ -288,6 +319,12 @@ impl PreparedBackground {
             }
             Background::Clouds => clouds(x / scale, y / scale, t, spec.density, self.salt),
             Background::Glow => glow(x, y, self.w, self.h, scale),
+            Background::MilkyWay => {
+                milky_way(x, y, self.w, self.h, gx, gy, spec.density, scale, self.salt)
+            }
+            Background::Grid => grid(x, y, self.w, self.h, gx, gy, t, spec.density, scale),
+            Background::Flow => self.flow.as_ref().map_or(0.0, |r| r.get(x, y)),
+            Background::Cells => cells(x, y, t, spec.density, self.salt, scale),
         }
     }
 }
@@ -443,6 +480,245 @@ fn glow(x: f32, y: f32, w: f32, h: f32, scale: f32) -> f32 {
     let up = (h - y).max(0.0) / (h * 0.55 * scale);
     let across = (x - w * 0.5) / (w * 0.75);
     1.15 * (-(up.powf(1.6)) - across * across).exp()
+}
+
+/// The Milky Way: a band of star clouds rising across the sky, split by
+/// dark lanes of dust, with stars crowding into it. `density` is how bright
+/// the band is and how many stars there are.
+#[allow(clippy::too_many_arguments)]
+fn milky_way(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    gx: u32,
+    gy: u32,
+    density: f32,
+    scale: f32,
+    salt: u32,
+) -> f32 {
+    let (sa, ca) = (-0.42_f32).sin_cos();
+    let (dx, dy) = (x - 0.5 * w, y - 0.5 * h);
+    let along = dx * ca + dy * sa;
+    // The band wanders a little, and swells towards the middle.
+    let wander = 0.2 * h * scale * (fbm(along / (900.0 * scale), 3.7, salt) - 0.5);
+    let across = -dx * sa + dy * ca + wander;
+    let core = (-sq(along / (0.3 * w))).exp();
+    let width = 0.13 * h * scale * (1.0 + 0.6 * core);
+    let band = (-sq(across / width)).exp();
+    let clouds = fbm(along / (240.0 * scale), across / (80.0 * scale), salt);
+    let glow = band * (0.38 + 0.8 * smoothstep(0.3, 0.72, clouds)) * (0.75 + 0.4 * core);
+    // Dark lanes, strongest along the middle.
+    let lanes = fbm(
+        along / (300.0 * scale) + 7.1,
+        across / (45.0 * scale) + 2.3,
+        salt ^ 0x5a5a,
+    );
+    let lane = smoothstep(0.5, 0.62, lanes) * (-sq((across - 0.1 * width) / (0.35 * width))).exp();
+    let soft = glow * (1.0 - 0.85 * lane) * (0.5 + density.max(0.0));
+    let h =
+        hash32(gx.wrapping_mul(0x9e37_79b9) ^ gy.wrapping_mul(0x85eb_ca6b) ^ salt ^ 0x3c6e_f372);
+    let crowd = (0.004 + 0.08 * band * (1.0 - lane)) * (0.4 + 1.6 * density.max(0.0));
+    if unit(h) < crowd { 1.0 } else { soft }
+}
+
+/// A floor of grid lines running to a horizon across the middle, each line
+/// as wide on screen near and far, thinning out where they crowd at the
+/// horizon. `density` is how close the lines are, `scale` how high above
+/// the floor it is seen from, and the moment moves along it.
+#[allow(clippy::too_many_arguments)]
+fn grid(x: f32, y: f32, w: f32, h: f32, gx: u32, gy: u32, t: f32, density: f32, scale: f32) -> f32 {
+    let horizon = 0.5 * h;
+    let q = y - horizon;
+    // Lines are this wide either side, or they slip between dot rows.
+    let half = 3.6;
+    if q.abs() < half {
+        return 0.75;
+    }
+    if q <= 0.0 {
+        return 0.0;
+    }
+    // Floor coordinates: across, in units of the line spacing, and depth.
+    let cam = 0.42 * h * scale;
+    let spacing = 0.06 / (0.12 + density.max(0.0));
+    let side = (x - 0.5 * w) / q;
+    let fx = side / spacing;
+    let fz = cam / q / spacing + t * 0.25;
+    // Distance to the nearest line of each kind, in screen pixels.
+    let grad_x = (1.0 + side * side).sqrt() / (q * spacing);
+    let grad_z = cam / (q * q * spacing);
+    let dist_x = (fx - fx.round()).abs() / grad_x;
+    let dist_z = (fz - fz.round()).abs() / grad_z;
+    // Thin each set out where its lines come closer than a few dots.
+    let thin = |gap: f32| smoothstep(7.5, 20.0, gap);
+    let near = 0.5 + 0.5 * smoothstep(0.0, 0.5 * h, q);
+    let keep = |gap: f32| thin(gap) > bayer(gx, gy);
+    if (dist_x < half && keep(1.0 / grad_x)) || (dist_z < half && keep(1.0 / grad_z)) {
+        near
+    } else {
+        0.0
+    }
+}
+
+/// A sheet of cells: the walls where neighbouring cells meet, and a
+/// nucleus in some of them. `density` is the share with a nucleus, and the
+/// moment shifts the cells a little.
+fn cells(x: f32, y: f32, t: f32, density: f32, salt: u32, scale: f32) -> f32 {
+    let size = 120.0 * scale;
+    let (px, py) = (x / size, y / size);
+    let (ix, iy) = (px.floor() as i32, py.floor() as i32);
+    let point = |cx: i32, cy: i32| {
+        let h = hash32(
+            (cx as u32).wrapping_mul(0x9e37_79b9) ^ (cy as u32).wrapping_mul(0x85eb_ca6b) ^ salt,
+        );
+        let r = |k: u32| unit(hash32(h ^ k));
+        let wobble = 0.11;
+        (
+            cx as f32 + 0.15 + 0.7 * r(1) + wobble * (t * (0.2 + 0.3 * r(3)) + TAU * r(4)).sin(),
+            cy as f32 + 0.15 + 0.7 * r(2) + wobble * (t * (0.2 + 0.3 * r(4)) + TAU * r(3)).cos(),
+            h,
+        )
+    };
+    let mut best = (f32::MAX, 0.0, 0.0, 0u32);
+    for cy in iy - 1..=iy + 1 {
+        for cx in ix - 1..=ix + 1 {
+            let (sx, sy, h) = point(cx, cy);
+            let d = sq(px - sx) + sq(py - sy);
+            if d < best.0 {
+                best = (d, sx, sy, h);
+            }
+        }
+    }
+    let (_, bx, by, bh) = best;
+    // The distance to the nearest wall: the nearest of the bisectors
+    // between this cell's point and its neighbours'.
+    let (nx, ny) = (bx.floor() as i32, by.floor() as i32);
+    let mut wall = f32::MAX;
+    for cy in ny - 2..=ny + 2 {
+        for cx in nx - 2..=nx + 2 {
+            let (sx, sy, h) = point(cx, cy);
+            if h == bh {
+                continue;
+            }
+            let (ex, ey) = (sx - bx, sy - by);
+            let len = ex.hypot(ey).max(1e-4);
+            let (mx, my) = ((sx + bx) / 2.0, (sy + by) / 2.0);
+            wall = wall.min(((mx - px) * ex + (my - py) * ey) / len);
+        }
+    }
+    if wall * size < 3.4 {
+        return 0.62;
+    }
+    let nucleus = unit(hash32(bh ^ 7)) < density.clamp(0.0, 1.0) * 1.4;
+    let off = (sq(px - bx) + sq(py - by)).sqrt() * size;
+    if nucleus && off < 9.0 { 1.0 } else { 0.0 }
+}
+
+/// Flow lines: streamlines of a swirling field, evenly spaced, each tapering
+/// at its ends, traced once over the whole sheet. `density` is how close
+/// together they run.
+fn trace_flow(spec: &BackgroundSpec, w: f32, h: f32, salt: u32) -> Raster {
+    let scale = spec.scale.max(0.05);
+    let sep = 26.0 * scale.sqrt() / (0.25 + spec.density.clamp(0.0, 1.0));
+    let mut raster = Raster::new(0.0, 0.0, w, h, 2.5);
+    // The field's direction on a coarse grid, read between its points.
+    let step = 8.0;
+    let (fw, fh) = ((w / step) as usize + 2, (h / step) as usize + 2);
+    let field: Vec<(f32, f32)> = (0..fw * fh)
+        .map(|i| {
+            let (x, y) = ((i % fw) as f32 * step, (i / fw) as f32 * step);
+            let n = fbm(x / (520.0 * scale), y / (520.0 * scale), salt);
+            let a = 4.0 * PI * (n - 0.5) + spec.moment * 0.03;
+            (a.cos(), a.sin())
+        })
+        .collect();
+    let dir = |x: f32, y: f32| {
+        let (u, v) = (
+            (x / step).clamp(0.0, fw as f32 - 1.001),
+            (y / step).clamp(0.0, fh as f32 - 1.001),
+        );
+        let (i, j) = (u as usize, v as usize);
+        let (tx, ty) = (u - i as f32, v - j as f32);
+        let at = |i: usize, j: usize| field[j * fw + i];
+        let lerp =
+            |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let top = lerp(at(i, j), at(i + 1, j), tx);
+        let bottom = lerp(at(i, j + 1), at(i + 1, j + 1), tx);
+        let (dx, dy) = lerp(top, bottom, ty);
+        let len = dx.hypot(dy).max(1e-4);
+        (dx / len, dy / len)
+    };
+    // Which line, if any, passes near each cell of a grid half the spacing
+    // across, so lines stop short of each other.
+    let cell = sep * 0.5;
+    let (ow, oh) = ((w / cell) as usize + 1, (h / cell) as usize + 1);
+    let mut taken = vec![0u32; ow * oh];
+    let slot = |x: f32, y: f32| -> Option<(usize, usize)> {
+        (x >= 0.0 && y >= 0.0 && x < w && y < h).then(|| ((x / cell) as usize, (y / cell) as usize))
+    };
+    let blocked = |taken: &[u32], x: f32, y: f32, id: u32| {
+        let Some((cx, cy)) = slot(x, y) else {
+            return true;
+        };
+        (cy.saturating_sub(1)..(cy + 2).min(oh)).any(|yy| {
+            (cx.saturating_sub(1)..(cx + 2).min(ow)).any(|xx| {
+                let t = taken[yy * ow + xx];
+                t != 0 && t != id
+            })
+        })
+    };
+    let mut rng = Rng::new(salt as u64 ^ 0xf10e);
+    let (sw, sh) = ((w / sep) as usize + 1, (h / sep) as usize + 1);
+    let mut seeds: Vec<(f32, f32)> = (0..sw * sh)
+        .map(|i| {
+            (
+                ((i % sw) as f32 + rng.range(0.1, 0.9)) * sep,
+                ((i / sw) as f32 + rng.range(0.1, 0.9)) * sep,
+            )
+        })
+        .collect();
+    for i in (1..seeds.len()).rev() {
+        seeds.swap(i, rng.below(i + 1));
+    }
+    let max_half = 260.0 * scale.sqrt();
+    for (n, &(x0, y0)) in seeds.iter().enumerate() {
+        let id = n as u32 + 1;
+        if blocked(&taken, x0, y0, id) {
+            continue;
+        }
+        let mut line = std::collections::VecDeque::new();
+        line.push_back((x0, y0));
+        for sign in [1.0, -1.0] {
+            let (mut x, mut y) = (x0, y0);
+            let mut gone = 0.0;
+            while gone < max_half {
+                let (dx, dy) = dir(x, y);
+                let (nx, ny) = (x + sign * 2.0 * dx, y + sign * 2.0 * dy);
+                if blocked(&taken, nx, ny, id) {
+                    break;
+                }
+                (x, y) = (nx, ny);
+                gone += 2.0;
+                if sign > 0.0 {
+                    line.push_back((x, y));
+                } else {
+                    line.push_front((x, y));
+                }
+            }
+        }
+        if line.len() < 20 {
+            continue;
+        }
+        let last = (line.len() - 1) as f32;
+        for (k, &(x, y)) in line.iter().enumerate() {
+            if let Some((cx, cy)) = slot(x, y) {
+                taken[cy * ow + cx] = id;
+            }
+            let swell = (PI * k as f32 / last).sin();
+            raster.stamp(x, y, 2.2 + 1.8 * swell, 0.55 + 0.45 * swell);
+        }
+    }
+    raster
 }
 
 #[cfg(test)]

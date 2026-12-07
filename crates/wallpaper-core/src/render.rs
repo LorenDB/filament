@@ -14,6 +14,8 @@ struct Placement {
     hs: f32,
     design_w: f32,
     turns: u16,
+    /// The tilt's sine and cosine.
+    tilt: (f32, f32),
     mirror: bool,
     ox: f32,
     oy: f32,
@@ -28,6 +30,7 @@ impl Placement {
             hs,
             design_w: if turns.is_multiple_of(2) { ws } else { hs },
             turns,
+            tilt: spec.tilt.to_radians().sin_cos(),
             mirror: spec.mirror,
             ox: spec.x * SHEET,
             oy: spec.y * SHEET,
@@ -37,11 +40,14 @@ impl Placement {
 
     /// The design-sheet point under logical point `(x, y)` of the wallpaper.
     /// The sheet is centred, moved by the offset in screen space (so it moves
-    /// the way the user dragged whichever way it is turned), mirrored, turned
-    /// and zoomed about the centre.
+    /// the way the user dragged whichever way it is turned), tilted in
+    /// screen space (so it tilts the way the slider says, mirrored or not),
+    /// mirrored, turned and zoomed about the centre.
     fn to_design(&self, x: f32, y: f32) -> (f32, f32) {
-        let mut cx = x - self.ws / 2.0 - self.ox;
-        let cy = y - self.hs / 2.0 - self.oy;
+        let (sx, sy) = (x - self.ws / 2.0 - self.ox, y - self.hs / 2.0 - self.oy);
+        let (s, c) = self.tilt;
+        let mut cx = sx * c + sy * s;
+        let cy = -sx * s + sy * c;
         if self.mirror {
             cx = -cx;
         }
@@ -452,5 +458,38 @@ mod tests {
         let place = Placement::new(&ForegroundSpec::default(), 1920.0, 1080.0);
         let (u, v) = place.to_design(100.0, 200.0);
         assert!((u - 100.0).abs() < 1e-3 && (v - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tilting_turns_the_subject_clockwise() {
+        let tilted = |tilt: f32, mirror: bool| {
+            let spec = ForegroundSpec {
+                tilt,
+                mirror,
+                ..Default::default()
+            };
+            Placement::new(&spec, 1920.0, 1080.0)
+        };
+        // A quarter tilt clockwise brings the sheet's right middle to the
+        // screen's bottom middle, mirrored or not (mirroring flips the sheet
+        // first, so its left middle lands there instead).
+        let (u, v) = tilted(90.0, false).to_design(960.0, 540.0 + 300.0);
+        assert!(
+            (u - 1260.0).abs() < 1e-2 && (v - 540.0).abs() < 1e-2,
+            "{u} {v}"
+        );
+        let (u, v) = tilted(90.0, true).to_design(960.0, 540.0 + 300.0);
+        assert!(
+            (u - 660.0).abs() < 1e-2 && (v - 540.0).abs() < 1e-2,
+            "{u} {v}"
+        );
+        // Half a turn of tilt is half a turn.
+        let half = ForegroundSpec {
+            turn: 180,
+            ..Default::default()
+        };
+        let a = tilted(180.0, false).to_design(300.0, 200.0);
+        let b = Placement::new(&half, 1920.0, 1080.0).to_design(300.0, 200.0);
+        assert!((a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() < 1e-2);
     }
 }

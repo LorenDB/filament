@@ -178,6 +178,128 @@ impl Rng {
     }
 }
 
+/// Values on a grid of square cells over part of a sheet, for effects that
+/// draw by tracing curves or counting points rather than by a formula per
+/// dot. Outside the grid every value is zero.
+#[derive(Debug, Clone)]
+pub(crate) struct Raster {
+    x0: f32,
+    y0: f32,
+    cell: f32,
+    w: usize,
+    h: usize,
+    v: Vec<f32>,
+}
+
+impl Raster {
+    /// A grid of `cell`-sized cells covering `x0..x1` across and `y0..y1`
+    /// down.
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32, cell: f32) -> Self {
+        let w = ((x1 - x0) / cell).ceil().clamp(1.0, 8192.0) as usize;
+        let h = ((y1 - y0) / cell).ceil().clamp(1.0, 8192.0) as usize;
+        Self {
+            x0,
+            y0,
+            cell,
+            w,
+            h,
+            v: vec![0.0; w * h],
+        }
+    }
+
+    /// Whether `(x, y)` is on the grid.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.index(x, y).is_some()
+    }
+
+    fn index(&self, x: f32, y: f32) -> Option<usize> {
+        let cx = ((x - self.x0) / self.cell).floor();
+        let cy = ((y - self.y0) / self.cell).floor();
+        (cx >= 0.0 && cy >= 0.0 && cx < self.w as f32 && cy < self.h as f32)
+            .then(|| cy as usize * self.w + cx as usize)
+    }
+
+    /// The value of the cell under `(x, y)`.
+    pub fn get(&self, x: f32, y: f32) -> f32 {
+        self.index(x, y).map_or(0.0, |i| self.v[i])
+    }
+
+    /// The value at `(x, y)`, interpolated between the four nearest cell
+    /// centres.
+    pub fn get_smooth(&self, x: f32, y: f32) -> f32 {
+        let fx = (x - self.x0) / self.cell - 0.5;
+        let fy = (y - self.y0) / self.cell - 0.5;
+        if !(fx > -1.0 && fy > -1.0 && fx < self.w as f32 && fy < self.h as f32) {
+            return 0.0;
+        }
+        let (ix, iy) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - ix, fy - iy);
+        let at = |cx: f32, cy: f32| {
+            if cx < 0.0 || cy < 0.0 || cx >= self.w as f32 || cy >= self.h as f32 {
+                0.0
+            } else {
+                self.v[cy as usize * self.w + cx as usize]
+            }
+        };
+        let top = at(ix, iy) + (at(ix + 1.0, iy) - at(ix, iy)) * tx;
+        let bottom = at(ix, iy + 1.0) + (at(ix + 1.0, iy + 1.0) - at(ix, iy + 1.0)) * tx;
+        top + (bottom - top) * ty
+    }
+
+    /// Adds `v` to the cell under `(x, y)`.
+    pub fn add(&mut self, x: f32, y: f32, v: f32) {
+        if let Some(i) = self.index(x, y) {
+            self.v[i] += v;
+        }
+    }
+
+    /// Raises every cell whose centre lies within `r` of `(x, y)` to at
+    /// least `v`.
+    pub fn stamp(&mut self, x: f32, y: f32, r: f32, v: f32) {
+        let c = self.cell;
+        let lo = |p: f32, o: f32| ((p - r - o) / c - 0.5).ceil().max(0.0);
+        let hi = |p: f32, o: f32, n: usize| ((p + r - o) / c - 0.5).floor().min(n as f32 - 1.0);
+        let (x_lo, x_hi) = (lo(x, self.x0), hi(x, self.x0, self.w));
+        let (y_lo, y_hi) = (lo(y, self.y0), hi(y, self.y0, self.h));
+        if !(x_lo <= x_hi && y_lo <= y_hi) {
+            return;
+        }
+        for cy in y_lo as usize..=y_hi as usize {
+            let py = self.y0 + (cy as f32 + 0.5) * c;
+            for cx in x_lo as usize..=x_hi as usize {
+                let px = self.x0 + (cx as f32 + 0.5) * c;
+                if sq(px - x) + sq(py - y) <= r * r {
+                    let cell = &mut self.v[cy * self.w + cx];
+                    *cell = cell.max(v);
+                }
+            }
+        }
+    }
+
+    /// Averages every cell with its eight neighbours.
+    pub fn blur(&mut self) {
+        let (w, h) = (self.w, self.h);
+        let mut out = vec![0.0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0.0;
+                for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                    for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                        sum += self.v[yy * w + xx];
+                    }
+                }
+                out[y * w + x] = sum / 9.0;
+            }
+        }
+        self.v = out;
+    }
+
+    /// Every cell's value, row by row.
+    pub fn values_mut(&mut self) -> &mut [f32] {
+        &mut self.v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +341,23 @@ mod tests {
         let mut b = Rng::new(3);
         assert_eq!(a.next_u64(), b.next_u64());
         assert!((0.0..1.0).contains(&a.f32()));
+    }
+
+    #[test]
+    fn rasters_stamp_and_read_back() {
+        let mut r = Raster::new(-10.0, -10.0, 50.0, 30.0, 2.0);
+        r.stamp(10.0, 10.0, 4.0, 0.8);
+        r.stamp(10.0, 10.0, 2.0, 0.5);
+        assert_eq!(r.get(10.0, 10.0), 0.8);
+        assert_eq!(r.get(10.0, 15.0), 0.0);
+        assert_eq!(r.get(-30.0, 10.0), 0.0);
+        assert!(r.get_smooth(10.0, 10.0) > 0.7);
+        assert!(!r.contains(51.0, 0.0) && r.contains(49.0, 29.0));
+        // Stamps over an edge keep to the grid.
+        r.stamp(-10.0, 29.0, 6.0, 1.0);
+        assert_eq!(r.get(-9.0, 29.0), 1.0);
+        r.add(0.0, 0.0, 2.0);
+        r.add(0.5, 0.5, 2.0);
+        assert_eq!(r.get(0.0, 0.0), 4.0);
     }
 }
