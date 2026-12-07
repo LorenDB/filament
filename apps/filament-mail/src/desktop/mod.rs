@@ -1,25 +1,32 @@
-//! Running in the background on the Linux desktop: one instance per session, a tray
-//! icon, new-mail notifications, and starting at login.
+//! Running in the background on the Linux and Windows desktops: one instance per
+//! session, a tray icon, new-mail notifications, the unread count on the app's
+//! icon, and starting at login.
 //!
 //! The app (`MailApp`) is owned here rather than by its window, so closing the
 //! window to the tray keeps it, its sync and its INBOX watchers alive; showing the
 //! window again opens a new one around the same app. Everything that talks to the
-//! session bus runs on background threads, and what the UI must act on arrives as a
-//! [`DesktopEvent`], handled on the main thread. Off Linux (Android), and in demo
-//! mode, there is no bus and these features are off.
+//! session bus (Linux) or the shell (Windows, `win`) runs on background threads,
+//! and what the UI must act on arrives as a [`DesktopEvent`], handled on the main
+//! thread. On Android, and in demo mode, these features are off.
 
 #[cfg(target_os = "linux")]
 mod autostart;
 #[cfg(target_os = "linux")]
 mod badge;
+#[cfg(any(target_os = "linux", windows))]
+mod book;
 #[cfg(target_os = "linux")]
 mod connectivity;
 #[cfg(target_os = "linux")]
 mod instance;
+#[cfg(any(target_os = "linux", windows))]
+mod menu;
 #[cfg(target_os = "linux")]
 mod notify;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(windows)]
+mod win;
 
 use crate::app::MailApp;
 use crate::new_mail::{NewMail, NotificationText};
@@ -28,20 +35,26 @@ use gpui::{App, Entity, Global, WindowHandle};
 
 #[cfg(target_os = "linux")]
 pub use instance::Claim;
+#[cfg(target_os = "linux")]
+use notify::Notifier;
+#[cfg(windows)]
+pub use win::Shell;
+#[cfg(windows)]
+use win::Notifier;
 
 /// Wayland `app_id`, X11 `WM_CLASS`, bus name and desktop entry name.
 pub const APP_ID: &str = "dev.lorendb.FilamentMail";
 
 /// A button on a new-mail notification.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeAction {
     MarkRead,
     Archive,
 }
 
-// Only the Linux bus code sends these.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Only the Linux bus code and the Windows shell send these.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopEvent {
     /// Show the window, opening it if it was closed to the tray.
@@ -90,6 +103,20 @@ pub fn claim_instance(
     }
 }
 
+/// Claims this session's instance. `None` means another instance was running and
+/// has been asked to show its window: exit. `Some(None)`: no shell window, so run
+/// without background features.
+#[cfg(windows)]
+pub fn claim_instance(
+    events: flume::Sender<DesktopEvent>,
+    compose: Option<&str>,
+) -> Option<Option<Shell>> {
+    match win::claim(events, compose) {
+        win::Claim::First(shell) => Some(shell),
+        win::Claim::AlreadyRunning => None,
+    }
+}
+
 struct Desktop {
     app: Entity<MailApp>,
     window: Option<WindowHandle<AppShell>>,
@@ -100,16 +127,22 @@ struct Desktop {
     bus: Option<zbus::blocking::Connection>,
     #[cfg(target_os = "linux")]
     tray: Option<tray::Tray>,
-    #[cfg(target_os = "linux")]
-    notifier: Option<notify::Notifier>,
+    /// The hidden window that is the instance, and holds the tray icon.
+    #[cfg(windows)]
+    shell: Option<Shell>,
+    #[cfg(any(target_os = "linux", windows))]
+    notifier: Option<Notifier>,
     /// The launcher badge, and the count last sent to it.
     #[cfg(target_os = "linux")]
     badge: Option<badge::Badge>,
     #[cfg(target_os = "linux")]
     badge_sent: Option<usize>,
-    #[cfg(target_os = "linux")]
-    stale_check: notify::Throttle,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// The count on the window's taskbar button.
+    #[cfg(windows)]
+    badge: win::Badge,
+    #[cfg(any(target_os = "linux", windows))]
+    stale_check: book::Throttle,
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     events: flume::Sender<DesktopEvent>,
     unread: Option<usize>,
 }
@@ -123,13 +156,16 @@ pub fn start(
     app: Entity<MailApp>,
     settings: BackgroundSettings,
     #[cfg(target_os = "linux")] bus: Option<zbus::blocking::Connection>,
+    #[cfg(windows)] shell: Option<Shell>,
     events: (flume::Sender<DesktopEvent>, flume::Receiver<DesktopEvent>),
     demo_mode: bool,
 ) {
     let (events_tx, events_rx) = events;
     #[cfg(target_os = "linux")]
     let enabled = bus.is_some() && !demo_mode;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let enabled = shell.is_some() && !demo_mode;
+    #[cfg(not(any(target_os = "linux", windows)))]
     let enabled = {
         let _ = demo_mode;
         false
@@ -143,14 +179,18 @@ pub fn start(
         bus,
         #[cfg(target_os = "linux")]
         tray: None,
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
+        shell,
+        #[cfg(any(target_os = "linux", windows))]
         notifier: None,
         #[cfg(target_os = "linux")]
         badge: None,
         #[cfg(target_os = "linux")]
         badge_sent: None,
-        #[cfg(target_os = "linux")]
-        stale_check: notify::Throttle::default(),
+        #[cfg(windows)]
+        badge: win::Badge::default(),
+        #[cfg(any(target_os = "linux", windows))]
+        stale_check: book::Throttle::default(),
         events: events_tx,
         unread: None,
     });
@@ -164,7 +204,7 @@ pub fn start(
     .detach();
     // Whenever the app changes (mail read, archived, synced), close the
     // notifications for mail that is no longer new.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     cx.observe(&cx.global::<Desktop>().app.clone(), |_, cx| {
         check_notifications(cx)
     })
@@ -188,6 +228,27 @@ pub fn start(
         })
         .detach();
     }
+
+    #[cfg(windows)]
+    {
+        // Also in demo mode, whose sample inbox shows the offline line too. Waking
+        // from sleep arrives at the shell window.
+        win::watch_network(cx.global::<Desktop>().events.clone());
+        // However the app ends, its tray icon goes, and its toasts, which nothing
+        // would answer any more.
+        cx.on_app_quit(|cx| {
+            if let Some(desktop) = cx.try_global::<Desktop>() {
+                if let Some(shell) = &desktop.shell {
+                    shell.remove_tray_now();
+                }
+                if desktop.notifier.is_some() {
+                    win::clear_notifications();
+                }
+            }
+            std::future::ready(())
+        })
+        .detach();
+    }
     apply_settings(cx, settings);
     let unread = cx.global::<Desktop>().app.read(cx).inbox_unread();
     set_unread_count(cx, unread);
@@ -195,6 +256,10 @@ pub fn start(
     if enabled && settings.start_at_login {
         // Fire and forget: the work runs on its own thread either way.
         drop(crate::background::run_blocking("autostart", autostart::refresh));
+    }
+    #[cfg(windows)]
+    if enabled && settings.start_at_login {
+        drop(crate::background::run_blocking("autostart", win::refresh_autostart));
     }
     if !(enabled && settings.start_in_tray) {
         show_window(cx);
@@ -247,6 +312,22 @@ pub fn show_window(cx: &mut App) {
         }
     }
     cx.global_mut::<Desktop>().window = window;
+    // The new window's taskbar button gets the count once Windows has made it.
+    #[cfg(windows)]
+    if window.is_some() {
+        cx.global_mut::<Desktop>().badge.reset();
+        cx.spawn(async move |cx| {
+            for delay in [100, 1000] {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay))
+                    .await;
+                if cx.update(sync_taskbar_badge).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 /// Saves what the app keeps across runs and ends it.
@@ -277,7 +358,13 @@ pub fn tray_visible(cx: &App) -> Option<bool> {
     {
         cx.try_global::<Desktop>()?.tray.as_ref()?.host_present()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let desktop = cx.try_global::<Desktop>()?;
+        let want_tray = desktop.settings.close_to_tray || desktop.settings.start_in_tray;
+        desktop.shell.as_ref().filter(|_| want_tray)?.tray_visible()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = cx;
         None
@@ -308,7 +395,16 @@ pub fn apply_settings(cx: &mut App, settings: BackgroundSettings) {
             desktop.notifier = Some(notify::Notifier::start(bus, desktop.events.clone()));
         }
     }
+    #[cfg(windows)]
+    if let Some(shell) = desktop.shell.as_ref().filter(|_| desktop.enabled) {
+        shell.set_tray(settings.close_to_tray || settings.start_in_tray);
+        if settings.notify_new_mail && desktop.notifier.is_none() {
+            desktop.notifier = Some(Notifier::start(desktop.events.clone()));
+        }
+    }
     cx.set_quit_when_last_window_closes(!keep_running);
+    #[cfg(windows)]
+    sync_taskbar_badge(cx);
 }
 
 /// Turns starting at login on or off in the background; `done` gets the outcome.
@@ -326,7 +422,16 @@ pub fn set_start_at_login(
         })
         .detach();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let job = crate::background::run_blocking("autostart", move || win::set_autostart(enabled));
+        cx.spawn(async move |cx| {
+            let result = job.await.and_then(|r| r);
+            let _ = cx.update(|cx| done(result, cx));
+        })
+        .detach();
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = enabled;
         done(Err("not supported here".into()), cx);
@@ -353,7 +458,7 @@ pub fn notify_new_mail(cx: &App, mail: &[NewMail], window_focused: bool) {
     if !desktop.enabled || !desktop.settings.notify_new_mail || mail.is_empty() || window_focused {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(notifier) = &desktop.notifier {
         notifier.show(mail.to_vec(), desktop.settings.notification_text);
     }
@@ -362,16 +467,16 @@ pub fn notify_new_mail(cx: &App, mail: &[NewMail], window_focused: bool) {
 /// Called whenever the app changes, which includes every frame of a scroll or
 /// animation: does nothing while no notification is showing, and otherwise looks
 /// at the mail at most every quarter second (the last change always gets its look).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn check_notifications(cx: &mut App) {
     let desktop = cx.global_mut::<Desktop>();
     if !desktop.notifier.as_ref().is_some_and(|n| n.any_live()) {
         return;
     }
     match desktop.stale_check.request(std::time::Instant::now()) {
-        notify::Gate::Skip => {}
-        notify::Gate::Now => withdraw_stale_notifications(cx),
-        notify::Gate::Later(delay) => cx
+        book::Gate::Skip => {}
+        book::Gate::Now => withdraw_stale_notifications(cx),
+        book::Gate::Later(delay) => cx
             .spawn(async move |cx| {
                 cx.background_executor().timer(delay).await;
                 let _ = cx.update(|cx| {
@@ -385,7 +490,7 @@ fn check_notifications(cx: &mut App) {
 
 /// Closes the notifications whose mail has been read, archived or deleted, here
 /// or on another device (seen during sync).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn withdraw_stale_notifications(cx: &mut App) {
     let desktop = cx.global::<Desktop>();
     let Some(notifier) = &desktop.notifier else {
@@ -398,7 +503,8 @@ fn withdraw_stale_notifications(cx: &mut App) {
     }
 }
 
-/// Shows the Inbox unread count in the tray icon's tooltip.
+/// Shows the Inbox unread count in the tray icon's tooltip (and on the app's icon,
+/// when that is on).
 pub fn set_unread_count(cx: &mut App, unread: usize) {
     if !cx.has_global::<Desktop>() {
         return;
@@ -412,11 +518,53 @@ pub fn set_unread_count(cx: &mut App, unread: usize) {
     sync_badge(desktop);
     #[cfg(target_os = "linux")]
     if let Some(tray) = &desktop.tray {
-        tray.set_tooltip(match unread {
-            0 => "No unread mail".to_string(),
-            1 => "1 unread conversation in Inbox".to_string(),
-            n => format!("{n} unread conversations in Inbox"),
-        });
+        tray.set_tooltip(unread_text(unread));
+    }
+    #[cfg(windows)]
+    {
+        // Kept by the shell even while there is no icon, for when there is one.
+        if let Some(shell) = &desktop.shell {
+            shell.set_tooltip(unread_text(unread));
+        }
+        sync_taskbar_badge(cx);
+    }
+}
+
+/// The tray icon's tooltip line for `unread` Inbox conversations.
+#[cfg(any(target_os = "linux", windows))]
+fn unread_text(unread: usize) -> String {
+    match unread {
+        0 => "No unread mail".to_string(),
+        1 => "1 unread conversation in Inbox".to_string(),
+        n => format!("{n} unread conversations in Inbox"),
+    }
+}
+
+/// Shows the Inbox count on the open window's taskbar button (or hides it when
+/// the option is off). A count that didn't take, because the button wasn't there
+/// yet, is tried again on the next change.
+#[cfg(windows)]
+fn sync_taskbar_badge(cx: &mut App) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Some(desktop) = cx.try_global::<Desktop>() else {
+        return;
+    };
+    let (Some(window), Some(unread)) = (desktop.window, desktop.unread) else {
+        return;
+    };
+    if !desktop.enabled {
+        return;
+    }
+    let count = if desktop.settings.badge_unread { unread } else { 0 };
+    let hwnd = window
+        .update(cx, |_, window, _| match window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+            _ => None,
+        })
+        .ok()
+        .flatten();
+    if let Some(hwnd) = hwnd {
+        cx.global_mut::<Desktop>().badge.set(hwnd, count);
     }
 }
 

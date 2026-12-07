@@ -50,6 +50,37 @@ ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 resvg = { version = "0.45", default-features = false }
 zbus = "5"
 
+[target.'cfg(windows)'.dependencies]
+# Background mode on Windows (single instance, tray, toasts, start at login, network
+# and sleep). gpui already builds these crates; the `windows` features beyond gpui's
+# are the toast (UI_Notifications, Data_Xml_Dom, and Win32_UI_Notifications for the
+# activator that clicks in the notification center reach) and network
+# (Networking_Connectivity) bindings, which add no crates.
+raw-window-handle = "0.6"
+# Text (with the system's fonts) draws the taskbar badge's number.
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# `#[implement]` (the toast activator) expands to paths in windows-core.
+windows-core = "0.61"
+windows-registry = "0.5"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "Networking_Connectivity",
+    "UI_Notifications",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_Notifications",
+    "Win32_UI_WindowsAndMessaging",
+]
+
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
 jni = "0.21"

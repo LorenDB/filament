@@ -6,6 +6,7 @@
 //! own. The icon is sent as pixels, so it shows even where the app's icon is not
 //! installed in the icon theme (`cargo run`).
 
+use super::menu::{MENU, menu_event};
 use super::{APP_ID, DesktopEvent};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -241,27 +242,6 @@ impl Item {
 
     #[zbus(signal)]
     async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-}
-
-/// Menu entries: (id, label). Id 0 is the root; a `None` label is a separator.
-const MENU: [(i32, Option<&str>); 6] = [
-    (1, Some("Open Filament Mail")),
-    (5, Some("New message")),
-    (2, Some("Check for new mail")),
-    (6, Some("About Filament Mail")),
-    (3, None),
-    (4, Some("Quit")),
-];
-
-fn menu_event(id: i32) -> Option<DesktopEvent> {
-    match id {
-        1 => Some(DesktopEvent::ShowWindow),
-        2 => Some(DesktopEvent::SyncNow),
-        4 => Some(DesktopEvent::Quit),
-        5 => Some(DesktopEvent::Compose(String::new())),
-        6 => Some(DesktopEvent::About),
-        _ => None,
-    }
 }
 
 fn owned(value: Value<'_>) -> OwnedValue {

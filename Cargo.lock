@@ -2200,10 +2200,14 @@ dependencies = [
  "log",
  "mail-core",
  "md-core",
+ "raw-window-handle",
  "resvg",
  "smallvec",
  "unicode-segmentation",
  "ureq",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+ "windows-registry 0.5.3",
  "zbus",
 ]
 

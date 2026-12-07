@@ -85,6 +85,11 @@ Changes from upstream:
   after the last window closes (upstream always stops it), so the app can stay
   in the tray and reopen a window later. The `Platform` method defaults to a
   no-op, so other platforms are unchanged.
+- `src/platform/windows/platform.rs`: the same for Windows. Upstream posts
+  `WM_QUIT` whenever the last window closes; the platform window now does so
+  only while `quit_when_last_window_closes` (a `Cell` on
+  `WindowsPlatformInner`, true by default) is set, so Filament Mail can close
+  its window to the notification area.
 - `src/platform/linux/wayland/{client,clipboard}.rs`: file drops into a Flatpak.
   A sandboxed app cannot see the host paths in a drag's `text/uri-list`, so a
   file dropped from a file manager failed to attach. Inside a Flatpak

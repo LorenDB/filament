@@ -51,6 +51,15 @@ pub fn run_desktop(demo_mode: bool, launch: Launch) {
             None => return,
         }
     };
+    #[cfg(windows)]
+    let shell = if demo_mode {
+        None
+    } else {
+        match desktop::claim_instance(events_tx.clone(), launch.compose.as_deref()) {
+            Some(shell) => shell,
+            None => return,
+        }
+    };
     Application::new().run(move |cx: &mut App| {
         let _ = filament_ui::register_bundled_fonts(cx);
         filament_ui::watch_desktop_motion(cx);
@@ -65,6 +74,8 @@ pub fn run_desktop(demo_mode: bool, launch: Launch) {
             settings,
             #[cfg(target_os = "linux")]
             bus,
+            #[cfg(windows)]
+            shell,
             (events_tx, events_rx),
             demo_mode,
         );

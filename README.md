@@ -88,7 +88,7 @@ Install [Rust](https://rustup.rs) with its default MSVC toolchain and, when rust
 winget install Rustlang.Rustup
 ```
 
-On Windows, settings live in `%APPDATA%` and mail, recovery copies and caches in `%LOCALAPPDATA%` (each app's folder, such as `filamentmail`), passwords in the Credential Manager, and Edit's spelling dictionaries (Hunspell `.aff` and `.dic` files) in `%LOCALAPPDATA%\hunspell`. Printing opens a PDF to print from your PDF app. Mail's background mode (tray, notifications, starting at login) is Linux-only for now.
+On Windows, settings live in `%APPDATA%` and mail, recovery copies and caches in `%LOCALAPPDATA%` (each app's folder, such as `filamentmail`), passwords in the Credential Manager, and Edit's spelling dictionaries (Hunspell `.aff` and `.dic` files) in `%LOCALAPPDATA%\hunspell`. Printing opens a PDF to print from your PDF app. Mail's background mode works there too: an icon in the notification area, toasts with Mark as read and Archive, the unread count on the taskbar button, and starting at login (listed in Task Manager's Startup apps).
 
 The apps are GUI programs there, so they open no console window. Their command-line modes (`filament-mcp serve`, `filament-wallpapers render`) still print to the terminal they're started from, but PowerShell doesn't wait for a GUI program or capture its output with `>`: pipe it instead, as in `filament-wallpapers presets | Out-Host`.
 
