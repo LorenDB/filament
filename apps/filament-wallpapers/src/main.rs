@@ -5,6 +5,10 @@
 //! wallpapers from presets or saved recipes without one, as the original
 //! Python generator did.
 
+// A GUI program on Windows, so starting it opens no terminal window; its
+// command-line modes print to the terminal they run in.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod cli;
 mod config;
@@ -24,6 +28,9 @@ const APP_ID: &str = "dev.lorendb.FilamentWallpapers";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        filament_ui::attach_parent_console();
+    }
     let result = match args.first().map(String::as_str) {
         None => {
             open_window();

@@ -17,3 +17,7 @@ rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+
+# The icon and version information of the Windows `.exe` (`build.rs`).
+[build-dependencies]
+filament-winres.workspace = true

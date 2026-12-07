@@ -1,0 +1,8 @@
+[package]
+name = "filament-winres"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# No dependencies: each app's build script uses it, on every platform.
+[dependencies]

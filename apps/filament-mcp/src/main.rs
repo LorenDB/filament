@@ -5,6 +5,10 @@
 //! runs that app's MCP server on stdio, for an MCP client to start. The
 //! servers honor the window's settings while they run.
 
+// A GUI program on Windows, so starting it opens no terminal window; its
+// command-line modes print to the terminal they run in.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod activity;
 mod apps;
 mod config;
@@ -59,6 +63,9 @@ Register a server with Claude Code:
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        filament_ui::attach_parent_console();
+    }
     let result = match args.first().map(String::as_str) {
         None => {
             open_window();

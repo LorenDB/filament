@@ -54,3 +54,7 @@ zbus = "5"
 android_logger = "0.14"
 jni = "0.21"
 log = "0.4"
+
+# The icon and version information of the Windows `.exe` (`build.rs`).
+[build-dependencies]
+filament-winres.workspace = true

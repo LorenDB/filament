@@ -14,3 +14,7 @@ smallvec.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 futures = "0.3"
+
+# A console for command-line modes (`console.rs`); the version and features gpui builds.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_System_Console"] }

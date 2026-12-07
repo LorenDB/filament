@@ -25,3 +25,7 @@ zbus = "5"
 # Moving files to the Recycle Bin. The version and features gpui builds.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_UI_Shell"] }
+
+# The icon and version information of the Windows `.exe` (`build.rs`).
+[build-dependencies]
+filament-winres.workspace = true

@@ -1,3 +1,6 @@
+// A GUI program on Windows, so starting it opens no terminal window.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 /// Sample inbox, for screenshots and UI work. Live mail is unchanged.
 fn demo_requested() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--demo")

@@ -90,6 +90,8 @@ winget install Rustlang.Rustup
 
 On Windows, settings live in `%APPDATA%` and mail, recovery copies and caches in `%LOCALAPPDATA%` (each app's folder, such as `filamentmail`), passwords in the Credential Manager, and Edit's spelling dictionaries (Hunspell `.aff` and `.dic` files) in `%LOCALAPPDATA%\hunspell`. Printing opens a PDF to print from your PDF app. Mail's background mode (tray, notifications, starting at login) is Linux-only for now.
 
+The apps are GUI programs there, so they open no console window. Their command-line modes (`filament-mcp serve`, `filament-wallpapers render`) still print to the terminal they're started from, but PowerShell doesn't wait for a GUI program or capture its output with `>`: pipe it instead, as in `filament-wallpapers presets | Out-Host`.
+
 Build and run an app:
 
 ```bash
@@ -108,6 +110,7 @@ Bundled fonts: **Geist** and **Geist Mono** (SIL Open Font License 1.1) are embe
 - `crates/mail-core` — Filament Mail's UI-free protocol and storage layer (IMAP/SMTP, OAuth, MIME, SQLite cache).
 - `crates/md-core` — UI-free Markdown analysis, editing transforms, spell checking, folder scanning, and Edit's config, plus the HTML Filament Mail sends for Markdown messages.
 - `crates/wallpaper-core` — Filament Wallpapers' UI-free renderer: the Braille dot field, the effects, palettes, and recipes.
+- `crates/filament-winres` — builds each app's Windows icon and version information into its `.exe`.
 - `apps/filament-mail` — the Filament Mail app (desktop binary and Android library).
 - `apps/filament-edit` — the Filament Edit app.
 - `apps/filament-mcp` — Filament MCP: the settings window and the read-only MCP servers for Mail and Edit.

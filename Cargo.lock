@@ -2159,6 +2159,7 @@ dependencies = [
  "chrono",
  "filament-print",
  "filament-ui",
+ "filament-winres",
  "futures",
  "gpui",
  "md-core",
@@ -2186,6 +2187,7 @@ dependencies = [
  "filament-dirs",
  "filament-print",
  "filament-ui",
+ "filament-winres",
  "flume",
  "fontique",
  "futures",
@@ -2213,6 +2215,7 @@ dependencies = [
  "chrono",
  "filament-dirs",
  "filament-ui",
+ "filament-winres",
  "gpui",
  "mail-core",
  "md-core",
@@ -2254,6 +2257,7 @@ dependencies = [
  "image",
  "md-core",
  "smallvec",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -2264,6 +2268,7 @@ dependencies = [
  "ashpd 0.11.1",
  "filament-dirs",
  "filament-ui",
+ "filament-winres",
  "futures",
  "gpui",
  "image",
@@ -2274,6 +2279,10 @@ dependencies = [
  "wallpaper-core",
  "windows 0.61.3",
 ]
+
+[[package]]
+name = "filament-winres"
+version = "0.2.0"
 
 [[package]]
 name = "filedescriptor"

@@ -1,5 +1,6 @@
 pub mod braille;
 pub mod components;
+pub mod console;
 pub mod control;
 pub mod fonts;
 pub mod icons;
@@ -24,6 +25,7 @@ pub use components::{
     fl_spinner, fl_square_button, fl_status_square, fl_theme_choice, fl_tooltip,
     fl_window_maximize_glyph, with_crop_brackets,
 };
+pub use console::attach_parent_console;
 pub use control::{
     DISABLED_OPACITY, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, FieldState, FlControl, FlField,
     FlFocusRoot, InertScope, KeyboardReach, fl_control_focused, fl_error_mark, fl_focus_home,

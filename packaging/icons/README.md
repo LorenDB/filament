@@ -10,6 +10,17 @@ packaging/icons/generate.py --preview /tmp/icons.html
 
 The preview page shows every drawing zoomed with nearest-neighbour scaling, then at 1x next to the full design squeezed to the same size, on a dark or light background. It needs nothing but a browser.
 
+## Windows icons
+
+Each Windows `.exe` carries `assets/icons/<app>.ico` (built in by the app's `build.rs`). It holds the 16, 24, 32 and 48px drawings and the full design at 64, 128 and 256px, as PNGs. Regenerate the `.ico` files whenever a drawing or design changes:
+
+```bash
+packaging/icons/generate.py --ico                    # also rewrite assets/icons/<app>.ico
+packaging/icons/generate.py --ico --resvg ~/bin/resvg
+```
+
+This renders with the [resvg](https://github.com/linebender/resvg) command line (`cargo install resvg`), which must be on `PATH` or given with `--resvg`. The `.ico` files aren't checked by `--check`.
+
 ## Files
 
 - `pixelgrid.py`: the shared tile and rim, colours, pixel shapes (`hline`, `box`, `staircase`, `crops`, …), the `Canvas` that turns pixel sets into SVG, and the preview page.
