@@ -1,0 +1,60 @@
+# Windows: compiles the `cfg(windows)` code that the Publish workflow, which
+# builds only on Linux, never does, and runs the tests there. It publishes
+# nothing, and Publish doesn't wait on it.
+name: Windows
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - "android/**"
+      - "packaging/**"
+  pull_request:
+    paths-ignore:
+      - "android/**"
+      - "packaging/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes a run still in
+# progress.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Dev builds compile every dependency at opt-level 3 (Cargo.toml). Without
+  # debug info they link faster and the cache stays smaller.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    name: Check and test
+    runs-on: windows-latest
+    # A cold build (no cache yet, or a new toolchain or Cargo.lock) takes most
+    # of an hour on the 4-core runner; with the cache, a fraction of that.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The compiled dependencies, keyed on the toolchain and Cargo.lock. Only
+      # master saves them: a pull request's cache serves that pull request
+      # alone, and every cache here shares the repository's 10 GB with
+      # Publish's. A failed run still saves, so a failing test doesn't throw
+      # away a cold build.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          cache-on-failure: true
+
+      - name: Check every target
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
