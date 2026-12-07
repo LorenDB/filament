@@ -103,6 +103,14 @@ fn preset(
     }
 }
 
+/// `recipe` in the stock palette `name`.
+fn in_palette(name: &str, mut recipe: Recipe) -> Recipe {
+    if let Some(palette) = Palette::stock_named(name) {
+        recipe.palette = palette;
+    }
+    recipe
+}
+
 impl Recipe {
     /// The stock wallpapers: the nine scenes Filament's wallpapers began
     /// with, then pairings of the newer effects.
@@ -180,6 +188,45 @@ impl Recipe {
                 b.strength = 0.9;
                 b.seed = 2;
             }),
+            in_palette(
+                "Amber",
+                preset("Saturn", F::Saturn, B::Stars, |_, b| {
+                    b.density = 0.3;
+                    b.moment = 40.0;
+                }),
+            ),
+            in_palette(
+                "Ember",
+                preset("Jupiter", F::Jupiter, B::Stars, |f, b| {
+                    f.seed = 2;
+                    b.density = 0.25;
+                    b.moment = 40.0;
+                }),
+            ),
+            in_palette(
+                "Mars",
+                preset("Mars", F::Mars, B::Stars, |f, b| {
+                    f.seed = 1;
+                    b.tone = Tone::Accent;
+                    b.strength = 0.7;
+                    b.density = 0.25;
+                    b.moment = 40.0;
+                }),
+            ),
+            in_palette(
+                "Glacier",
+                preset("Moon", F::Moon, B::Stars, |f, b| {
+                    f.seed = 1;
+                    b.tone = Tone::Accent;
+                    b.density = 0.3;
+                    b.moment = 40.0;
+                }),
+            ),
+            // The Voyager records are gold.
+            in_palette(
+                "Amber",
+                preset("Pulsar map", F::Pulsars, B::None, |_, _| {}),
+            ),
         ]
     }
 

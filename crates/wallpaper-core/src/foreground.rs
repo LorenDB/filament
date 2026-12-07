@@ -7,7 +7,7 @@
 //! dithering, crisp strokes lit at a flat threshold, and how much of the
 //! background it hides there.
 
-use crate::field::{Rng, SHEET as LH, bayer2, fbm, hash32, smoothstep, sq, unit};
+use crate::field::{Rng, SHEET as LH, bayer2, fbm, hash32, smoothstep, sq, unit, value_noise};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -29,10 +29,15 @@ pub enum Foreground {
     Nova,
     Waveform,
     Galaxy,
+    Saturn,
+    Jupiter,
+    Mars,
+    Moon,
+    Pulsars,
 }
 
 impl Foreground {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 19] = [
         Self::None,
         Self::Horizon,
         Self::Twist,
@@ -47,6 +52,11 @@ impl Foreground {
         Self::Nova,
         Self::Waveform,
         Self::Galaxy,
+        Self::Saturn,
+        Self::Jupiter,
+        Self::Mars,
+        Self::Moon,
+        Self::Pulsars,
     ];
 
     pub fn id(self) -> &'static str {
@@ -65,6 +75,11 @@ impl Foreground {
             Self::Nova => "nova",
             Self::Waveform => "waveform",
             Self::Galaxy => "galaxy",
+            Self::Saturn => "saturn",
+            Self::Jupiter => "jupiter",
+            Self::Mars => "mars",
+            Self::Moon => "moon",
+            Self::Pulsars => "pulsars",
         }
     }
 
@@ -88,6 +103,11 @@ impl Foreground {
             Self::Nova => "Nova",
             Self::Waveform => "Waveform",
             Self::Galaxy => "Galaxy",
+            Self::Saturn => "Saturn",
+            Self::Jupiter => "Jupiter",
+            Self::Mars => "Mars",
+            Self::Moon => "Moon",
+            Self::Pulsars => "Pulsar map",
         }
     }
 
@@ -107,6 +127,11 @@ impl Foreground {
             Self::Nova => "A burst of rays and debris from a hot square core",
             Self::Waveform => "A signal trace and its afterglow over an instrument graticule",
             Self::Galaxy => "A spiral galaxy seen at an angle, its arms broken into clumps",
+            Self::Saturn => "Saturn's banded globe and its rings, each shadowing the other",
+            Self::Jupiter => "Jupiter's belts and zones, the Great Red Spot, and a moon",
+            Self::Mars => "Mars in rust and maroon: dark plains, canyons and volcanoes",
+            Self::Moon => "The cratered Moon, gibbous, its seas and terminator",
+            Self::Pulsars => "The Voyager record's pulsar map: fourteen periods in binary",
         }
     }
 
@@ -120,6 +145,9 @@ impl Foreground {
                 | Self::Nova
                 | Self::Waveform
                 | Self::Galaxy
+                | Self::Jupiter
+                | Self::Mars
+                | Self::Moon
         )
     }
 }
@@ -233,6 +261,8 @@ pub(crate) struct PreparedForeground {
     rays: Vec<Ray>,
     debris: Vec<[f32; 3]>,
     phases: [f32; 4],
+    globe: Option<Globe>,
+    craters: Vec<Crater>,
 }
 
 impl PreparedForeground {
@@ -248,6 +278,8 @@ impl PreparedForeground {
             rays: Vec::new(),
             debris: Vec::new(),
             phases: [0.0; 4],
+            globe: None,
+            craters: Vec::new(),
         };
         match spec.effect {
             Foreground::Threads => {
@@ -319,6 +351,64 @@ impl PreparedForeground {
             Foreground::Waveform | Foreground::Galaxy => {
                 fg.phases = std::array::from_fn(|_| rng.range(0.0, TAU));
             }
+            Foreground::Saturn => {
+                // Lit from the upper left and a little behind the viewer, so
+                // the globe's shadow falls across the rings behind it.
+                fg.globe = Some(Globe::new(
+                    0.6 * w,
+                    0.52 * LH,
+                    225.0,
+                    -0.38,
+                    0.45,
+                    [-0.5, -0.45, 0.74],
+                ));
+            }
+            Foreground::Jupiter => {
+                fg.phases = std::array::from_fn(|_| rng.range(0.0, TAU));
+                fg.globe = Some(Globe::new(
+                    0.6 * w,
+                    0.5 * LH,
+                    350.0,
+                    0.05,
+                    0.05,
+                    [-0.4, -0.12, 0.9],
+                ));
+            }
+            Foreground::Mars => {
+                fg.phases = std::array::from_fn(|_| rng.range(0.0, TAU));
+                fg.globe = Some(Globe::new(
+                    0.62 * w,
+                    0.5 * LH,
+                    330.0,
+                    0.3,
+                    0.42,
+                    [-0.5, -0.3, 0.81],
+                ));
+            }
+            Foreground::Moon => {
+                fg.phases = std::array::from_fn(|_| rng.range(0.0, TAU));
+                fg.globe = Some(Globe::new(
+                    0.62 * w,
+                    0.5 * LH,
+                    340.0,
+                    0.12,
+                    0.1,
+                    [-0.86, -0.04, 0.5],
+                ));
+                // Many small craters and a few large ones, over the whole
+                // sphere so a seed can turn any face to the viewer.
+                fg.craters = (0..260)
+                    .map(|_| {
+                        let z = rng.range(-1.0, 1.0);
+                        let a = rng.range(-PI, PI);
+                        let rxy = (1.0 - z * z).sqrt();
+                        Crater {
+                            c: [rxy * a.cos(), rxy * a.sin(), z],
+                            a: 0.03 + 0.17 * rng.f32().powf(3.0),
+                        }
+                    })
+                    .collect();
+            }
             _ => {}
         }
         fg
@@ -341,6 +431,22 @@ impl PreparedForeground {
             Foreground::Nova => nova(s, w, &self.rays, &self.debris),
             Foreground::Waveform => waveform(s, w, &self.phases),
             Foreground::Galaxy => galaxy(s, w, &self.phases, self.seed),
+            Foreground::Saturn => self
+                .globe
+                .as_ref()
+                .map_or_else(Layers::default, |g| saturn(s, g)),
+            Foreground::Jupiter => self
+                .globe
+                .as_ref()
+                .map_or_else(Layers::default, |g| jupiter(s, g, &self.phases, self.seed)),
+            Foreground::Mars => self
+                .globe
+                .as_ref()
+                .map_or_else(Layers::default, |g| mars(s, g, &self.phases, self.seed)),
+            Foreground::Moon => self.globe.as_ref().map_or_else(Layers::default, |g| {
+                moon(s, g, &self.phases, &self.craters, self.seed)
+            }),
+            Foreground::Pulsars => pulsars(s, w),
         }
     }
 }
@@ -1005,6 +1111,507 @@ fn galaxy(s: &Sample, w: f32, phases: &[f32; 4], seed: u32) -> Layers {
     }
 }
 
+type V3 = [f32; 3];
+
+fn dot3(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm3(v: V3) -> V3 {
+    let l = dot3(v, v).sqrt().max(1e-6);
+    v.map(|c| c / l)
+}
+
+/// A globe seen from far away: its disc on the sheet, its axes in view
+/// space (x right, y down, z towards the viewer) and where its light comes
+/// from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Globe {
+    cx: f32,
+    cy: f32,
+    r: f32,
+    east: V3,
+    north: V3,
+    front: V3,
+    /// Towards the sun.
+    light: V3,
+}
+
+impl Globe {
+    /// `roll` turns the pole clockwise in the picture, `lean` tips it
+    /// towards the viewer, both in radians.
+    fn new(cx: f32, cy: f32, r: f32, roll: f32, lean: f32, light: V3) -> Self {
+        let (sl, cl) = lean.sin_cos();
+        let (sr, cr) = roll.sin_cos();
+        let turn = |v: V3| [v[0] * cr - v[1] * sr, v[0] * sr + v[1] * cr, v[2]];
+        Self {
+            cx,
+            cy,
+            r,
+            east: turn([1.0, 0.0, 0.0]),
+            north: turn([0.0, -cl, sl]),
+            front: turn([0.0, sl, cl]),
+            light: norm3(light),
+        }
+    }
+
+    /// The dot in units of the radius from the centre, and its squared
+    /// distance.
+    fn disc(&self, s: &Sample) -> (f32, f32, f32) {
+        let (dx, dy) = ((s.x - self.cx) / self.r, (s.y - self.cy) / self.r);
+        (dx, dy, dx * dx + dy * dy)
+    }
+
+    /// A view-space vector in the body's terms: east, north, front.
+    fn body(&self, v: V3) -> V3 {
+        [dot3(v, self.east), dot3(v, self.north), dot3(v, self.front)]
+    }
+
+    /// The front of the sphere under a dot on the disc.
+    fn surface(dx: f32, dy: f32, rr: f32) -> V3 {
+        [dx, dy, (1.0 - rr).max(0.0).sqrt()]
+    }
+}
+
+/// Body coordinates turned `spin` radians about the pole.
+fn spun(b: V3, spin: f32) -> V3 {
+    let (s, c) = spin.sin_cos();
+    [b[0] * c - b[2] * s, b[1], b[0] * s + b[2] * c]
+}
+
+/// Latitude and longitude of body coordinates, in radians.
+fn lat_lon(b: V3) -> (f32, f32) {
+    (b[1].clamp(-1.0, 1.0).asin(), b[0].atan2(b[2]))
+}
+
+/// Smooth value noise in space, in about `[0, 1]`, one lattice cell per
+/// unit: textures a sphere without seams or pinched poles.
+fn noise3(p: V3, seed: u32) -> f32 {
+    let f = p.map(f32::floor);
+    let t = [p[0] - f[0], p[1] - f[1], p[2] - f[2]].map(|v| v * v * (3.0 - 2.0 * v));
+    let i = f.map(|v| v as i32 as u32);
+    let corner = |dx: u32, dy: u32, dz: u32| {
+        unit(hash32(
+            i[0].wrapping_add(dx).wrapping_mul(0x9e37_79b9)
+                ^ i[1].wrapping_add(dy).wrapping_mul(0x85eb_ca6b)
+                ^ i[2].wrapping_add(dz).wrapping_mul(0xc2b2_ae35)
+                ^ seed.wrapping_mul(0x27d4_eb2f),
+        ))
+    };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let face = |dz: u32| {
+        let top = lerp(corner(0, 0, dz), corner(1, 0, dz), t[0]);
+        let bottom = lerp(corner(0, 1, dz), corner(1, 1, dz), t[0]);
+        lerp(top, bottom, t[1])
+    };
+    lerp(face(0), face(1), t[2])
+}
+
+/// Four octaves of [`noise3`], in about `[0, 1]`.
+fn fbm3(p: V3, seed: u32) -> f32 {
+    let (mut sum, mut amp, mut p) = (0.0, 0.5, p);
+    for octave in 0..4u32 {
+        sum += amp * noise3(p, seed.wrapping_add(octave * 101));
+        // Turn each octave so the lattice never lines up.
+        p = [
+            p[0] * 1.6 + p[1] * 1.2 + 17.0,
+            -p[0] * 1.2 + p[1] * 1.6 + 31.0,
+            p[2] * 2.0 + 7.0,
+        ];
+        amp *= 0.5;
+    }
+    sum / 0.9375
+}
+
+/// How much of the light Saturn's rings stop at `rho` planet radii from
+/// its centre: the C ring, the bright B ring, the Cassini Division, the A
+/// ring with the Encke Gap, and the thin F ring.
+fn ring_opacity(rho: f32) -> f32 {
+    let band = |lo: f32, hi: f32| {
+        smoothstep(lo - 0.006, lo + 0.006, rho) * smoothstep(hi + 0.006, hi - 0.006, rho)
+    };
+    let c = 0.28 * band(1.24, 1.53);
+    let b = (0.7 + 0.28 * smoothstep(1.53, 1.75, rho)) * band(1.53, 1.95);
+    let cassini = 0.07 * band(1.95, 2.03);
+    let a = 0.62 * band(2.03, 2.27) * (1.0 - 0.85 * band(2.208, 2.226));
+    let f = 0.55 * (-sq((rho - 2.33) / 0.006)).exp();
+    // Ringlets: fine radial structure.
+    let fine = 0.8 + 0.4 * value_noise(rho * 90.0, 0.5, 17);
+    (c + b + cassini + a) * fine + f
+}
+
+/// Saturn: a banded globe in the accent and its rings in ink, the rings'
+/// shadow across the globe and the globe's across the rings.
+fn saturn(s: &Sample, g: &Globe) -> Layers {
+    let (dx, dy, rr) = g.disc(s);
+    let n = g.north;
+    let l = g.light;
+    // Where the dot's line of sight crosses the ring plane.
+    let q = [dx, dy, -(dx * n[0] + dy * n[1]) / n[2].max(1e-3)];
+    let rho = dot3(q, q).sqrt();
+    let op = if (1.1..2.45).contains(&rho) {
+        ring_opacity(rho)
+    } else {
+        0.0
+    };
+    let globe_shadow = {
+        let t = -dot3(q, l);
+        let c = [q[0] + t * l[0], q[1] + t * l[1], q[2] + t * l[2]];
+        t > 0.0 && dot3(c, c) < 1.0
+    };
+    // The rings catch the sun at a low angle: brighter where they open to it.
+    let ring = if globe_shadow {
+        0.0
+    } else {
+        op * (0.75 + 0.35 * dot3(n, l).abs())
+    };
+
+    let planet = (rr < 1.0).then(|| {
+        let p = Globe::surface(dx, dy, rr);
+        let (lat, _) = lat_lon(g.body(p));
+        let lambert = dot3(p, l).max(0.0);
+        // The rings' shadow on the globe.
+        let t = -dot3(p, n) / dot3(l, n);
+        let ring_shadow = if t > 0.0 {
+            let c = [p[0] + t * l[0], p[1] + t * l[1], p[2] + t * l[2]];
+            0.92 * ring_opacity(dot3(c, c).sqrt()).min(1.0)
+        } else {
+            0.0
+        };
+        let bands = 0.74 + 0.26 * (lat * 11.0 + 0.8 * (lat * 27.0).sin()).sin()
+            - 0.3 * smoothstep(0.85, 1.25, lat.abs());
+        let lit = lambert.powf(0.8) * (0.6 + 0.4 * p[2]) * bands * (1.0 - ring_shadow);
+        // Ringshine: light the rings throw back shows the night side faintly,
+        // so the whole globe reads against the rings behind it.
+        let ringshine = 0.2 * smoothstep(0.05, -0.15, dot3(p, l));
+        (p[2], lit.max(ringshine))
+    });
+
+    let ring_in_front = op > 0.02 && planet.is_none_or(|(z, _)| q[2] > z);
+    let show_ring = ring_in_front && (planet.is_none() || op > bayer2(s.gx, s.gy) * 0.9);
+    let mut out = Layers {
+        occlude: if planet.is_some() || op > 0.05 {
+            1.0
+        } else {
+            0.0
+        },
+        ..Default::default()
+    };
+    if show_ring {
+        out.ink = ring * 0.95;
+    } else if let Some((_, v)) = planet {
+        out.sig = v * 1.05;
+    }
+    out
+}
+
+/// Jupiter: belts in the accent and zones in ink, sheared by turbulence,
+/// the Great Red Spot, and a moon with its shadow on the clouds.
+fn jupiter(s: &Sample, g: &Globe, phases: &[f32; 4], seed: u32) -> Layers {
+    let (dx, dy, rr) = g.disc(s);
+    // A moon off the limb, lit by the same sun, and its shadow on the disc.
+    let (mx, my, mr) = (1.32, -0.42, 0.055);
+    let (mdx, mdy) = ((dx - mx) / mr, (dy - my) / mr);
+    let mrr = mdx * mdx + mdy * mdy;
+    if mrr < 1.0 {
+        let p = Globe::surface(mdx, mdy, mrr);
+        return Layers {
+            ink: dot3(p, g.light).max(0.0) * 1.1,
+            occlude: 1.0,
+            ..Default::default()
+        };
+    }
+    if rr >= 1.0 {
+        return Layers::default();
+    }
+    let p = Globe::surface(dx, dy, rr);
+    let shadow_at = (0.18 + 0.2 * phases[3].sin(), 0.12);
+    if sq(dx - shadow_at.0) + sq(dy - shadow_at.1) < sq(mr * 0.9) {
+        return Layers {
+            occlude: 1.0,
+            ..Default::default()
+        };
+    }
+    let b = spun(g.body(p), phases[0]);
+    let (lat, lon) = lat_lon(b);
+    let deg = lat.to_degrees();
+    // Shear along the bands, strongest at their edges.
+    let turb = fbm3(b.map(|c| c * 3.0), seed) - 0.5;
+    let wave = (lon * 14.0 + deg * 0.45 + phases[1]).sin() * (lon * 5.0 + phases[2]).cos();
+    let w = deg + 9.0 * turb + 2.2 * wave;
+    let belt =
+        |c: f32, half: f32, dark: f32| dark * smoothstep(half + 1.5, half - 1.5, (w - c).abs());
+    let mut dark = belt(14.0, 6.0, 1.0)
+        .max(belt(-12.5, 5.0, 0.95))
+        .max(belt(28.0, 3.0, 0.6))
+        .max(belt(-31.0, 2.5, 0.55))
+        .max(belt(39.0, 2.5, 0.4))
+        .max(belt(-41.0, 2.5, 0.4))
+        .max(0.55 * smoothstep(46.0, 62.0, w.abs()));
+    // The Great Red Spot, south of its belt, on the face we see (centred
+    // on longitude -spin). It is the belts' colour, so a pale collar and the
+    // hollow it makes in the belt are what set it apart.
+    let spot_lon = -phases[0] + 0.35 + 0.3 * phases[3].cos();
+    let gl = (lon - spot_lon).sin().atan2((lon - spot_lon).cos());
+    let (ex, ey) = (gl.to_degrees() * lat.cos() / 11.0, (deg + 23.5) / 5.5);
+    let e = ex * ex + ey * ey;
+    let spot = smoothstep(1.0, 0.8, e);
+    let collar = smoothstep(0.85, 1.0, e) * smoothstep(1.7, 1.3, e);
+    let hollow = smoothstep(3.2, 1.4, e);
+    let streaks = fbm3(
+        [b[0] * 10.0, b[1] * 40.0, b[2] * 10.0],
+        seed.wrapping_add(4),
+    );
+    dark = dark * (0.55 + 0.9 * streaks) * (1.0 - hollow) + spot;
+    let lambert = dot3(p, g.light).max(0.0);
+    let shade = lambert.powf(0.7) * (0.45 + 0.55 * p[2].powf(0.6));
+    let fine = 0.85 + 0.3 * fbm3(b.map(|c| c * 14.0), seed.wrapping_add(9));
+    let belt_dot = collar < 0.5 && dark > bayer2(s.gx, s.gy) * 0.95;
+    Layers {
+        sig: if belt_dot {
+            shade * (0.65 + 0.45 * dark.min(1.0) + 0.3 * spot) * fine
+        } else {
+            0.0
+        },
+        ink: if belt_dot {
+            0.0
+        } else {
+            shade * (0.95 + 0.3 * collar) * fine
+        },
+        occlude: 1.0,
+        ..Default::default()
+    }
+}
+
+/// Where `lon` lies from `centre`, both in radians, wrapped to ±π.
+fn lon_from(lon: f32, centre: f32) -> f32 {
+    (lon - centre + PI).rem_euclid(TAU) - PI
+}
+
+/// Mars, drawn for a palette whose ink is a dark shade of its accent: the
+/// rust surface in the accent, lightest towards the sun, and the dark
+/// plains, the canyons of Valles Marineris and the Tharsis volcanoes in
+/// ink. A thin haze lies on the lit limb. The seed turns the globe and
+/// where the canyons sit on it.
+fn mars(s: &Sample, g: &Globe, phases: &[f32; 4], seed: u32) -> Layers {
+    let (dx, dy, rr) = g.disc(s);
+    if rr >= 1.0 {
+        let d = rr.sqrt();
+        let lit = dot3([dx / d, dy / d, 0.0], g.light);
+        let haze = 0.5 * (-(d - 1.0) * g.r / 6.0).exp() * smoothstep(-0.1, 0.5, lit);
+        return Layers {
+            sig: haze,
+            occlude: smoothstep(0.08, 0.3, haze),
+            ..Default::default()
+        };
+    }
+    let p = Globe::surface(dx, dy, rr);
+    let b = spun(g.body(p), phases[0]);
+    let (lat, lon) = lat_lon(b);
+    let lambert = dot3(p, g.light).max(0.0);
+    let plains = smoothstep(0.48, 0.6, fbm3(b.map(|c| c * 1.6 + 3.0), seed));
+    let detail = fbm3(b.map(|c| c * 7.0), seed.wrapping_add(11));
+    // The canyons, kept on the face we see (centred on longitude -spin).
+    let v = lon_from(lon, -phases[0] + 0.45 * (phases[1] / PI - 1.0));
+    let canyon = |centre: f32, reach: f32, width: f32| {
+        if v.abs() > reach {
+            return 0.0;
+        }
+        let path = centre + 0.025 * (v * 9.0 + phases[2]).sin() + 0.04 * v;
+        let half = width * (1.0 - sq(v / reach)).max(0.0).sqrt() + 0.004;
+        smoothstep(half, half * 0.4, (lat - path).abs())
+    };
+    let canyons = canyon(-0.14, 0.55, 0.026).max(canyon(-0.2, 0.3, 0.012));
+    // The Tharsis volcanoes west of them in a line, and Olympus Mons
+    // beyond: each a dark ring round a caldera.
+    let volcano = |lon_c: f32, lat_c: f32, r: f32| {
+        let d = (v - lon_c).hypot((lat - lat_c) / lat.cos().max(0.2)) * lat.cos().max(0.2);
+        let d = (v - lon_c).hypot(lat - lat_c).min(d);
+        smoothstep(r * 0.35, 0.0, (d - r).abs()).max(smoothstep(r * 0.4, r * 0.2, d))
+    };
+    let volcanoes = volcano(-0.78, 0.16, 0.035)
+        .max(volcano(-0.72, 0.02, 0.035))
+        .max(volcano(-0.66, -0.13, 0.035))
+        .max(volcano(-1.15, 0.32, 0.06));
+    let dark = (plains * (0.55 + 0.6 * detail))
+        .max(canyons)
+        .max(volcanoes * 0.9);
+    // Strong limb darkening: the edge of the disc falls to the dark tone.
+    let shade = lambert.powf(0.85) * (0.5 + 0.5 * p[2]);
+    if dark > bayer2(s.gx, s.gy) * 0.95 {
+        Layers {
+            ink: shade * (0.8 + 0.4 * detail) * 0.95,
+            occlude: 1.0,
+            ..Default::default()
+        }
+    } else {
+        Layers {
+            sig: shade * (0.8 + 0.4 * detail) * 1.6,
+            occlude: 1.0,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Crater {
+    /// The crater's centre on the unit sphere, in body coordinates.
+    c: V3,
+    /// Its radius, as an angle.
+    a: f32,
+}
+
+/// The Moon in ink: dark seas, and craters whose walls catch the light near
+/// the terminator. The seed picks the face and the craters.
+fn moon(s: &Sample, g: &Globe, phases: &[f32; 4], craters: &[Crater], seed: u32) -> Layers {
+    let (dx, dy, rr) = g.disc(s);
+    if rr >= 1.0 {
+        return Layers::default();
+    }
+    let p = Globe::surface(dx, dy, rr);
+    let b = spun(g.body(p), phases[0]);
+    let light = spun(g.body(g.light), phases[0]);
+    // Tilt the normal by the slopes of every crater near the dot.
+    let mut nrm = b;
+    let mut floor = 0.0_f32;
+    for c in craters {
+        let cos_d = dot3(b, c.c);
+        if cos_d < (1.8 * c.a).cos() {
+            continue;
+        }
+        let u = cos_d.clamp(-1.0, 1.0).acos() / c.a;
+        // Rising towards the rim inside, falling away outside.
+        let slope = if u < 1.0 {
+            0.9 * u
+        } else {
+            -0.7 * (-(u - 1.0) / 0.25).exp()
+        };
+        let away = norm3([
+            cos_d * b[0] - c.c[0],
+            cos_d * b[1] - c.c[1],
+            cos_d * b[2] - c.c[2],
+        ]);
+        for (n, a) in nrm.iter_mut().zip(away) {
+            *n -= slope * a;
+        }
+        if u < 0.85 {
+            floor = floor.max(0.12);
+        }
+    }
+    let nrm = norm3(nrm);
+    // Crater walls catch the light a little past the terminator, no further:
+    // beyond it they are in the shadow of the curve.
+    let lambert = dot3(nrm, light).max(0.0) * smoothstep(-0.08, 0.12, dot3(b, light));
+    let seas = smoothstep(0.53, 0.62, fbm3(b.map(|c| c * 1.4 + 7.0), seed));
+    let grain = 0.8 + 0.4 * fbm3(b.map(|c| c * 12.0), seed.wrapping_add(5));
+    let albedo = (1.0 - 0.4 * seas) * grain * (1.0 - floor);
+    Layers {
+        ink: lambert.powf(0.9) * albedo * 1.5,
+        occlude: 1.0,
+        ..Default::default()
+    }
+}
+
+/// The pulsar map of the Pioneer plaques and the Voyager record covers:
+/// fourteen pulsars as lines from the Sun, each with its period written in
+/// binary, in units of the hydrogen line's period (0.704 ns), and a long
+/// line to the centre of the galaxy.
+///
+/// Directions are the map's, measured from the galactic centre line (which
+/// points right); negative ones point up. Distances are the map's, with the
+/// galactic centre at 100. From Wm. Robert Johnston, "Reading the
+/// Pioneer/Voyager Pulsar Map", after the diagram in Sagan et al., *Murmurs
+/// of Earth* (1978).
+const PULSARS: [(f32, f32, &str); 14] = [
+    (17.0, 27.0, "1000110001111100100011011101010"), // B1727-47
+    (49.0, 2.0, "10110010011000101011101101111"),    // B1451-68
+    (58.0, 56.0, "100000110110010110001001111000"),  // B1240-64
+    (95.0, 15.0, "111100011011011001010100111"),     // B0833-45, Vela
+    (129.0, 1.0, "10101011011001101100101000011"),   // B0950+08
+    (162.0, 2.0, "101100111011010101011110001011"),  // B0823+26
+    (174.0, 18.0, "10110011100000101010000010"),     // B0531+21, the Crab
+    (177.0, 11.0, "100111101000110101000100111000100"), // B0525+21
+    (-145.0, 7.0, "111100011111100011111000010110"), // B0329+54
+    (-97.0, 10.0, "101101100101101001000010110001"), // B2217+47
+    (-68.0, 3.0, "101111001111001110011000001101"),  // B2016+28
+    (-52.0, 40.0, "11110010111110001110100011110"),  // B1933+16
+    (-45.0, 1.0, "10011001011010111010010111000"),   // B1929+10
+    (-16.0, 4.0, "100000110100101010001110101100"),  // B1642-03
+];
+
+/// Draws [`PULSARS`]. Each line is long enough for its code and grows with
+/// the square root of the pulsar's distance beyond that, so the nearest
+/// still carry theirs (the map's own lengths run from 1 to 56). The code
+/// runs out to the line's tip, one mark a digit: 1 a wide mark in the
+/// accent, 0 a narrow one in ink, so it reads by shape in any palette; the
+/// dot field is too coarse for the plaque's hairline bars and dashes. No
+/// source we found says which end of a line its number starts at; this
+/// puts the most significant digit nearest the Sun.
+fn pulsars(s: &Sample, w: f32) -> Layers {
+    let (cx, cy) = (0.42 * w, 0.5 * LH);
+    let (dx, dy) = (s.x - cx, s.y - cy);
+    let r = dx.hypot(dy);
+    // Digit pitch, half a mark's length, where the lines start, how much
+    // distance adds, and how far the galactic centre line runs.
+    let (slot, mark, inner, grow, centre) = (11.5, 3.4, 70.0, 100.0, 860.0);
+    // Half widths: the plain line, a 0, a 1, and the tick at a line's end.
+    // Rows of dots are up to 7 logical px apart (across a cell gap), so a
+    // straight stroke narrower than that can miss every dot.
+    let (line, zero, one, tick) = (3.6, 3.8, 7.5, 10.0);
+    let (faint, bright) = (0.5, 0.95);
+    let mut out = Layers::default();
+    // The Sun: a small square with a halftone glow.
+    let sun_d = dx.abs().max(dy.abs()) - 8.0;
+    let glow = 0.8 * (-sun_d.max(0.0) / 16.0).exp() + 0.22 * (-r / 140.0).exp();
+    out.sig = glow;
+    if sun_d <= 0.0 {
+        out.sig_flat = 1.0;
+    }
+    // The line to the galactic centre: plain, with a tick at its end.
+    if (dx > inner && dx < centre && dy.abs() < line)
+        || ((dx - centre).abs() < line && dy.abs() < tick)
+    {
+        out.ink_flat = faint;
+    }
+    for &(angle, dist, bits) in &PULSARS {
+        let (sa, ca) = angle.to_radians().sin_cos();
+        let along = dx * ca + dy * sa;
+        let across = (-dx * sa + dy * ca).abs();
+        let n = bits.len() as f32;
+        let len = inner + n * slot + grow * (dist / 56.0).sqrt();
+        if along < inner || along > len + slot || across > tick {
+            continue;
+        }
+        let code = len - n * slot;
+        // The plain line in to the code, and the tick past its last digit.
+        if (along < code && across < line) || ((along - len - 4.0).abs() < line && across < tick) {
+            out.ink_flat = out.ink_flat.max(faint);
+            continue;
+        }
+        let i = ((along - code) / slot).floor().max(0.0) as usize;
+        let Some(&bit) = bits.as_bytes().get(i) else {
+            continue;
+        };
+        let u = (along - code - (i as f32 + 0.5) * slot).abs();
+        if u > mark {
+            continue;
+        }
+        if bit == b'1' {
+            if across < one {
+                out.sig_flat = out.sig_flat.max(bright);
+            }
+        } else if across < zero {
+            out.ink_flat = out.ink_flat.max(bright);
+        }
+    }
+    out.occlude = if out.sig_flat > 0.0 || out.ink_flat > 0.0 {
+        1.0
+    } else {
+        1.0 - smoothstep(0.3, 0.08, glow)
+    };
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,6 +1654,36 @@ mod tests {
             } else {
                 assert!(lit > 200, "{effect:?} lit only {lit} dots");
             }
+        }
+    }
+
+    #[test]
+    fn pulsar_codes_are_the_pulsars_periods() {
+        // Periods in seconds, from the same table as the codes.
+        let periods = [
+            0.8296830003,
+            0.2633767643,
+            0.3880000002,
+            0.0892187481,
+            0.2530650432,
+            0.5306595992,
+            0.0331296448,
+            3.7454907997,
+            0.7145186427,
+            0.5384673780,
+            0.5579533903,
+            0.3587354200,
+            0.2265170382,
+            0.3876887792,
+        ];
+        // The hydrogen line's period, the map's unit of time.
+        let unit = 1.0 / 1_420_405_751.768_f64;
+        for ((_, _, bits), period) in PULSARS.iter().zip(periods) {
+            let v = u64::from_str_radix(bits, 2).unwrap() as f64 * unit;
+            assert!(
+                (v / period - 1.0).abs() < 1e-6,
+                "{bits}: {v} s, not {period} s"
+            );
         }
     }
 

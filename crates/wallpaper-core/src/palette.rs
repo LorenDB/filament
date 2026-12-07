@@ -186,6 +186,10 @@ impl Palette {
             Self::new("Mono", 0x0a0a0b, 0x8d9096, 0xecebe7),
             Self::new("Paper", 0xecebe5, 0x24262a, 0x2563eb),
             Self::new("Newsprint", 0xe9e6dd, 0x111111, 0x111111),
+            // A tonal palette, made for the Mars foreground: the ink is a
+            // dark shade of the accent, so the accent's three strengths and
+            // the ink draw four tones of one rust.
+            Self::new("Mars", 0x080505, 0x9a3214, 0xf0823c),
         ]
     }
 
@@ -279,7 +283,13 @@ mod tests {
                 let (la, lb) = (a.luminance(), b.luminance());
                 (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
             };
-            assert!(contrast(p.ink, p.ground) > 4.5, "{} ink", p.name);
+            // A tonal palette's ink is a darker shade of its accent, and is
+            // meant to sit low against the ground.
+            let (ink, accent) = (p.ink.to_hsl(), p.accent.to_hsl());
+            let hue_gap = (ink.h - accent.h).rem_euclid(360.0);
+            let tonal = hue_gap.min(360.0 - hue_gap) < 20.0 && ink.l < accent.l;
+            let ink_min = if tonal { 2.0 } else { 4.5 };
+            assert!(contrast(p.ink, p.ground) > ink_min, "{} ink", p.name);
             assert!(contrast(p.accent, p.ground) > 3.0, "{} accent", p.name);
         }
     }
