@@ -4,20 +4,20 @@
 use crate::app::{Drag, THUMB_H, THUMB_W, WallpapersApp, fit_rect, pane_device};
 use crate::controls::{self, Control, Section};
 use crate::preview::{self, Job, Target, View};
-use filament_ui::FlFocusRoot;
 use filament_ui::{
-    ButtonVariant, FONT_MONO, FONT_SANS, FilamentTheme, Icon, SYSTEM_MOVES_WINDOW, fl_button,
-    fl_draws_title_bar, fl_icon_button, fl_kbd, fl_tooltip, fl_window_controls,
-    fl_window_resize_frame, fl_yscroll_overlay,
+    ButtonVariant, FONT_MONO, FONT_SANS, FieldState, FilamentTheme, FlField, FlFocusRoot, Icon,
+    SYSTEM_MOVES_WINDOW, fl_button, fl_draws_title_bar, fl_icon_button, fl_kbd, fl_tooltip,
+    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
 };
 use gpui::{
-    AnyElement, Bounds, ContentMask, Context, CursorStyle, Decorations, Div, ElementId, FontWeight,
-    Hsla, MouseButton, Pixels, Render, RenderImage, SharedString, Stateful, Window,
-    WindowControlArea, canvas, div, fill, img, point, prelude::*, px, size,
+    AnyElement, BorderStyle, Bounds, ContentMask, Context, CursorStyle, Decorations, Div,
+    ElementId, FontWeight, Hsla, MouseButton, Pixels, Render, RenderImage, SharedString, Stateful,
+    Window, WindowControlArea, canvas, div, fill, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, quad, size, transparent_black,
 };
 use std::sync::Arc;
 use wallpaper_core::field::{Geometry, SHEET};
-use wallpaper_core::{Background, Fade, Foreground, Palette, Rgb};
+use wallpaper_core::{Background, Fade, Foreground, Hsl, Palette, Rgb};
 
 const PANEL_WIDTH: f32 = 340.0;
 /// Horizontal padding inside the panel's rows.
@@ -26,6 +26,8 @@ const ROW_PAD_R: f32 = 16.0;
 const LABEL_WIDTH: f32 = 72.0;
 const VALUE_WIDTH: f32 = 56.0;
 const SWATCH_COLUMNS: usize = 6;
+/// How far the colour mixer's rows sit in from the panel's other rows.
+const MIX_INDENT: f32 = 10.0;
 
 pub fn hsla(c: Rgb) -> Hsla {
     let [r, g, b] = c.0;
@@ -34,6 +36,91 @@ pub fn hsla(c: Rgb) -> Hsla {
 
 fn id(name: &'static str, i: usize) -> ElementId {
     ElementId::named_usize(name, i)
+}
+
+fn role_name(role: Control) -> &'static str {
+    match role {
+        Control::Ground => "ground",
+        Control::Ink => "ink",
+        _ => "accent",
+    }
+}
+
+/// A colour slider's track: the colours along it, evenly spaced, the
+/// colour mixed so far, and the track's edge.
+struct ColourTrack {
+    stops: Vec<Hsla>,
+    color: Hsla,
+    edge: Hsla,
+}
+
+/// The colours along a mixer slider's track. Hue shows every hue at its
+/// fullest, so one can be found whatever the colour; saturation and
+/// lightness show what moving them would make. Between stops the colour
+/// changes evenly in sRGB, as HSL's does.
+fn mix_stops(control: Control, hsl: Hsl) -> Vec<Rgb> {
+    let at = |h: f32, s: f32, l: f32| Rgb::from_hsl(Hsl { h, s, l });
+    match control {
+        Control::MixHue => (0..=6).map(|i| at(i as f32 * 60.0, 1.0, 0.5)).collect(),
+        Control::MixSat => vec![at(hsl.h, 0.0, hsl.l), at(hsl.h, 1.0, hsl.l)],
+        _ => vec![
+            at(hsl.h, hsl.s, 0.0),
+            at(hsl.h, hsl.s, 0.5),
+            at(hsl.h, hsl.s, 1.0),
+        ],
+    }
+}
+
+fn paint_colour_track(
+    bounds: Bounds<Pixels>,
+    track: &ColourTrack,
+    t: f32,
+    knob: Hsla,
+    window: &mut Window,
+) {
+    // Stops on whole device pixels, so neighbouring gradients meet without
+    // a seam.
+    let sf = window.scale_factor();
+    let x = |f: f32| {
+        let x = bounds.left() + bounds.size.width * f;
+        px((f32::from(x) * sf).round() / sf)
+    };
+    let mid = bounds.center().y;
+    let (top, bottom) = (mid - px(5.0), mid + px(5.0));
+    let n = track.stops.len().saturating_sub(1).max(1) as f32;
+    for (i, pair) in track.stops.windows(2).enumerate() {
+        window.paint_quad(fill(
+            Bounds::from_corners(
+                point(x(i as f32 / n), top),
+                point(x((i + 1) as f32 / n), bottom),
+            ),
+            linear_gradient(
+                90.0,
+                linear_color_stop(pair[0], 0.0),
+                linear_color_stop(pair[1], 1.0),
+            ),
+        ));
+    }
+    window.paint_quad(quad(
+        Bounds::from_corners(point(x(0.0), top), point(x(1.0), bottom)),
+        px(0.0),
+        transparent_black(),
+        px(1.0),
+        track.edge,
+        BorderStyle::Solid,
+    ));
+    let at = bounds.left() + bounds.size.width * t;
+    window.paint_quad(quad(
+        Bounds::from_corners(
+            point(at - px(4.0), top - px(4.0)),
+            point(at + px(4.0), bottom + px(4.0)),
+        ),
+        px(0.0),
+        track.color,
+        px(2.0),
+        knob,
+        BorderStyle::Solid,
+    ));
 }
 
 /// An option among several: outlined, with the chosen one in the accent.
@@ -96,15 +183,17 @@ fn row_heading(label: &'static str, value: impl Into<SharedString>, theme: &Fila
                 .text_color(theme.ink)
                 .child(label),
         )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(FONT_MONO)
-                .text_size(theme.sz(11.5))
-                .text_color(theme.mute)
-                .child(value.into()),
-        )
+        .child(row_value(value, theme))
+}
+
+fn row_value(value: impl Into<SharedString>, theme: &FilamentTheme) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .font_family(FONT_MONO)
+        .text_size(theme.sz(11.5))
+        .text_color(theme.mute)
+        .child(value.into())
 }
 
 fn degrees(turn: u16) -> String {
@@ -339,7 +428,7 @@ impl WallpapersApp {
         let Some(spec) = control.slider() else {
             return div();
         };
-        let value = controls::slider_value(&self.recipe, control);
+        let value = self.slider_value(control);
         let (lo, hi) = (*spec.range.start(), *spec.range.end());
         let span = (hi - lo).max(f32::EPSILON);
         let t = ((value - lo) / span).clamp(0.0, 1.0);
@@ -356,12 +445,25 @@ impl WallpapersApp {
         } else {
             theme.ink
         };
+        let colour_track = self
+            .mixer
+            .as_ref()
+            .filter(|_| control.is_mix())
+            .map(|m| ColourTrack {
+                stops: mix_stops(control, m.hsl).into_iter().map(hsla).collect(),
+                color: hsla(m.color()),
+                edge: theme.line2,
+            });
         let tracks = self.tracks.clone();
         let track = canvas(
             move |bounds, _, _| {
                 tracks.borrow_mut().insert(control, bounds);
             },
             move |bounds, _, window, _| {
+                if let Some(colour_track) = &colour_track {
+                    paint_colour_track(bounds, colour_track, t, knob, window);
+                    return;
+                }
                 let mid = bounds.center().y;
                 let x = |f: f32| bounds.left() + bounds.size.width * f;
                 window.paint_quad(fill(
@@ -395,11 +497,16 @@ impl WallpapersApp {
             .gap(px(8.0))
             .child(
                 div()
-                    .w(px(LABEL_WIDTH))
+                    .w(px(if control.is_mix() {
+                        LABEL_WIDTH - MIX_INDENT
+                    } else {
+                        LABEL_WIDTH
+                    }))
                     .flex_shrink_0()
                     .text_size(theme.sz(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.ink)
+                    .whitespace_nowrap()
                     .child(control.label()),
             )
             .child(
@@ -516,20 +623,22 @@ impl WallpapersApp {
 
     fn render_colours(&self, role: Control, theme: &FilamentTheme, cx: &mut Context<Self>) -> Div {
         let current = controls::role_color(&self.recipe, role);
-        let mut row = div().flex().flex_row().flex_wrap().gap(px(4.0)).pt(px(6.0));
-        for (i, (from, c)) in controls::stock_colors(role).into_iter().enumerate() {
+        let stock = controls::stock_colors(role);
+        let own = !stock.iter().any(|(_, c)| *c == current);
+        // A gap that keeps every stock accent and one's own on one line.
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(3.0))
+            .pt(px(6.0));
+        for (i, (from, c)) in stock.into_iter().enumerate() {
             let chosen = c == current;
             let line2 = theme.line2;
             row = row.child(
                 div()
-                    .id(id(
-                        match role {
-                            Control::Ground => "ground",
-                            Control::Ink => "ink",
-                            _ => "accent",
-                        },
-                        i,
-                    ))
+                    .id(id(role_name(role), i))
                     .w(px(20.0))
                     .h(px(20.0))
                     .p(px(2.0))
@@ -545,7 +654,91 @@ impl WallpapersApp {
                     .child(div().size_full().bg(hsla(c))),
             );
         }
+        if own {
+            // A colour of one's own, chosen; a click mixes it further.
+            row = row.child(
+                div()
+                    .id(id("own", role as usize))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .p(px(2.0))
+                    .border_1()
+                    .border_color(theme.sig)
+                    .cursor_pointer()
+                    .tooltip(fl_tooltip(format!("{current} · your own"), None, theme))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.mixer.as_ref().is_some_and(|m| m.role == role) {
+                            this.toggle_mixer(role, cx);
+                        }
+                    }))
+                    .child(div().size_full().bg(hsla(current))),
+            );
+        }
         row
+    }
+
+    /// The mixer's hex field, and the colour it makes.
+    fn render_hex(&self, theme: &FilamentTheme, cx: &mut Context<Self>) -> Div {
+        let Some(m) = &self.mixer else {
+            return div();
+        };
+        let focused = self.focused == Control::MixHex;
+        let field = div()
+            .id("mix-hex")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(theme.sp(26.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .bg(theme.bg)
+            .font_family(FONT_MONO)
+            .fl_field_edge(FieldState::focused(focused).error(m.error), theme)
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    this.on_hex_down(event, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    m.hex
+                        .render_content("#rrggbb", focused, false, false, 12.0, 18.0, theme),
+                ),
+            );
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(LABEL_WIDTH - MIX_INDENT))
+                    .flex_shrink_0()
+                    .text_size(theme.sz(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.ink)
+                    .child(Control::MixHex.label()),
+            )
+            .child(field)
+            .child(
+                div()
+                    .w(px(VALUE_WIDTH))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .border_1()
+                            .border_color(theme.line2)
+                            .bg(hsla(m.color())),
+                    ),
+            )
     }
 
     /// One control's row: its label and value, and what changes it.
@@ -677,13 +870,40 @@ impl WallpapersApp {
                     theme,
                 ))
                 .child(self.render_palettes(theme, cx)),
-            Control::Ground | Control::Ink | Control::Accent => div()
-                .child(row_heading(
-                    control.label(),
-                    controls::role_color(r, control).to_string(),
-                    theme,
-                ))
-                .child(self.render_colours(control, theme, cx)),
+            Control::Ground | Control::Ink | Control::Accent => {
+                let mixing = self.mixer.as_ref().is_some_and(|m| m.role == control);
+                let mix = chip(id("mix", control as usize), "Mix", mixing, theme)
+                    .h(px(20.0))
+                    .tooltip(fl_tooltip(
+                        "Mix a colour of your own",
+                        Some("Enter".into()),
+                        theme,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_mixer(control, cx)));
+                div()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(theme.sz(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .child(control.label()),
+                            )
+                            .child(row_value(
+                                controls::role_color(r, control).to_string(),
+                                theme,
+                            ))
+                            .child(mix),
+                    )
+                    .child(self.render_colours(control, theme, cx))
+            }
+            Control::MixHex => self.render_hex(theme, cx),
             Control::Size => {
                 let (w, h) = self.size();
                 let mut list = chips().pt(px(6.0));
@@ -704,10 +924,11 @@ impl WallpapersApp {
             _ => self.render_slider(control, theme, cx),
         };
         let focused = control == self.focused;
+        let indent = if control.is_mix() { MIX_INDENT } else { 0.0 };
         div()
             .id(id("row", control as usize))
             .w_full()
-            .pl(px(ROW_PAD_L))
+            .pl(px(ROW_PAD_L + indent))
             .pr(px(ROW_PAD_R))
             // A slider's track takes most of its row, so it is easy to hit.
             .py(px(if control.slider().is_some() { 3.0 } else { 7.0 }))
@@ -780,7 +1001,7 @@ impl WallpapersApp {
         let mut section = None;
         let mut ix = 0;
         self.row_ix.clear();
-        for control in Control::visible(&self.recipe) {
+        for control in self.rows() {
             if section != Some(control.section()) {
                 section = Some(control.section());
                 body = body.child(section_header(control.section(), theme));
@@ -905,23 +1126,44 @@ impl WallpapersApp {
                     .text_color(theme.ink)
                     .child(div().w(px(6.0)).h(px(6.0)).bg(theme.sig))
                     .child(notice),
-                None => div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(hint("↑↓", "choose"))
-                    .child(hint("←→", "change"))
-                    .child(hint("R", "shuffle"))
-                    .child(hint(
-                        "Z",
-                        match self.view {
-                            View::Fit => "actual size",
-                            View::Actual => "fit",
-                        },
-                    ))
-                    .child(hint("Ctrl+Z", "undo")),
+                None => {
+                    let focused = self.focused;
+                    let hints = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(hint("↑↓", "choose"));
+                    if focused == Control::MixHex {
+                        hints
+                            .child(hint("Enter", "set"))
+                            .child(hint("Esc", "close"))
+                            .child(hint("Ctrl+Z", "undo"))
+                    } else if focused.is_mix() {
+                        hints
+                            .child(hint("←→", "change"))
+                            .child(hint("Esc", "close"))
+                            .child(hint("Ctrl+Z", "undo"))
+                    } else if focused.is_colour() {
+                        hints
+                            .child(hint("←→", "change"))
+                            .child(hint("Enter", "mix"))
+                            .child(hint("Ctrl+Z", "undo"))
+                    } else {
+                        hints
+                            .child(hint("←→", "change"))
+                            .child(hint("R", "shuffle"))
+                            .child(hint(
+                                "Z",
+                                match self.view {
+                                    View::Fit => "actual size",
+                                    View::Actual => "fit",
+                                },
+                            ))
+                            .child(hint("Ctrl+Z", "undo"))
+                    }
+                }
             })
     }
 }
@@ -956,6 +1198,7 @@ fn inline_row(label: &'static str, options: Div, theme: &FilamentTheme) -> Div {
 
 impl Render for WallpapersApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.settle_mixer();
         self.ensure_preview(window, cx);
         self.ensure_thumbs(window, cx);
         let theme = FilamentTheme::from_mode(self.theme_mode);

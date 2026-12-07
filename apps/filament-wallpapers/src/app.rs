@@ -5,13 +5,14 @@
 use crate::cli;
 use crate::config::{self, Config};
 use crate::controls::{self, Control};
+use crate::mixer::{self, Mixer};
 use crate::portal::{self, SetError};
 use crate::preview::{self, Job, Target, View};
-use filament_ui::{ThemeMode, ThemePreference, canonical_key};
+use filament_ui::{InputKeyOutcome, SelectUnit, ThemeMode, ThemePreference, canonical_key};
 use gpui::{
-    Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString, Task, Window, point,
-    px, size,
+    Bounds, Context, FocusHandle, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString, Task,
+    Window, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
@@ -95,6 +96,8 @@ pub struct WallpapersApp {
     pub size_choice: Option<(u32, u32)>,
     pub screen: Option<(u32, u32)>,
     pub focused: Control,
+    /// The colour mixer, open under one colour of the palette.
+    pub mixer: Option<Mixer>,
     /// The Settings dialog (`settings.rs`) is open.
     pub settings_open: bool,
     pub view: View,
@@ -203,6 +206,7 @@ impl WallpapersApp {
             last_edit: None,
             screen: None,
             focused: Control::Foreground,
+            mixer: None,
             settings_open: false,
             view: View::Fit,
             centre: (0.5, 0.5),
@@ -347,6 +351,9 @@ impl WallpapersApp {
 
     /// After any change to what is drawn.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = &mut self.mixer {
+            m.follow(controls::role_color(&self.recipe, m.role));
+        }
         self.generation += 1;
         self.schedule_save(cx);
         cx.notify();
@@ -450,10 +457,8 @@ impl WallpapersApp {
     pub fn adjust(&mut self, control: Control, delta: i32, coarse: bool, cx: &mut Context<Self>) {
         if let Some(spec) = control.slider() {
             let step = if coarse { spec.coarse } else { spec.step };
-            let value = controls::slider_value(&self.recipe, control) + delta as f32 * step;
-            self.edit(Some(control), cx, |r| {
-                controls::set_slider(r, control, value)
-            });
+            let value = self.slider_value(control) + delta as f32 * step;
+            self.set_slider(control, value, Some(control), cx);
             return;
         }
         match control {
@@ -475,12 +480,159 @@ impl WallpapersApp {
             } else {
                 *spec.range.start()
             };
-            self.edit(None, cx, |r| controls::set_slider(r, control, v));
+            self.set_slider(control, v, None, cx);
         }
+    }
+
+    /// A slider's value: the recipe's, or the mixer's.
+    pub fn slider_value(&self, control: Control) -> f32 {
+        if control.is_mix() {
+            self.mixer.as_ref().map_or(0.0, |m| m.value(control))
+        } else {
+            controls::slider_value(&self.recipe, control)
+        }
+    }
+
+    /// Sets a slider, which for the mixer's sliders mixes its colour.
+    fn set_slider(
+        &mut self,
+        control: Control,
+        value: f32,
+        merge: Option<Control>,
+        cx: &mut Context<Self>,
+    ) {
+        if !control.is_mix() {
+            self.edit(merge, cx, |r| controls::set_slider(r, control, value));
+            return;
+        }
+        let Some(m) = &mut self.mixer else {
+            return;
+        };
+        let role = m.role;
+        let color = m.set(control, value);
+        self.edit(merge, cx, |r| controls::set_role_color(r, role, color));
+        // The slider moves even when the colour, in whole steps, stays.
+        cx.notify();
+    }
+
+    /// The rows the panel shows, top to bottom.
+    pub fn rows(&self) -> Vec<Control> {
+        Control::visible(&self.recipe, self.mixer.as_ref().map(|m| m.role))
+    }
+
+    /// Opens the mixer under `role` (Ground, Ink or Accent), with the hex
+    /// field focused, or closes it if it is open there.
+    pub fn toggle_mixer(&mut self, role: Control, cx: &mut Context<Self>) {
+        if self.mixer.as_ref().is_some_and(|m| m.role == role) {
+            self.close_mixer(cx);
+            return;
+        }
+        let mut m = Mixer::new(role, controls::role_color(&self.recipe, role));
+        m.hex.select_all();
+        self.mixer = Some(m);
+        self.focused = Control::MixHex;
+        // The mixer's rows are laid out next frame, below their colour's.
+        if let Some(&ix) = self.row_ix.get(&role) {
+            self.panel_scroll.scroll_to_item(ix + controls::MIX.len());
+        }
+        cx.notify();
+    }
+
+    pub fn close_mixer(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.mixer.take() {
+            if self.focused.is_mix() {
+                self.focus_control(m.role, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Before each frame: a hex field focus has left shows its colour again.
+    pub fn settle_mixer(&mut self) {
+        if self.focused != Control::MixHex
+            && let Some(m) = &mut self.mixer
+        {
+            m.settle();
+        }
+    }
+
+    /// A click in the hex field: focuses it and places the caret, or selects
+    /// a word.
+    pub fn on_hex_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.focused = Control::MixHex;
+        if let Some(m) = &mut self.mixer
+            && let Some(ix) = m.hex.index_for_point(event.position)
+        {
+            m.hex.click_select(
+                ix,
+                SelectUnit::for_click_count(event.click_count),
+                event.modifiers.shift,
+            );
+        }
+        cx.notify();
+    }
+
+    /// A key while the hex field is focused. Returns whether the field took
+    /// it: it takes what edits text, and keeps letters from reaching the
+    /// panel's shortcuts; moving between rows and the window's shortcuts pass.
+    fn hex_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let key = canonical_key(&ks.key);
+        if matches!(key.as_str(), "up" | "down" | "tab")
+            || ctrl
+                && matches!(
+                    key.as_str(),
+                    "z" | "y" | "s" | "o" | "e" | "b" | "t" | "q" | "w" | ","
+                )
+        {
+            return false;
+        }
+        let Some(m) = &mut self.mixer else {
+            return false;
+        };
+        let role = m.role;
+        if key == "escape" {
+            // Escape puts back what was typed, then closes the mixer.
+            if m.hex.as_str() == m.color().to_string() && !m.error {
+                self.close_mixer(cx);
+            } else {
+                m.reset_hex();
+                m.hex.select_all();
+                cx.notify();
+            }
+            return true;
+        }
+        if !ctrl
+            && let Some(typed) = &ks.key_char
+            && !typed.chars().all(char::is_control)
+            && !mixer::hex_chars(typed)
+        {
+            return true;
+        }
+        let before = m.hex.as_str().to_string();
+        let color = match m.hex.handle_keystroke(ks, false, false, cx) {
+            InputKeyOutcome::Ignored => return false,
+            InputKeyOutcome::Submit => m.hex_submitted(),
+            InputKeyOutcome::Consumed if m.hex.as_str() != before => m.hex_edited(),
+            InputKeyOutcome::Consumed => None,
+        };
+        if let Some(color) = color {
+            self.edit(Some(Control::MixHex), cx, |r| {
+                controls::set_role_color(r, role, color)
+            });
+        }
+        cx.notify();
+        true
     }
 
     pub fn focus_control(&mut self, control: Control, cx: &mut Context<Self>) {
         self.focused = control;
+        if control == Control::MixHex
+            && let Some(m) = &mut self.mixer
+        {
+            // Typing replaces the colour.
+            m.hex.select_all();
+        }
         if let Some(&ix) = self.row_ix.get(&control) {
             self.panel_scroll.scroll_to_item(ix);
         }
@@ -490,7 +642,7 @@ impl WallpapersApp {
     /// Moves focus off a control the recipe no longer shows, to the effect
     /// of its section.
     fn keep_focus_visible(&mut self) {
-        let rows = Control::visible(&self.recipe);
+        let rows = self.rows();
         if !rows.contains(&self.focused) {
             self.focused = match self.focused.section() {
                 controls::Section::Background => Control::Background,
@@ -500,7 +652,7 @@ impl WallpapersApp {
     }
 
     fn move_focus(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let rows = Control::visible(&self.recipe);
+        let rows = self.rows();
         let at = rows.iter().position(|c| *c == self.focused).unwrap_or(0) as i32;
         let next = (at + delta).clamp(0, rows.len() as i32 - 1) as usize;
         self.focus_control(rows[next], cx);
@@ -509,7 +661,7 @@ impl WallpapersApp {
     /// The first control of each section the recipe shows.
     fn section_firsts(&self) -> Vec<Control> {
         let mut firsts: Vec<Control> = Vec::new();
-        for c in Control::visible(&self.recipe) {
+        for c in self.rows() {
             if firsts.last().is_none_or(|l| l.section() != c.section()) {
                 firsts.push(c);
             }
@@ -549,7 +701,7 @@ impl WallpapersApp {
         let t =
             (f32::from(x - track.origin.x) / f32::from(track.size.width).max(1.0)).clamp(0.0, 1.0);
         let v = spec.range.start() + t * (spec.range.end() - spec.range.start());
-        self.edit(Some(control), cx, |r| controls::set_slider(r, control, v));
+        self.set_slider(control, v, Some(control), cx);
     }
 
     pub fn on_track_down(
@@ -1169,6 +1321,10 @@ impl WallpapersApp {
             }
             window.focus(&self.focus_handle);
         }
+        if self.focused == Control::MixHex && self.hex_key(ks, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let key = canonical_key(&ks.key);
         let back = if shift { -1 } else { 1 };
         let focused = self.focused;
@@ -1191,6 +1347,15 @@ impl WallpapersApp {
             (false, "right" | "l") => self.adjust(focused, 1, shift, cx),
             (false, "home") => self.slider_to_end(focused, false, cx),
             (false, "end") => self.slider_to_end(focused, true, cx),
+            (false, "enter") if focused.is_colour() => self.toggle_mixer(focused, cx),
+            (false, "escape")
+                if self
+                    .mixer
+                    .as_ref()
+                    .is_some_and(|m| focused.is_mix() || focused == m.role) =>
+            {
+                self.close_mixer(cx)
+            }
             (false, "space" | "enter") if focused.slider().is_none() => {
                 self.adjust(focused, back, false, cx)
             }

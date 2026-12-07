@@ -17,7 +17,7 @@ mod scale;
 
 pub use background::{Background, BackgroundSpec, BgParam, Fade, Tone};
 pub use foreground::{Foreground, ForegroundSpec};
-pub use palette::{Palette, Rgb};
+pub use palette::{Hsl, Palette, Rgb};
 pub use recipe::{DotSpec, Recipe, limits};
 pub use render::{Region, render, render_bgra, render_bgra_region};
 pub use scale::downscale;

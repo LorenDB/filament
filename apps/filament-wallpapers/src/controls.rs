@@ -27,6 +27,11 @@ pub enum Control {
     Ground,
     Ink,
     Accent,
+    /// The colour mixer, open under one of Ground, Ink and Accent.
+    MixHex,
+    MixHue,
+    MixSat,
+    MixLight,
     DotSize,
     Grid,
     Size,
@@ -83,6 +88,10 @@ fn whole(v: f32) -> String {
     format!("{v:.0}")
 }
 
+fn hue(v: f32) -> String {
+    format!("{v:.0}°")
+}
+
 const SEED: RangeInclusive<f32> = 0.0..=999.0;
 
 impl Control {
@@ -96,7 +105,9 @@ impl Control {
             Background | BgTone | BgStrength | BgDensity | BgScale | BgMoment | BgSeed | BgFade => {
                 Section::Background
             }
-            Palette | Ground | Ink | Accent => Section::Palette,
+            Palette | Ground | Ink | Accent | MixHex | MixHue | MixSat | MixLight => {
+                Section::Palette
+            }
             DotSize | Grid => Section::Dots,
             Size => Section::Output,
         }
@@ -124,6 +135,10 @@ impl Control {
             Ground => "Ground",
             Ink => "Ink",
             Accent => "Accent",
+            MixHex => "Hex",
+            MixHue => "Hue",
+            MixSat => "Saturation",
+            MixLight => "Lightness",
             DotSize => "Size",
             Grid => "Grid",
             Size => "Size",
@@ -151,13 +166,26 @@ impl Control {
             BgMoment => spec(limits::MOMENT, 1.0, 10.0, seconds),
             DotSize => spec(limits::DOT_SIZE, 0.05, 0.5, times),
             Grid => spec(limits::GRID, 0.01, 0.05, percent),
+            MixHue => spec(0.0..=360.0, 1.0, 15.0, hue),
+            MixSat | MixLight => spec(0.0..=1.0, 0.01, 0.1, percent),
             _ => None,
         }
     }
 
+    /// Ground, Ink or Accent: a colour of the palette.
+    pub fn is_colour(self) -> bool {
+        matches!(self, Control::Ground | Control::Ink | Control::Accent)
+    }
+
+    /// One of the colour mixer's rows, whose values are the mixer's.
+    pub fn is_mix(self) -> bool {
+        MIX.contains(&self)
+    }
+
     /// The controls `recipe` shows, top to bottom: the settings of an effect
-    /// that is off, or that an effect does not read, are left out.
-    pub fn visible(recipe: &Recipe) -> Vec<Control> {
+    /// that is off, or that an effect does not read, are left out. The
+    /// mixer's rows follow the colour `mixing`, when it is open.
+    pub fn visible(recipe: &Recipe, mixing: Option<Control>) -> Vec<Control> {
         use Control::*;
         let mut rows = vec![Preset, Control::Foreground];
         let fg = recipe.foreground.effect;
@@ -183,10 +211,25 @@ impl Control {
             }
             rows.push(BgFade);
         }
-        rows.extend([Control::Palette, Ground, Ink, Accent, DotSize, Grid, Size]);
+        rows.push(Control::Palette);
+        for colour in [Ground, Ink, Accent] {
+            rows.push(colour);
+            if mixing == Some(colour) {
+                rows.extend(MIX);
+            }
+        }
+        rows.extend([DotSize, Grid, Size]);
         rows
     }
 }
+
+/// The colour mixer's rows, top to bottom.
+pub const MIX: [Control; 4] = [
+    Control::MixHex,
+    Control::MixHue,
+    Control::MixSat,
+    Control::MixLight,
+];
 
 pub fn slider_value(recipe: &Recipe, control: Control) -> f32 {
     let (f, b) = (&recipe.foreground, &recipe.background);
@@ -335,11 +378,7 @@ pub fn set_role_color(recipe: &mut Recipe, role: Control, color: Rgb) {
         Control::Ink => p.ink = color,
         _ => p.accent = color,
     }
-    p.name = Palette::stock()
-        .into_iter()
-        .find(|s| s.ground == p.ground && s.ink == p.ink && s.accent == p.accent)
-        .map(|s| s.name)
-        .unwrap_or_default();
+    p.rename();
 }
 
 #[cfg(test)]
@@ -349,7 +388,7 @@ mod tests {
     #[test]
     fn every_visible_row_reads_its_own_settings() {
         for recipe in Recipe::presets() {
-            let rows = Control::visible(&recipe);
+            let rows = Control::visible(&recipe, None);
             assert_eq!(rows[0], Control::Preset);
             assert_eq!(*rows.last().unwrap(), Control::Size);
             let fg = recipe.foreground.effect;
@@ -361,6 +400,21 @@ mod tests {
             );
             if recipe.background.effect == Background::None {
                 assert!(!rows.contains(&Control::BgTone));
+            }
+            assert!(!rows.iter().any(|c| c.is_mix()));
+        }
+    }
+
+    #[test]
+    fn the_mixer_opens_under_its_colour() {
+        let recipe = Recipe::default();
+        for colour in [Control::Ground, Control::Ink, Control::Accent] {
+            let rows = Control::visible(&recipe, Some(colour));
+            let at = rows.iter().position(|c| *c == colour).unwrap();
+            assert_eq!(rows[at + 1..at + 1 + MIX.len()], MIX);
+            assert_eq!(rows.iter().filter(|c| c.is_mix()).count(), MIX.len());
+            for c in MIX {
+                assert_eq!(c.section(), Section::Palette);
             }
         }
     }

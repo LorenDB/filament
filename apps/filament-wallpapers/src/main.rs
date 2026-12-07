@@ -13,6 +13,7 @@ mod app;
 mod cli;
 mod config;
 mod controls;
+mod mixer;
 mod portal;
 mod preview;
 mod settings;

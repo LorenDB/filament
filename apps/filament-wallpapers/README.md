@@ -4,7 +4,7 @@ Makes wallpapers in Filament's Braille dot style: every picture is a field of do
 
 ## Highlights
 
-- **Mix and match**: pick a **foreground** (Horizon, Twist, Helix, Filament, Ripple, Splash, Threads, Ribbon, Ridges, Orbits, Nova, Waveform, Galaxy), move it across and down the sheet, zoom, turn and mirror it, and change its warmth and seed. Behind it goes a **background** (Drift, Stars, Aurora, Rain, Lava, Contours, Clouds, Glow) with its own colour, strength, density, scale, moment and seed, faded towards an edge or into a vignette if you like. Then a **palette** (Filament, Filament Light, Ember, Amber, Glacier, Moss, Dusk, Rose, Blueprint, Mono, Paper, Newsprint), or your own ground, ink and accent colours, and the dots' size and grid spacing.
+- **Mix and match**: pick a **foreground** (Horizon, Twist, Helix, Filament, Ripple, Splash, Threads, Ribbon, Ridges, Orbits, Nova, Waveform, Galaxy), move it across and down the sheet, zoom, turn and mirror it, and change its warmth and seed. Behind it goes a **background** (Drift, Stars, Aurora, Rain, Lava, Contours, Clouds, Glow) with its own colour, strength, density, scale, moment and seed, faded towards an edge or into a vignette if you like. Then a **palette** (Filament, Filament Light, Ember, Amber, Glacier, Moss, Dusk, Rose, Blueprint, Mono, Paper, Newsprint), or ground, ink and accent colours of your own: take any palette's, or mix any colour from a hex value or hue, saturation and lightness. Last, the dots' size and grid spacing.
 - **Presets** to start from, each shown as a thumbnail in the current palette: the original generator's nine designs plus Orbit, Nova, Waveform, Galaxy, Aurora, Downpour and Survey. Picking one keeps your palette and dots.
 - **Shuffle** (`R`) makes a random wallpaper; **Vary** (`V`) nudges the current one.
 - **A live preview** at the wallpaper's exact size, fitted to the window or at 1:1. Drag in the preview to move the subject and scroll to zoom it; at 1:1, drag or scroll to look around.
@@ -24,6 +24,7 @@ cargo run --release -p filament-wallpapers
 # a saved recipe, or a random wallpaper, into a folder
 cargo run --release -p filament-wallpapers -- render --out walls/
 cargo run --release -p filament-wallpapers -- render --preset Galaxy --size 2560x1440 --palette Ember
+cargo run --release -p filament-wallpapers -- render --preset Helix --ground '#101820' --accent '#fee715'
 cargo run --release -p filament-wallpapers -- render --recipe mine.toml --random 7
 cargo run --release -p filament-wallpapers -- presets
 
@@ -40,6 +41,7 @@ packaging/flatpak/build.sh wallpapers --install
 | `↑` `↓` or `j` `k` | Move between controls (`Tab` / `Shift+Tab` jumps between sections) |
 | `←` `→` or `h` `l` | Change the control (`Shift` for bigger steps); `Home` / `End` for a slider's ends |
 | `Space` / `Enter` | Next option of the focused choice (`Shift` goes back) |
+| `Enter` on Ground, Ink or Accent | Mix a colour of your own: type its hex value, or step down to hue, saturation and lightness (`Esc` closes the mixer) |
 | `R` / `V` | Shuffle / vary |
 | `F` / `B` / `P` | Next foreground / background / palette (`Shift` goes back) |
 | `T` / `M` | Turn / mirror the foreground |
