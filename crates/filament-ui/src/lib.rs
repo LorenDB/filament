@@ -51,5 +51,6 @@ pub use tokens::{
     ThemePreference, ZOOM_STEP_PERCENT, clamp_zoom_percent, touch_target,
 };
 pub use window::{
-    RESIZE_INSET, app_frame_bounds, csd_edge_insets, fl_window_controls, fl_window_resize_frame,
+    FlWindowButton, RESIZE_INSET, SYSTEM_MOVES_WINDOW, app_frame_bounds, csd_edge_insets,
+    fl_draws_title_bar, fl_titlebar_options, fl_window_controls, fl_window_resize_frame,
 };

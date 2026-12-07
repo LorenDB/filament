@@ -210,7 +210,13 @@ fn serves_shared_documents() {
     let (text, is_error) = s.tool_text(2, "list_documents", json!({}));
     assert!(!is_error, "{text}");
     let list: Value = serde_json::from_str(&text).unwrap();
-    let plan = notes.join("plan.md").display().to_string();
+    // Listed as the folder really is named (on Windows, the temp folder may
+    // be given by its short 8.3 name).
+    let plan = md_core::files::canonicalize(&notes)
+        .unwrap()
+        .join("plan.md")
+        .display()
+        .to_string();
     assert_eq!(list["documents"][0]["path"], plan);
     assert_eq!(list["count"], 1);
 

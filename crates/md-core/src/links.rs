@@ -1022,7 +1022,7 @@ pub fn classify_target(target: &str, base_dir: Option<&Path>) -> Option<LinkTarg
         if !path.starts_with('/') {
             return None;
         }
-        return local_path(path, None);
+        return local_path(file_uri_path(path), None);
     }
     if has_scheme(target) {
         return Some(LinkTarget::Url(target.to_string()));
@@ -1040,7 +1040,7 @@ fn local_path(target: &str, base_dir: Option<&Path>) -> Option<LinkTarget> {
     if decoded.is_empty() {
         return None;
     }
-    let path = if decoded.starts_with('/') {
+    let path = if decoded.starts_with('/') || Path::new(&decoded).is_absolute() {
         PathBuf::from(decoded)
     } else {
         base_dir?.join(decoded)
@@ -1070,16 +1070,61 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 
 /// A `file://` URI for `path`, for handing a local file to the platform.
 pub fn file_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut out = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'~' | b'-') {
+    for &b in uri_path(path).as_slice() {
+        // `:` is kept for a Windows drive (`file:///C:/…`).
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'.' | b'_' | b'~' | b'-')
+            || (cfg!(windows) && b == b':')
+        {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
     out
+}
+
+/// The bytes of `path` as a `file:` URI's path (after `file://`).
+#[cfg(unix)]
+fn uri_path(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+/// `C:\dir\a.md` is `/C:/dir/a.md`, and a share's `\\host\share\a.md` is
+/// `host/share/a.md` (the host is the URI's authority).
+#[cfg(not(unix))]
+fn uri_path(path: &Path) -> Vec<u8> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    // A verbatim path, as `canonicalize` returns: `\\?\C:\…`, `\\?\UNC\host\…`.
+    let text = match text.strip_prefix("//?/") {
+        Some(rest) => match rest.strip_prefix("UNC/") {
+            Some(share) => format!("//{share}"),
+            None => rest.to_string(),
+        },
+        None => text,
+    };
+    match text.strip_prefix("//") {
+        Some(share) => share.as_bytes().to_vec(),
+        None if text.starts_with('/') => text.into_bytes(),
+        None => format!("/{text}").into_bytes(),
+    }
+}
+
+/// The local path a `file:` URI's path names: on Windows `/C:/dir` is `C:/dir`.
+fn file_uri_path(path: &str) -> &str {
+    if cfg!(windows) {
+        let drive = path.as_bytes();
+        if drive.len() >= 3
+            && drive[0] == b'/'
+            && drive[1].is_ascii_alphabetic()
+            && drive[2] == b':'
+        {
+            return &path[1..];
+        }
+    }
+    path
 }
 
 /// The GitHub-style anchor for a heading: lowercase, spaces as hyphens,

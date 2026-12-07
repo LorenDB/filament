@@ -8,18 +8,27 @@
 //!
 //! In a Flatpak, an app may own its own ID on the bus without any extra
 //! permission, and the instances of one app may talk to each other there.
+//!
+//! Elsewhere (Windows) there is no session bus, and every launch runs on its
+//! own.
 
 use futures::channel::mpsc::UnboundedSender;
-use md_core::{LinkTarget, classify_target, file_uri, files::normalize_path};
-use std::collections::HashMap;
+use md_core::{LinkTarget, classify_target, files::normalize_path};
 use std::path::{Path, PathBuf};
-use zbus::blocking::Connection;
-use zbus::fdo::{RequestNameFlags, RequestNameReply};
-use zbus::zvariant::{OwnedValue, Value};
+#[cfg(target_os = "linux")]
+use {
+    md_core::file_uri,
+    std::collections::HashMap,
+    zbus::blocking::Connection,
+    zbus::fdo::{RequestNameFlags, RequestNameReply},
+    zbus::zvariant::{OwnedValue, Value},
+};
 
 /// Wayland `app_id`, X11 `WM_CLASS`, bus name and desktop entry name.
 pub const APP_ID: &str = "dev.lorendb.FilamentEdit";
+#[cfg(target_os = "linux")]
 const PATH: &str = "/dev/lorendb/FilamentEdit";
+#[cfg(target_os = "linux")]
 const INTERFACE: &str = "org.freedesktop.Application";
 
 /// What the command line asks for.
@@ -97,6 +106,7 @@ pub struct Request {
     pub activation_token: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 impl Request {
     fn new(uris: &[String], platform_data: &HashMap<String, OwnedValue>) -> Self {
         let paths = uris
@@ -119,10 +129,12 @@ impl Request {
 }
 
 /// `org.freedesktop.Application`, as the running Edit serves it.
+#[cfg(target_os = "linux")]
 struct Application {
     requests: UnboundedSender<Request>,
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
     /// Comes forward.
@@ -152,18 +164,33 @@ impl Application {
     }
 }
 
+// Off Linux every launch runs on its own.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Claim {
     /// This is the instance. Keep the connection for as long as it runs: it
     /// holds the name and serves the requests.
-    First(Connection),
+    First(Bus),
     /// Another instance is running and took over this launch: exit.
     HandedOver,
     /// No session bus: run on its own.
     NoBus,
 }
 
+/// The session bus connection that holds the app's name.
+#[cfg(target_os = "linux")]
+pub type Bus = Connection;
+#[cfg(not(target_os = "linux"))]
+pub struct Bus;
+
+/// Without a session bus there is no running Edit to hand `launch` to.
+#[cfg(not(target_os = "linux"))]
+pub fn claim(_requests: UnboundedSender<Request>, _launch: &Launch) -> Claim {
+    Claim::NoBus
+}
+
 /// Claims the session's instance, or hands `launch` to the one that has it.
 /// Requests from later launches arrive on `requests`.
+#[cfg(target_os = "linux")]
 pub fn claim(requests: UnboundedSender<Request>, launch: &Launch) -> Claim {
     let Ok(conn) = Connection::session() else {
         return Claim::NoBus;
@@ -188,6 +215,7 @@ pub fn claim(requests: UnboundedSender<Request>, launch: &Launch) -> Claim {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn hand_over(conn: &Connection, launch: &Launch) -> zbus::Result<()> {
     let mut platform_data: HashMap<&str, Value> = HashMap::new();
     for (var, key) in [
@@ -223,30 +251,40 @@ fn hand_over(conn: &Connection, launch: &Launch) -> zbus::Result<()> {
 mod tests {
     use super::*;
 
+    /// The absolute path `/`-separated `path` names: on the C: drive on
+    /// Windows.
+    fn abs(path: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{}", path.replace('/', "\\")))
+        } else {
+            PathBuf::from(path)
+        }
+    }
+
     fn launch(args: &[&str]) -> Launch {
         Launch::from_args(
             args.iter().map(|a| a.to_string()),
-            Path::new("/nonexistent-cwd/notes"),
+            &abs("/nonexistent-cwd/notes"),
         )
     }
 
     #[test]
     fn paths_are_made_absolute_against_the_working_folder() {
-        let got = launch(&[
-            "a.md",
-            "../b c.md",
-            "/srv/x.md",
-            "./sub/",
-            "file:///tmp/d%20e.md",
-        ]);
+        let srv = abs("/srv/x.md");
+        let uri = if cfg!(windows) {
+            "file:///C:/tmp/d%20e.md"
+        } else {
+            "file:///tmp/d%20e.md"
+        };
+        let got = launch(&["a.md", "../b c.md", srv.to_str().unwrap(), "./sub/", uri]);
         assert_eq!(
             got.paths,
             [
-                PathBuf::from("/nonexistent-cwd/notes/a.md"),
-                PathBuf::from("/nonexistent-cwd/b c.md"),
-                PathBuf::from("/srv/x.md"),
-                PathBuf::from("/nonexistent-cwd/notes/sub"),
-                PathBuf::from("/tmp/d e.md"),
+                abs("/nonexistent-cwd/notes/a.md"),
+                abs("/nonexistent-cwd/b c.md"),
+                abs("/srv/x.md"),
+                abs("/nonexistent-cwd/notes/sub"),
+                abs("/tmp/d e.md"),
             ]
         );
         assert!(got.joins_running());
@@ -265,9 +303,10 @@ mod tests {
         // After `--`, a name that looks like a flag is a file.
         let file = launch(&["--", "--demo"]);
         assert!(!file.demo);
-        assert_eq!(file.paths, [PathBuf::from("/nonexistent-cwd/notes/--demo")]);
+        assert_eq!(file.paths, [abs("/nonexistent-cwd/notes/--demo")]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn requests_carry_paths_and_the_activation_token() {
         let paths = [PathBuf::from("/n/a b#1.md"), PathBuf::from("/n/é.md")];

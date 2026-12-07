@@ -731,7 +731,7 @@ impl MailApp {
         )
         .on_click(cx.listener(|this, _, _, cx| this.close_image_viewer(cx)));
 
-        let client_drawn = matches!(window.window_decorations(), Decorations::Client { .. });
+        let client_drawn = fl_draws_title_bar(window);
         let mut buttons = div()
             .flex_shrink_0()
             .h_full()
@@ -763,6 +763,10 @@ impl MailApp {
             .border_b_1()
             .border_color(vt.line)
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                // On Windows the system moves the window, if the press gets past here.
+                if client_drawn && SYSTEM_MOVES_WINDOW {
+                    return;
+                }
                 cx.stop_propagation();
                 // Like a title bar, the bar moves the window.
                 if client_drawn {

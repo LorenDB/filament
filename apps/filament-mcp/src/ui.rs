@@ -15,9 +15,10 @@ use crate::server::Health;
 use activity::ActivityState;
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, FONT_MONO, FONT_SANS, FieldSlot,
-    FilamentTheme, FlFocusRoot, Icon, StatusKind, ThemeMode, ThemePreference, canonical_key,
-    fl_button, fl_button_with_icon, fl_icon_button, fl_kbd, fl_setting_row, fl_status_square,
-    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
+    FilamentTheme, FlFocusRoot, Icon, SYSTEM_MOVES_WINDOW, StatusKind, ThemeMode, ThemePreference,
+    canonical_key, fl_button, fl_button_with_icon, fl_draws_title_bar, fl_icon_button, fl_kbd,
+    fl_setting_row, fl_status_square, fl_window_controls, fl_window_resize_frame,
+    fl_yscroll_overlay,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Decorations, Div, ElementId, Entity, FocusHandle,
@@ -115,14 +116,17 @@ impl Launch {
     }
 }
 
-/// `word` quoted for a POSIX shell when it needs it.
+/// `word` quoted for a POSIX shell when it needs it (for PowerShell on
+/// Windows, where `\` separates folders and `''` is a quote).
 fn shell_quote(word: &str) -> String {
     let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+".contains(c));
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric() || "-_./:=@,+".contains(c) || (cfg!(windows) && c == '\\')
+        });
     if plain {
         word.to_string()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
     } else {
         format!("'{}'", word.replace('\'', r"'\''"))
     }
@@ -392,7 +396,7 @@ impl McpApp {
             .folders
             .last()
             .and_then(|p| p.parent().map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            .or_else(filament_dirs::home);
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -488,7 +492,7 @@ impl McpApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let is_csd = matches!(window.window_decorations(), Decorations::Client { .. });
+        let is_csd = fl_draws_title_bar(window);
         let right = div()
             .flex()
             .flex_row()
@@ -534,12 +538,14 @@ impl McpApp {
             .when(is_csd, |d| {
                 // Touch drags on a window-drag area move the window.
                 d.window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count == 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
+                    .when(!SYSTEM_MOVES_WINDOW, |d| {
+                        d.on_mouse_down(MouseButton::Left, |event, window, _| {
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
                     })
             })
             .child(
@@ -1288,6 +1294,14 @@ mod tests {
             json["mcpServers"]["filament-mail"]["args"],
             serde_json::json!(["run", "dev.lorendb.FilamentMCP", "serve", "mail"])
         );
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        if cfg!(windows) {
+            assert_eq!(shell_quote("it's"), "'it''s'");
+            assert_eq!(
+                shell_quote(r"C:\bin\filament-mcp.exe"),
+                r"C:\bin\filament-mcp.exe"
+            );
+        } else {
+            assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        }
     }
 }

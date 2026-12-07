@@ -199,7 +199,7 @@ impl RecoveryStore {
     /// Removes this instance's folder and every snapshot in it, for a normal
     /// exit (everything was saved, or the person chose to discard it).
     pub fn discard(self) -> std::io::Result<()> {
-        match std::fs::remove_dir_all(&self.dir) {
+        match remove_locked_dir(&self.dir, self._lock) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         }
@@ -236,10 +236,29 @@ impl Orphans {
     /// Deletes the orphaned folders, once their snapshots are safe
     /// elsewhere.
     pub fn remove(self) {
-        for (dir, _lock) in self.dirs {
-            let _ = std::fs::remove_dir_all(&dir);
+        for (dir, lock) in self.dirs {
+            let _ = remove_locked_dir(&dir, lock);
         }
     }
+}
+
+/// Removes an instance's folder: its snapshots while `lock` is still held,
+/// then the lock file and the folder. Windows can't delete a folder while a
+/// file in it is open.
+fn remove_locked_dir(dir: &Path, lock: Option<File>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        if entry.file_name() == LOCK_FILE {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+    }
+    drop(lock);
+    std::fs::remove_dir_all(dir)
 }
 
 /// Finds the snapshots under `root` that no running instance holds, other

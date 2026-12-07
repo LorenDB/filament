@@ -17,18 +17,12 @@ pub struct MailDb {
 }
 
 impl MailDb {
+    /// `$XDG_DATA_HOME/filamentmail/mail.db` (`%LOCALAPPDATA%` on Windows).
     pub fn db_path() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return PathBuf::from(xdg).join("filamentmail/mail.db");
+        match filament_dirs::data_home() {
+            Some(base) => base.join("filamentmail").join("mail.db"),
+            None => PathBuf::from("filamentmail.db"),
         }
-        if let Ok(home) = std::env::var("HOME")
-            && !home.trim().is_empty()
-        {
-            return PathBuf::from(home).join(".local/share/filamentmail/mail.db");
-        }
-        PathBuf::from("filamentmail.db")
     }
 
     pub fn open_default() -> anyhow::Result<Self> {
@@ -2175,11 +2169,12 @@ fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<PathBu
 }
 
 /// The user's download directory: `$XDG_DOWNLOAD_DIR`, else the
-/// `XDG_DOWNLOAD_DIR` entry of `user-dirs.dirs`, else `$HOME/Downloads`.
+/// `XDG_DOWNLOAD_DIR` entry of `user-dirs.dirs`, else `~/Downloads`
+/// (`%USERPROFILE%\Downloads` on Windows).
 pub fn download_dir() -> PathBuf {
     resolve_download_dir(
         std::env::var_os("XDG_DOWNLOAD_DIR"),
-        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
+        filament_dirs::home(),
         std::env::var_os("XDG_CONFIG_HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from),
@@ -3706,13 +3701,14 @@ PDF\r\n\
             home.join("Herunterladen")
         );
         // The environment wins.
+        let srv = if cfg!(windows) { r"C:\srv\dl" } else { "/srv/dl" };
         assert_eq!(
             resolve_download_dir(
-                Some(OsString::from("/srv/dl")),
+                Some(OsString::from(srv)),
                 Some(home.clone()),
                 Some(config.clone())
             ),
-            PathBuf::from("/srv/dl")
+            PathBuf::from(srv)
         );
         // Relative values are ignored.
         assert_eq!(

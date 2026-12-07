@@ -11,7 +11,7 @@ mod shell;
 use app::MailApp;
 use desktop::APP_ID;
 use gpui::{
-    App, Application, Entity, TitlebarOptions, WindowBackgroundAppearance, WindowDecorations,
+    App, Application, Entity, WindowBackgroundAppearance, WindowDecorations,
     WindowHandle, WindowOptions, prelude::*,
 };
 use shell::AppShell;
@@ -81,10 +81,7 @@ pub(crate) fn open_main_window(cx: &mut App, app: Entity<MailApp>) -> Option<Win
                 gpui::px(app::MIN_WINDOW_SIZE.0),
                 gpui::px(app::MIN_WINDOW_SIZE.1),
             )),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Filament Mail".into()),
-                ..Default::default()
-            }),
+            titlebar: Some(filament_ui::fl_titlebar_options("Filament Mail")),
             window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             focus: true,

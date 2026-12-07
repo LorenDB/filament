@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+filament-dirs.workspace = true
 filament-ui.workspace = true
 gpui.workspace = true
 mail-core.workspace = true

@@ -1,6 +1,7 @@
 //! Filament Wallpapers' settings: the theme, the size wallpapers are made
 //! at, where they were saved last, and the recipe on screen, so the app
-//! opens where it was left. `$XDG_CONFIG_HOME/filamentwallpapers/config.toml`.
+//! opens where it was left. `$XDG_CONFIG_HOME/filamentwallpapers/config.toml`
+//! (`%APPDATA%` on Windows).
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -30,35 +31,24 @@ impl Default for Config {
     }
 }
 
-fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(fallback))
-        })
-}
-
-/// `$XDG_DATA_HOME/filamentwallpapers`, where wallpapers set through the
-/// desktop are kept.
+/// `$XDG_DATA_HOME/filamentwallpapers` (`%LOCALAPPDATA%` on Windows), where
+/// wallpapers set through the desktop are kept.
 pub fn data_dir() -> PathBuf {
-    xdg_dir("XDG_DATA_HOME", ".local/share")
+    filament_dirs::data_home()
         .unwrap_or_else(std::env::temp_dir)
         .join("filamentwallpapers")
 }
 
 /// The pictures folder, where the save dialog starts the first time.
 pub fn pictures_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = filament_dirs::home()?;
     let pictures = home.join("Pictures");
     Some(if pictures.is_dir() { pictures } else { home })
 }
 
 impl Config {
     pub fn path() -> PathBuf {
-        xdg_dir("XDG_CONFIG_HOME", ".config")
+        filament_dirs::config_home()
             .unwrap_or_else(std::env::temp_dir)
             .join("filamentwallpapers")
             .join("config.toml")

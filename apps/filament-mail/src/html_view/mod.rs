@@ -110,7 +110,7 @@ pub struct HtmlRenderOptions {
     pub quotes: QuoteMode,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 impl HtmlPalette {
     /// Colors for printing: near-black text and blue links on white paper.
     pub fn print() -> Self {
@@ -127,7 +127,7 @@ impl HtmlPalette {
 /// Loads a message's images for printing the way its view does: `cid:`
 /// parts from the cache when `load_cid_parts`, and remote images only when
 /// `allow_remote`. Setting the returned flag stops loads still running.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 pub fn print_net_provider(
     message_id: &str,
     allow_remote: bool,

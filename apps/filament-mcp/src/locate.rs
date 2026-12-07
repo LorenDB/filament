@@ -4,7 +4,8 @@
 //! `~/.local/share/<dir>`, `~/.local/state/<dir>`). A Flatpak install keeps
 //! its own under `~/.var/app/<app ID>`. Inside Filament MCP's Flatpak the XDG
 //! variables point into Filament MCP's sandbox, so the host folders come from
-//! the `HOST_XDG_*` variables Flatpak passes on, or from `$HOME`.
+//! the `HOST_XDG_*` variables Flatpak passes on, or from `$HOME`. On Windows
+//! the apps use AppData (`filament_dirs`).
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -55,12 +56,20 @@ pub fn sandboxed() -> bool {
 
 impl Env {
     pub fn current() -> Self {
-        let prefix = if sandboxed() { "HOST_" } else { "" };
+        if sandboxed() {
+            return Self {
+                home: var("HOME"),
+                config_home: var("HOST_XDG_CONFIG_HOME"),
+                data_home: var("HOST_XDG_DATA_HOME"),
+                state_home: var("HOST_XDG_STATE_HOME"),
+            };
+        }
+        // The folders the apps themselves use (Windows' AppData too).
         Self {
-            home: var("HOME"),
-            config_home: var(&format!("{prefix}XDG_CONFIG_HOME")),
-            data_home: var(&format!("{prefix}XDG_DATA_HOME")),
-            state_home: var(&format!("{prefix}XDG_STATE_HOME")),
+            home: filament_dirs::home(),
+            config_home: filament_dirs::config_home(),
+            data_home: filament_dirs::data_home(),
+            state_home: filament_dirs::state_home(),
         }
     }
 

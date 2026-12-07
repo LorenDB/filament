@@ -72,18 +72,13 @@ impl Default for EditSettings {
 
 impl McpConfig {
     /// `$XDG_CONFIG_HOME/filamentmcp/config.toml`, else
-    /// `~/.config/filamentmcp/config.toml`.
+    /// `~/.config/filamentmcp/config.toml` (`%APPDATA%\filamentmcp` on
+    /// Windows).
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })
-            .unwrap_or_default();
-        base.join("filamentmcp/config.toml")
+        filament_dirs::config_home()
+            .unwrap_or_default()
+            .join("filamentmcp")
+            .join("config.toml")
     }
 
     /// The settings at `path`. A missing file yields the defaults; an

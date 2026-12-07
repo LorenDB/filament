@@ -1,7 +1,7 @@
 //! Setting the desktop background through the XDG desktop portal
 //! (`org.freedesktop.portal.Wallpaper`), which works the same inside a
 //! Flatpak and on the host. The desktop may show its own preview and ask
-//! first.
+//! first. On Windows it is set directly (`SystemParametersInfoW`).
 //!
 //! The image is kept in Filament Wallpapers' data folder, because some
 //! desktops keep pointing at the file they were given.
@@ -14,7 +14,10 @@ const KEEP: usize = 3;
 #[derive(Debug)]
 pub enum SetError {
     /// The desktop has no wallpaper portal.
+    #[cfg_attr(windows, allow(dead_code))]
     NoPortal,
+    /// The portal's dialog was cancelled.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Cancelled,
     Failed(String),
 }
@@ -89,7 +92,29 @@ pub fn set_background(path: &Path) -> Result<(), SetError> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Makes the PNG at `path` the desktop background on every screen, at once.
+#[cfg(windows)]
+pub fn set_background(path: &Path) -> Result<(), SetError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, which
+    // only reads it.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_mut_ptr().cast()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|err| SetError::Failed(err.message()))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn set_background(_path: &Path) -> Result<(), SetError> {
     Err(SetError::NoPortal)
 }

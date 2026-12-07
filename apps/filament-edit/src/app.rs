@@ -9,12 +9,12 @@ use crate::workspace::{
 use filament_ui::{
     BrailleField, BrailleMask, BraillePattern, ButtonVariant, DEFAULT_ZOOM_PERCENT, DRAG_TICK,
     DragEnd, FONT_MONO, FONT_SANS, FilamentTheme, Icon, InputKeyOutcome, MAX_ZOOM_PERCENT,
-    MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SelectUnit, StatusKind, TextBuffer,
-    ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key, clamp_zoom_percent,
-    csd_edge_insets, fl_button, fl_button_with_icon, fl_icon, fl_icon_button,
-    fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square, fl_tooltip,
-    fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay, menu_first_selectable,
-    menu_step,
+    MIN_ZOOM_PERCENT, MarkdownFormat, MenuItem, RenderOptions, SYSTEM_MOVES_WINDOW, SelectUnit,
+    StatusKind, TextBuffer, ThemeMode, ThemePreference, ZOOM_STEP_PERCENT, canonical_key,
+    clamp_zoom_percent, csd_edge_insets, fl_button, fl_button_with_icon, fl_draws_title_bar,
+    fl_icon, fl_icon_button, fl_icon_button_untipped, fl_kbd, fl_menu, fl_panel, fl_status_square,
+    fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
+    menu_first_selectable, menu_step,
 };
 use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
 use futures::StreamExt;
@@ -2134,6 +2134,7 @@ impl EditApp {
 
     /// Opens the desktop's print dialog for the active document and prints it
     /// on the paper chosen there.
+    #[cfg(target_os = "linux")]
     fn print_document(&mut self, cx: &mut Context<Self>) {
         if self.printing {
             self.set_notice("Already printing", cx);
@@ -2161,6 +2162,45 @@ impl EditApp {
                         "Printing needs the desktop's print service; use Export as PDF instead",
                         cx,
                     ),
+                    Err(err) => this.set_notice(format!("Could not print: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Without the desktop's print portal (Windows), opens the active
+    /// document as a PDF in the system's PDF viewer, which prints it.
+    #[cfg(not(target_os = "linux"))]
+    fn print_document(&mut self, cx: &mut Context<Self>) {
+        if self.printing {
+            self.set_notice("Already printing", cx);
+            return;
+        }
+        let job = self.print_job();
+        let name = crate::print::pdf_file_name(&self.doc.file_name());
+        self.printing = true;
+        self.set_notice("Preparing to print…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let pdf = filament_print::render_pdf(&job, &crate::print::export_page())
+                        .map_err(|e| format!("{e:#}"))?;
+                    let dir = std::env::temp_dir().join("filamentedit-print");
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let path = dir.join(name);
+                    std::fs::write(&path, &pdf.bytes).map_err(|e| e.to_string())?;
+                    Ok::<_, String>(path)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.printing = false;
+                match result {
+                    Ok(path) => {
+                        cx.open_with_system(&path);
+                        this.set_notice("Opened as a PDF: print it from there", cx);
+                    }
                     Err(err) => this.set_notice(format!("Could not print: {err}"), cx),
                 }
             });
@@ -3403,7 +3443,7 @@ impl EditApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_csd = matches!(window.window_decorations(), Decorations::Client { .. });
+        let is_csd = fl_draws_title_bar(window);
         let is_maximized = window.is_maximized();
         let dirty = self.is_dirty();
         let status = self.doc.save_status();
@@ -3625,12 +3665,14 @@ impl EditApp {
             .when(is_csd, |d| {
                 // Touch drags on a window-drag area move the window.
                 d.window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count == 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
+                    .when(!SYSTEM_MOVES_WINDOW, |d| {
+                        d.on_mouse_down(MouseButton::Left, |event, window, _| {
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
                     })
             })
             .child(left_cluster)

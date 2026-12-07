@@ -14,8 +14,14 @@ rfd.workspace = true
 futures = "0.3"
 notify = "8.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Moving files to the Trash goes through the XDG desktop portal.
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 # One window per session: later launches hand their files over the session
 # bus (`org.freedesktop.Application`). Already built for gpui and Mail.
 zbus = "5"
+
+# Moving files to the Recycle Bin. The version and features gpui builds.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_UI_Shell"] }

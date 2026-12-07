@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -288,25 +289,32 @@ pub fn open_browser(url: &str) -> std::io::Result<()> {
     if let Some(opener) = CUSTOM_URL_OPENER.get() {
         return opener(url);
     }
-    let mut command = if cfg!(target_os = "windows") {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        command
-    } else if cfg!(target_os = "macos") {
-        let mut command = Command::new("open");
-        command.arg(url);
-        command
+    system_open(url)
+}
+
+/// Opens `target` (a URL, file or folder) with what the system opens it
+/// with: the shell's own opener on Windows (`cmd /C start` would split a URL
+/// at each `&`).
+#[cfg(windows)]
+pub fn system_open(target: &str) -> std::io::Result<()> {
+    open::that_detached(target)
+}
+
+/// Opens `target` (a URL, file or folder) with `open` or `xdg-open`.
+#[cfg(not(windows))]
+pub fn system_open(target: &str) -> std::io::Result<()> {
+    let mut command = Command::new(if cfg!(target_os = "macos") {
+        "open"
     } else {
-        let mut command = Command::new("xdg-open");
-        command.arg(url);
-        command
-    };
+        "xdg-open"
+    });
+    command.arg(target);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    // Reap xdg-open / open / cmd so it does not stay a zombie.
+    // Reap xdg-open / open so it does not stay a zombie.
     let _ = thread::Builder::new()
         .name("open-browser".into())
         .spawn(move || {

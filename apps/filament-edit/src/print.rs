@@ -93,10 +93,12 @@ mod tests {
         let markdown =
             "---\ntitle: Notes\n---\n# Notes\n\nSome **bold** text.\n\n![dot](img/dot.png)\n";
         let job = job("notes.md", markdown, Some(&doc), true);
-        assert_eq!(
-            job.sections[0].base_url.as_deref(),
-            Some(format!("file://{}/", dir.display()).as_str())
-        );
+        let dir_url = if cfg!(windows) {
+            format!("file:///{}/", dir.display().to_string().replace('\\', "/"))
+        } else {
+            format!("file://{}/", dir.display())
+        };
+        assert_eq!(job.sections[0].base_url.as_deref(), Some(dir_url.as_str()));
         let pdf = filament_print::render_pdf(&job, &export_page()).unwrap();
         assert_eq!(pdf.pages, 1);
         let needle = b"/Subtype/Image";

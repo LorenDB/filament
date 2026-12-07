@@ -77,6 +77,7 @@ use filament_ui::{
     sticky_header_translate,
 };
 use filament_ui::{FieldState, FlControl, FlField, FlFocusRoot};
+use filament_ui::{FlWindowButton, SYSTEM_MOVES_WINDOW, fl_draws_title_bar};
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Decorations,
     DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent,
@@ -7013,7 +7014,9 @@ impl MailApp {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(pressed_bg))
-            .on_click(|_, window, _| window.minimize_window())
+            .fl_window_button(WindowControlArea::Min, |_, window, _| {
+                window.minimize_window()
+            })
             .child(div().w(px(10.0)).h(px(1.0)).bg(line_col));
 
         let max_icon = fl_window_maximize_glyph(is_maximized, line_col);
@@ -7028,7 +7031,7 @@ impl MailApp {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(pressed_bg))
-            .on_click(|_, window, _| window.zoom_window())
+            .fl_window_button(WindowControlArea::Max, |_, window, _| window.zoom_window())
             .child(max_icon);
 
         let close_btn = div()
@@ -7041,19 +7044,22 @@ impl MailApp {
             .cursor_pointer()
             .hover(move |s| s.bg(close_hover_bg))
             .active(move |s| s.bg(close_pressed_bg))
-            .on_click(cx.listener(|this, _, window, cx| {
-                let quitting = !crate::desktop::keeps_running(cx);
-                if quitting && !this.request_quit(cx) {
-                    return;
-                }
-                this.flush_held_moves();
-                this.save_window_state_now(window);
-                this.window_focused = false;
-                window.remove_window();
-                if quitting {
-                    cx.quit();
-                }
-            }))
+            .fl_window_button(
+                WindowControlArea::Close,
+                cx.listener(|this, _, window, cx| {
+                    let quitting = !crate::desktop::keeps_running(cx);
+                    if quitting && !this.request_quit(cx) {
+                        return;
+                    }
+                    this.flush_held_moves();
+                    this.save_window_state_now(window);
+                    this.window_focused = false;
+                    window.remove_window();
+                    if quitting {
+                        cx.quit();
+                    }
+                }),
+            )
             .child(
                 canvas(
                     |_, _, _| {},
@@ -7107,7 +7113,7 @@ impl MailApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_csd = matches!(window.window_decorations(), Decorations::Client { .. });
+        let is_csd = fl_draws_title_bar(window);
         let is_maximized = window.is_maximized();
 
         let folder_label = match &self.folder_selection {
@@ -7327,17 +7333,19 @@ impl MailApp {
             .when(is_csd, |bar| {
                 // Touch drags on a window-drag area move the window.
                 bar.window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |e, window, cx| {
-                        cx.stop_propagation();
-                        if e.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, |e, window, cx| {
-                        cx.stop_propagation();
-                        window.show_window_menu(e.position);
+                    .when(!SYSTEM_MOVES_WINDOW, |bar| {
+                        bar.on_mouse_down(MouseButton::Left, |e, window, cx| {
+                            cx.stop_propagation();
+                            if e.click_count >= 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                            cx.stop_propagation();
+                            window.show_window_menu(e.position);
+                        })
                     })
             })
             .child(left_cluster)
@@ -7637,7 +7645,7 @@ impl MailApp {
                     ),
             );
 
-        if matches!(window.window_decorations(), Decorations::Client { .. }) {
+        if fl_draws_title_bar(window) {
             // Over the phone top bar, the strip and its controls match that bar's.
             let phone_width = self
                 .mobile_layout
@@ -7660,17 +7668,20 @@ impl MailApp {
                     .flex_row()
                     .justify_end()
                     .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |e, window, cx| {
-                        cx.stop_propagation();
-                        if e.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, |e, window, cx| {
-                        cx.stop_propagation();
-                        window.show_window_menu(e.position);
+                    .when(!SYSTEM_MOVES_WINDOW, |strip| {
+                        strip
+                            .on_mouse_down(MouseButton::Left, |e, window, cx| {
+                                cx.stop_propagation();
+                                if e.click_count >= 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                                cx.stop_propagation();
+                                window.show_window_menu(e.position);
+                            })
                     })
                     .child(
                         div()

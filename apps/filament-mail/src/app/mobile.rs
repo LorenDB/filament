@@ -361,7 +361,7 @@ impl MailApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let viewport_w = f32::from(window.viewport_size().width);
-        let client_drawn = matches!(window.window_decorations(), Decorations::Client { .. });
+        let client_drawn = fl_draws_title_bar(window);
         let bar = if self.selection_bar_visible()
             && self.selected_thread_id.is_none()
             && !self.show_onboarding
@@ -387,17 +387,19 @@ impl MailApp {
             .flex_row()
             // Touch drags on a window-drag area move the window.
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |e, window, cx| {
-                cx.stop_propagation();
-                if e.click_count >= 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
-                }
-            })
-            .on_mouse_down(MouseButton::Right, |e, window, cx| {
-                cx.stop_propagation();
-                window.show_window_menu(e.position);
+            .when(!SYSTEM_MOVES_WINDOW, |bar| {
+                bar.on_mouse_down(MouseButton::Left, |e, window, cx| {
+                    cx.stop_propagation();
+                    if e.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                    cx.stop_propagation();
+                    window.show_window_menu(e.position);
+                })
             })
             .child(div().flex_1().min_w_0().h_full().child(bar))
             .child(

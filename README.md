@@ -1,6 +1,6 @@
 # Filament
 
-Fast, native Linux apps written in Rust with [GPUI](https://www.gpui.rs), sharing one design system, one patched GPUI, and one release pipeline.
+Fast, native apps for Linux (and Windows) written in Rust with [GPUI](https://www.gpui.rs), sharing one design system, one patched GPUI, and one release pipeline.
 
 | App | |
 |---|---|
@@ -13,7 +13,7 @@ Fast, native Linux apps written in Rust with [GPUI](https://www.gpui.rs), sharin
 
 ## Installing
 
-Filament targets **Linux** on **Wayland** and **X11** with **Vulkan**.
+Filament targets **Linux** on **Wayland** and **X11** with **Vulkan**. The desktop apps also run on **Windows**, built from source (there are no Windows packages yet).
 
 ### Flatpak
 
@@ -80,6 +80,16 @@ sudo apt install \
   libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev
 ```
 
+#### Windows
+
+Install [Rust](https://rustup.rs) with its default MSVC toolchain and, when rustup asks, Visual Studio's C++ build tools (the **Desktop development with C++** workload). Nothing else is needed: the apps draw with DirectX, and TLS, the keyring and fonts come from Windows or are built in.
+
+```powershell
+winget install Rustlang.Rustup
+```
+
+On Windows, settings live in `%APPDATA%` and mail, recovery copies and caches in `%LOCALAPPDATA%` (each app's folder, such as `filamentmail`), passwords in the Credential Manager, and Edit's spelling dictionaries (Hunspell `.aff` and `.dic` files) in `%LOCALAPPDATA%\hunspell`. Printing opens a PDF to print from your PDF app. Mail's background mode (tray, notifications, starting at login) is Linux-only for now.
+
 Build and run an app:
 
 ```bash
@@ -93,6 +103,7 @@ Bundled fonts: **Geist** and **Geist Mono** (SIL Open Font License 1.1) are embe
 
 ## Workspace
 
+- `crates/filament-dirs` — where each app keeps its settings and data (XDG folders on Linux, `%APPDATA%` and `%LOCALAPPDATA%` on Windows).
 - `crates/filament-ui` — the shared GPUI design system: `FilamentTheme` tokens, `fl_*` widgets, `TextBuffer` text editing, the live Markdown editor both apps write in, menus, scrollbars, the Braille field, and the bundled fonts.
 - `crates/mail-core` — Filament Mail's UI-free protocol and storage layer (IMAP/SMTP, OAuth, MIME, SQLite cache).
 - `crates/md-core` — UI-free Markdown analysis, editing transforms, spell checking, folder scanning, and Edit's config, plus the HTML Filament Mail sends for Markdown messages.

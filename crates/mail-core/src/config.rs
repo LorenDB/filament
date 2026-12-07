@@ -317,18 +317,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// `$XDG_CONFIG_HOME/filamentmail/config.toml` (`%APPDATA%` on Windows).
     pub fn config_path() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return PathBuf::from(xdg).join("filamentmail/config.toml");
+        match filament_dirs::config_home() {
+            Some(base) => base.join("filamentmail").join("config.toml"),
+            None => PathBuf::from("filamentmail.toml"),
         }
-        if let Ok(home) = std::env::var("HOME")
-            && !home.trim().is_empty()
-        {
-            return PathBuf::from(home).join(".config/filamentmail/config.toml");
-        }
-        PathBuf::from("filamentmail.toml")
     }
 
     /// Loads the config from the default path. A missing file yields the

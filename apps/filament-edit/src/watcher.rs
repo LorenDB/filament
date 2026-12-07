@@ -131,7 +131,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("filamentedit-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = md_core::files::canonicalize(&dir).unwrap();
 
         let (mut watcher, _rx) = FsWatcher::new();
         if !watcher.is_available() {

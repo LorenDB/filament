@@ -169,10 +169,10 @@ impl Shared {
         };
         // Folders on the way are resolved (a scan does not follow symlinked
         // folders, so neither does this); the file itself may be a symlink.
-        let listed = std::fs::canonicalize(parent)
+        let listed = md_core::files::canonicalize(parent)
             .map_err(|_| missing())?
             .join(name);
-        let target = std::fs::canonicalize(&listed).map_err(|_| missing())?;
+        let target = md_core::files::canonicalize(&listed).map_err(|_| missing())?;
         let shared = self.recent.iter().any(|r| *r == listed || *r == target)
             || self
                 .real_roots()
@@ -195,7 +195,7 @@ impl Shared {
 
     /// The shared folder, or folder inside one, at `raw`.
     fn folder(&self, raw: &str) -> Result<PathBuf, String> {
-        let real = std::fs::canonicalize(raw).map_err(|_| self.not_shared(raw))?;
+        let real = md_core::files::canonicalize(raw).map_err(|_| self.not_shared(raw))?;
         if !self.real_roots().any(|root| shown_under(root, &real, true)) {
             return Err(self.not_shared(raw));
         }
@@ -290,7 +290,9 @@ impl EditProvider {
             .iter()
             .map(|path| Folder {
                 path: path.clone(),
-                real: std::fs::canonicalize(path).ok().filter(|r| r.is_dir()),
+                real: md_core::files::canonicalize(path)
+                    .ok()
+                    .filter(|r| r.is_dir()),
             })
             .collect();
         let mut recent = Vec::new();
@@ -298,7 +300,7 @@ impl EditProvider {
             && let Some(config) = self.edit_config()
         {
             for path in config.recent_files {
-                if let Ok(real) = std::fs::canonicalize(&path)
+                if let Ok(real) = md_core::files::canonicalize(&path)
                     && real.is_file()
                     && is_markdown_like(&real)
                     && !recent.contains(&real)
@@ -775,7 +777,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = md_core::files::canonicalize(&dir).unwrap();
         let notes = dir.join("notes");
         write(&notes.join("site/hugo.toml"), "title = 'x'\n");
         write(&notes.join("site/content/post.md"), POST);
@@ -832,11 +834,21 @@ mod tests {
             .collect()
     }
 
+    /// The filesystem's root.
+    const ROOT: &str = if cfg!(windows) { "C:\\" } else { "/" };
+
+    /// `rel`, written with `/`, under `dir`, the way the tools show paths.
+    fn under(dir: &std::path::Path, rel: &str) -> String {
+        dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .display()
+            .to_string()
+    }
+
     #[test]
     fn lists_shared_folders_and_recent_files() {
         let f = fixture();
         let list = call_json(&f.edit, "list_documents", json!({}));
-        let p = |rel: &str| f.dir.join(rel).display().to_string();
+        let p = |rel: &str| under(&f.dir, rel);
         assert_eq!(
             paths(&list),
             [
@@ -873,7 +885,7 @@ mod tests {
     #[test]
     fn only_shared_documents_can_be_read() {
         let mut f = fixture();
-        let p = |rel: &str| f.dir.join(rel).display().to_string();
+        let p = |rel: &str| under(&f.dir, rel);
         let (text, is_error) = call(
             &f.edit,
             "read_document",
@@ -909,7 +921,7 @@ mod tests {
             (p("notes/site"), "is a folder"),
             (p("notes/missing.md"), "no file at"),
             ("notes/todo.md".to_string(), "must be absolute"),
-            ("/".to_string(), "not shared"),
+            (ROOT.to_string(), "not shared"),
         ] {
             let (text, is_error) = call(&f.edit, "read_document", json!({"path": path}));
             assert!(is_error && text.contains(why), "{path}: {text}");
@@ -917,21 +929,25 @@ mod tests {
 
         // A symlinked folder inside a shared one does not lead out of it,
         // but a symlinked document is listed and read like Edit shows it.
-        std::os::unix::fs::symlink(f.dir.join("private"), f.notes.join("linked")).unwrap();
-        let (text, is_error) = call(
-            &f.edit,
-            "read_document",
-            json!({"path": p("notes/linked/secret.md")}),
-        );
-        assert!(is_error && text.contains("not shared"), "{text}");
-        std::os::unix::fs::symlink(f.dir.join("private/secret.md"), f.notes.join("alias.md"))
-            .unwrap();
-        let (text, is_error) = call(
-            &f.edit,
-            "read_document",
-            json!({"path": p("notes/alias.md")}),
-        );
-        assert!(!is_error && text.contains("secret"), "{text}");
+        // (Windows lets few accounts make symlinks.)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.dir.join("private"), f.notes.join("linked")).unwrap();
+            let (text, is_error) = call(
+                &f.edit,
+                "read_document",
+                json!({"path": p("notes/linked/secret.md")}),
+            );
+            assert!(is_error && text.contains("not shared"), "{text}");
+            std::os::unix::fs::symlink(f.dir.join("private/secret.md"), f.notes.join("alias.md"))
+                .unwrap();
+            let (text, is_error) = call(
+                &f.edit,
+                "read_document",
+                json!({"path": p("notes/alias.md")}),
+            );
+            assert!(!is_error && text.contains("secret"), "{text}");
+        }
 
         f.edit.recent_files = false;
         let (text, is_error) = call(

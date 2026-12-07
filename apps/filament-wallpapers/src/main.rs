@@ -16,8 +16,8 @@ mod ui;
 
 use app::{DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, WallpapersApp};
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowOptions, prelude::*, px, size,
 };
 
 const APP_ID: &str = "dev.lorendb.FilamentWallpapers";
@@ -63,10 +63,7 @@ fn open_window() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Filament Wallpapers".into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(filament_ui::fl_titlebar_options("Filament Wallpapers")),
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
                 focus: true,

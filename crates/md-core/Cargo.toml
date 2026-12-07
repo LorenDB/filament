@@ -7,10 +7,17 @@ license.workspace = true
 [dependencies]
 # Images embedded in exported HTML as data: URLs.
 base64.workspace = true
+filament-dirs.workspace = true
 serde.workspace = true
 regex = "1"
+# `canonicalize` without the `\\?\` prefix Windows adds; `std`'s elsewhere.
+dunce = "1"
 spellbook = "0.4.2"
 toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# The user's language, for choosing a spelling dictionary.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Globalization"] }

@@ -64,10 +64,14 @@ pub type Stamp = Option<(SystemTime, u64, u64)>;
 
 /// The identity of the file at `path` (modification time, size, inode), or
 /// `None` when there is none. Changes when the file is written or replaced.
+/// Windows has no inode in `std`; there the file's creation time stands in.
 pub fn stamp(path: &std::path::Path) -> Stamp {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+    #[cfg(unix)]
+    let id = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(windows)]
+    let id = std::os::windows::fs::MetadataExt::creation_time(&meta);
+    Some((meta.modified().ok()?, meta.len(), id))
 }
 
 pub struct Server {

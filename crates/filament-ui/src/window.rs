@@ -1,16 +1,76 @@
 //! Client-side window chrome: the resize border around a client-decorated
 //! window, and the minimize, maximize and close buttons of its title bar.
+//!
+//! On Windows the system's title bar is hidden ([`fl_titlebar_options`]) and
+//! the app's top bar takes its place, as with client-side decorations on
+//! Linux, but the system keeps its resize border and moves the window from
+//! the top bar's drag area itself ([`SYSTEM_MOVES_WINDOW`]).
 
 use crate::components::fl_window_maximize_glyph;
 use crate::icons::{Icon, fl_icon};
 use crate::tokens::FilamentTheme;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, CursorStyle, Decorations, Div, MouseButton, Pixels,
-    ResizeEdge, Size, Window, div, point, prelude::*, px,
+    ResizeEdge, SharedString, Size, Stateful, TitlebarOptions, Window, WindowControlArea, div,
+    point, prelude::*, px,
 };
 
 /// Width of the resize border around a floating client-decorated window.
 pub const RESIZE_INSET: f32 = 8.0;
+
+/// Whether the system itself moves the window from a title bar's drag area
+/// (`WindowControlArea::Drag`), maximizes it on a double click and opens its
+/// menu on a right click, as Windows does with a window's caption. Elsewhere
+/// the app does, with `start_window_move`, `zoom_window` and
+/// `show_window_menu`, and must not where this is true: a double click would
+/// maximize and restore at once.
+pub const SYSTEM_MOVES_WINDOW: bool = cfg!(windows);
+
+/// The title bar options for a Filament window called `title`: on Windows
+/// the system's title bar is hidden, so the app's own takes its place.
+pub fn fl_titlebar_options(title: impl Into<SharedString>) -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some(title.into()),
+        appears_transparent: cfg!(windows),
+        ..Default::default()
+    }
+}
+
+/// Whether the app draws the window's title bar, with minimize, maximize and
+/// close buttons and an area that moves the window: with client-side
+/// decorations, and always on Windows ([`fl_titlebar_options`]).
+pub fn fl_draws_title_bar(window: &Window) -> bool {
+    cfg!(windows) || matches!(window.window_decorations(), Decorations::Client { .. })
+}
+
+/// A title bar's minimize, maximize or close button.
+pub trait FlWindowButton: Sized {
+    /// Makes this the window's `area` button, doing `on_click`. The system
+    /// knows it for what it is: on Windows, hovering maximize offers Snap
+    /// Layouts. The click is the app's alone; the system doesn't also act.
+    fn fl_window_button(
+        self,
+        area: WindowControlArea,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self;
+}
+
+impl FlWindowButton for Stateful<Div> {
+    fn fl_window_button(
+        self,
+        area: WindowControlArea,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.window_control_area(area)
+            // On Windows the title bar's drag area under the button would
+            // otherwise claim it for the system's caption.
+            .when(SYSTEM_MOVES_WINDOW, |d| d.occlude())
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_click(event, window, cx);
+            })
+    }
+}
 
 /// The resize border's width on each side (left, top, right, bottom): none
 /// while maximized, with server-side decorations, or on an edge the window
@@ -189,7 +249,9 @@ pub fn fl_window_controls(
                 .hover(|s| s.bg(theme.hover).text_color(theme.ink))
                 .active(|s| s.bg(theme.pressed))
                 .cursor_pointer()
-                .on_click(|_, window, _| window.minimize_window())
+                .fl_window_button(WindowControlArea::Min, |_, window, _| {
+                    window.minimize_window()
+                })
                 .child(div().w(px(10.0)).h(px(1.5)).bg(theme.mute)),
         )
         .child(
@@ -203,7 +265,7 @@ pub fn fl_window_controls(
                 .hover(|s| s.bg(theme.hover))
                 .active(|s| s.bg(theme.pressed))
                 .cursor_pointer()
-                .on_click(|_, window, _| window.zoom_window())
+                .fl_window_button(WindowControlArea::Max, |_, window, _| window.zoom_window())
                 .child(fl_window_maximize_glyph(is_maximized, theme.mute)),
         )
         .child(
@@ -217,7 +279,7 @@ pub fn fl_window_controls(
                 .hover(|s| s.bg(theme.danger_fill))
                 .active(|s| s.bg(theme.danger_fill.opacity(0.8)))
                 .cursor_pointer()
-                .on_click(on_close)
+                .fl_window_button(WindowControlArea::Close, on_close)
                 .child(fl_icon(Icon::Close, 13.0, theme.mute)),
         )
 }

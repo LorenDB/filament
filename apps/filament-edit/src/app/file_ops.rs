@@ -242,6 +242,7 @@ fn stem_len(name: &str) -> usize {
 
 /// Moves `path` to the Trash: through the desktop's Trash portal, or with
 /// GLib's `gio trash` where there is no portal. Never deletes. Blocks.
+#[cfg(target_os = "linux")]
 fn move_to_trash(path: &Path) -> Result<(), String> {
     let portal = trash_with_portal(path);
     let still_there = || std::fs::symlink_metadata(path).is_ok();
@@ -277,6 +278,7 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn trash_with_portal(path: &Path) -> Result<(), String> {
     use std::os::fd::AsFd;
     let file = md_core::file_ops::open_entry(path).map_err(|e| e.to_string())?;
@@ -298,6 +300,71 @@ fn trash_with_portal(path: &Path) -> Result<(), String> {
         ashpd::Error::Portal(_) => "the desktop's Trash refused it".to_string(),
         err => err.to_string(),
     })
+}
+
+/// Moves `path` to the Recycle Bin. Where the Recycle Bin can't take it (a
+/// network share, a drive without one), Windows asks before deleting it for
+/// good, and Edit never deletes it unasked. Blocks.
+#[cfg(windows)]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    use windows::core::PCWSTR;
+
+    // A list of paths, each ending in a NUL, and the list in another. The
+    // shell takes no `\\?\` paths, expands wildcards, and reads a relative
+    // path against the working folder: give it only this one absolute path.
+    let backslash = u16::from(b'\\');
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == u16::from(b'/') { backslash } else { c })
+        .collect();
+    let verbatim_unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let mut from = if let Some(rest) = wide.strip_prefix(verbatim_unc.as_slice()) {
+        [backslash, backslash]
+            .into_iter()
+            .chain(rest.iter().copied())
+            .collect()
+    } else if let Some(rest) = wide.strip_prefix(verbatim.as_slice()) {
+        rest.to_vec()
+    } else {
+        wide
+    };
+    let unsafe_char = |c: &u16| [0, u16::from(b'*'), u16::from(b'?')].contains(c);
+    if !path.is_absolute() || from.iter().any(unsafe_char) {
+        return Err("That name can't be moved to the Recycle Bin".to_string());
+    }
+    from.extend([0, 0]);
+    let flags =
+        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: flags.0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `op` is fully initialized and `from` outlives the call.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("Cancelled".to_string());
+    }
+    if code != 0 {
+        return Err(format!("the Recycle Bin refused it (error {code:#x})"));
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err("the Recycle Bin did not take it".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn move_to_trash(_path: &Path) -> Result<(), String> {
+    Err("there is no Trash here".to_string())
 }
 
 impl EditApp {
@@ -1509,6 +1576,27 @@ mod tests {
         assert!(clobber.run().is_err());
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
         assert_eq!(std::fs::read_to_string(&made).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leaves a file in this account's Recycle Bin, so it only runs when
+    /// asked: `cargo test -p filament-edit recycle_bin -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn recycle_bin_takes_only_the_named_file() {
+        let dir =
+            std::env::temp_dir().join(format!("filament-edit-recycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("recycle me.md");
+        let other = dir.join("keep.md");
+        std::fs::write(&file, "bye").unwrap();
+        std::fs::write(&other, "stay").unwrap();
+        assert!(move_to_trash(Path::new("keep.md")).is_err());
+        assert!(move_to_trash(&dir.join("*.md")).is_err());
+        move_to_trash(&file).unwrap();
+        assert!(!file.exists());
+        assert!(other.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

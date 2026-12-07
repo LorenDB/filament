@@ -15,20 +15,11 @@ use std::path::{Path, PathBuf};
 pub const MIN_WINDOW_WIDTH: f32 = 360.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 294.0;
 
-/// `$XDG_STATE_HOME/filamentmail`, else `~/.local/state/filamentmail`;
-/// `None` when neither variable is set.
+/// `$XDG_STATE_HOME/filamentmail`, else `~/.local/state/filamentmail`
+/// (`%LOCALAPPDATA%\filamentmail` on Windows); `None` when the environment
+/// names no such folder.
 pub fn state_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("filamentmail"));
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return Some(PathBuf::from(home).join(".local/state/filamentmail"));
-    }
-    None
+    Some(filament_dirs::state_home()?.join("filamentmail"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

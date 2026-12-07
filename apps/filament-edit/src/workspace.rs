@@ -107,7 +107,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            Self(std::fs::canonicalize(&dir).unwrap())
+            Self(md_core::files::canonicalize(&dir).unwrap())
         }
 
         fn file(&self, rel: &str) -> PathBuf {

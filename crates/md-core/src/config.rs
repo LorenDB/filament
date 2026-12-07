@@ -48,25 +48,18 @@ impl Default for EditorConfig {
     }
 }
 
-/// `$XDG_CONFIG_HOME/<name>`, else `~/.config/<name>`.
-fn xdg_dir(var: &str, fallback: &str, name: &str) -> Option<PathBuf> {
-    let base = std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback)))?;
-    Some(base.join(name))
-}
-
 /// Where Edit keeps what is not a setting: the last session and copies of
 /// unsaved text (`$XDG_STATE_HOME/filamentedit`, else
-/// `~/.local/state/filamentedit`).
+/// `~/.local/state/filamentedit`; `%LOCALAPPDATA%\filamentedit` on Windows).
 pub fn state_dir() -> Option<PathBuf> {
-    xdg_dir("XDG_STATE_HOME", ".local/state", "filamentedit")
+    Some(filament_dirs::state_home()?.join("filamentedit"))
 }
 
 impl EditorConfig {
+    /// `$XDG_CONFIG_HOME/filamentedit`, else `~/.config/filamentedit`
+    /// (`%APPDATA%\filamentedit` on Windows).
     pub fn config_dir() -> Option<PathBuf> {
-        xdg_dir("XDG_CONFIG_HOME", ".config", "filamentedit")
+        Some(filament_dirs::config_home()?.join("filamentedit"))
     }
 
     pub fn config_path() -> Option<PathBuf> {

@@ -159,9 +159,14 @@ fn same_entry(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
+    // Windows: the spelling the file system keeps, so `Notes.md` and
+    // `notes.md` are one file where case is ignored.
     #[cfg(not(unix))]
     {
-        a == b
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        }
     }
 }
 
@@ -297,6 +302,19 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn renaming_can_change_only_the_case() {
+        let tmp = TempDir::new("case");
+        let lower = tmp.0.join("notes.md");
+        std::fs::write(&lower, "n").unwrap();
+        rename_no_clobber(&lower, &tmp.0.join("Notes.md")).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Notes.md"]);
     }
 
     #[test]

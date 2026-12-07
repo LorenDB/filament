@@ -6,8 +6,9 @@ use crate::controls::{self, Control, Section};
 use crate::preview::{self, Job, Target, View};
 use filament_ui::FlFocusRoot;
 use filament_ui::{
-    ButtonVariant, FONT_MONO, FONT_SANS, FilamentTheme, Icon, fl_button, fl_icon_button, fl_kbd,
-    fl_tooltip, fl_window_controls, fl_window_resize_frame, fl_yscroll_overlay,
+    ButtonVariant, FONT_MONO, FONT_SANS, FilamentTheme, Icon, SYSTEM_MOVES_WINDOW, fl_button,
+    fl_draws_title_bar, fl_icon_button, fl_kbd, fl_tooltip, fl_window_controls,
+    fl_window_resize_frame, fl_yscroll_overlay,
 };
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, CursorStyle, Decorations, Div, ElementId, FontWeight,
@@ -208,7 +209,7 @@ impl WallpapersApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let is_csd = matches!(window.window_decorations(), Decorations::Client { .. });
+        let is_csd = fl_draws_title_bar(window);
         let palette = if self.recipe.palette.name.is_empty() {
             "own palette".to_string()
         } else {
@@ -289,12 +290,14 @@ impl WallpapersApp {
             .when(is_csd, |d| {
                 // Touch drags on a window-drag area move the window.
                 d.window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count == 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
+                    .when(!SYSTEM_MOVES_WINDOW, |d| {
+                        d.on_mouse_down(MouseButton::Left, |event, window, _| {
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
                     })
             })
             .child(

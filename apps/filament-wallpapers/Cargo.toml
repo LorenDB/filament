@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+filament-dirs.workspace = true
 filament-ui.workspace = true
 gpui.workspace = true
 image.workspace = true
@@ -20,3 +21,7 @@ wallpaper-core.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 futures = "0.3"
+
+# Setting the wallpaper on Windows. The version and features gpui builds.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

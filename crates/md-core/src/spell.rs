@@ -208,18 +208,20 @@ pub struct DictionaryFiles {
 }
 
 /// Folders searched for Hunspell dictionaries, most specific first: `DICPATH`,
-/// the user's data folder, then each `XDG_DATA_DIRS` entry (which inside a
-/// Flatpak includes the runtime's `/usr/share`).
+/// the user's data folder (`hunspell` there), then each `XDG_DATA_DIRS` entry
+/// (which inside a Flatpak includes the runtime's `/usr/share`). Windows has
+/// only the first two (`%LOCALAPPDATA%\hunspell`).
 pub fn dictionary_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(paths) = std::env::var_os("DICPATH") {
         dirs.extend(std::env::split_paths(&paths));
     }
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    if let Some(home) = data_home {
+    if let Some(home) = filament_dirs::data_home() {
         dirs.push(home.join("hunspell"));
+    }
+    // Windows has no system dictionaries: only `DICPATH` and the user's own.
+    if cfg!(windows) {
+        return dirs;
     }
     let data_dirs = std::env::var("XDG_DATA_DIRS")
         .ok()
@@ -291,7 +293,23 @@ pub fn locale_languages() -> Vec<String> {
             push(&value);
         }
     }
+    #[cfg(windows)]
+    if let Some(locale) = windows_user_locale() {
+        push(&locale);
+    }
     out
+}
+
+/// The Windows user's locale, such as `en-US`.
+#[cfg(windows)]
+fn windows_user_locale() -> Option<String> {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    // LOCALE_NAME_MAX_LENGTH, with its NUL.
+    let mut name = [0u16; 85];
+    // SAFETY: the buffer is valid for its whole length.
+    let len = unsafe { GetUserDefaultLocaleName(&mut name) };
+    let len = usize::try_from(len).ok()?.checked_sub(1)?;
+    (len > 0).then(|| String::from_utf16_lossy(&name[..len]))
 }
 
 /// `en_US.UTF-8` → `en_US`, `de-DE` → `de_DE`, `sr_RS@latin` → `sr_RS`.
@@ -339,6 +357,18 @@ pub fn choose_dictionary<'a>(
             .iter()
             .find(|d| d.language.to_lowercase().starts_with("en_"))
     })
+}
+
+/// Why there is no spell checker. Windows has no dictionaries to install, so
+/// there it names the folder to put one in.
+fn no_dictionary_message() -> String {
+    match filament_dirs::data_home().filter(|_| cfg!(windows)) {
+        Some(data) => format!(
+            "no Hunspell dictionary in {}",
+            data.join("hunspell").display()
+        ),
+        None => "no Hunspell dictionary is installed".to_string(),
+    }
 }
 
 /// Reads a dictionary file. Hunspell files are usually UTF-8, but older ones
@@ -445,8 +475,7 @@ impl SpellChecker {
         let available = find_dictionaries(&dictionary_dirs());
         let mut wanted: Vec<String> = preferred.map(normalize_language).into_iter().collect();
         wanted.extend(locale_languages());
-        let files = choose_dictionary(&available, &wanted)
-            .ok_or_else(|| "no Hunspell dictionary is installed".to_string())?;
+        let files = choose_dictionary(&available, &wanted).ok_or_else(no_dictionary_message)?;
         let aff = read_dictionary_text(&files.aff)?;
         let dic = read_dictionary_text(&files.dic)?;
         let mut checker = Self::new(files.language.clone(), &aff, &dic)?;

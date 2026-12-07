@@ -705,6 +705,7 @@ pub(crate) struct PaintIndex {
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
+    window_control_hitboxes_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -1142,12 +1143,23 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
+                        // Filament: the frontmost control area under the mouse wins, and a
+                        // drag area only where nothing in front of it takes the mouse, so
+                        // buttons inside a title bar get their clicks instead of moving
+                        // the window.
+                        let ids = &window.mouse_hit_test.ids;
+                        let mut front: Option<(usize, WindowControlArea)> = None;
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
+                            if let Some(depth) = ids.iter().position(|id| *id == hitbox.id)
+                                && front.is_none_or(|(d, _)| depth < d)
+                            {
+                                front = Some((depth, *area));
                             }
                         }
-                        None
+                        match front {
+                            Some((depth, WindowControlArea::Drag)) if depth > 0 => None,
+                            front => front.map(|(_, area)| area),
+                        }
                     })
                     .log_err()
                     .unwrap_or(None)
@@ -2301,6 +2313,7 @@ impl Window {
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -2333,6 +2346,14 @@ impl Window {
         self.next_frame.tab_stops.replay(
             &self.rendered_frame.tab_stops.insertion_history
                 [range.start.tab_handle_index..range.end.tab_handle_index],
+        );
+        // Filament: a cached view's title-bar areas must survive its replay, or the
+        // window loses its caption and buttons whenever a sibling re-renders.
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes
+                [range.start.window_control_hitboxes_index..range.end.window_control_hitboxes_index]
+                .iter()
+                .cloned(),
         );
 
         self.text_system

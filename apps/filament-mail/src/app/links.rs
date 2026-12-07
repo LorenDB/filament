@@ -196,10 +196,8 @@ pub(super) fn safe_file_name(name: &str) -> String {
 
 /// Per-message cache directory for attachments opened with the desktop's default app.
 pub(super) fn attachment_cache_dir(message_id: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
+    let base = filament_dirs::cache_home()
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("filamentmail")
         .join("attachments")

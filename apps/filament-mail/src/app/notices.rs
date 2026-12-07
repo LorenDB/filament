@@ -7,6 +7,8 @@ use crate::new_mail::no_longer_new;
 impl MailApp {
     /// The message ids among `live` (`(thread id, message id)`) that are no longer
     /// new: read, archived, deleted or gone from the cache.
+    // Only Linux shows notifications.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn no_longer_new(&self, live: &[(String, String)]) -> Vec<String> {
         no_longer_new(&self.store, live)
     }

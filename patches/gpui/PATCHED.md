@@ -149,5 +149,20 @@ Changes from upstream:
   turn into a request for attention unless the window was just clicked. The
   Wayland window calls `xdg_activation_v1.activate` with the token; elsewhere
   (and on Wayland without xdg-activation) it is `activate_window`.
+- `src/window.rs`: a cached view keeps its window control areas
+  (`window_control_area`) when its last frame is replayed. Upstream's
+  `reuse_paint` copied hitboxes, listeners and cursor styles but not
+  `window_control_hitboxes`, so on Windows, where those areas are the title
+  bar's caption and buttons, the apps' title bars stopped working whenever the
+  Braille field beside the cached app view re-rendered (every animation tick).
+  The window control hit test (`on_hit_test_window_control`) also returns the
+  frontmost control area under the mouse, and a `Drag` area only where no other
+  hitbox is in front of it: upstream returned the first area anywhere under the
+  mouse, so a button inside a title bar was the window's caption on Windows (a
+  click there moved the window) and a touch drag from it moved the window on
+  Wayland.
+- `src/platform/windows/window.rs`: `zoom` restores a maximized window instead
+  of maximizing it again, as it does on Wayland, X11 and macOS, so a title
+  bar's maximize button can also restore.
 
 To compare with upstream: `diff -r <cargo registry>/gpui-0.2.2 patches/gpui`.

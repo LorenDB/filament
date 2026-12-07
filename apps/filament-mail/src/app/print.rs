@@ -9,11 +9,11 @@
 use super::*;
 
 /// Margins around the printed mail.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 const MARGIN_MM: f32 = 15.0;
 
 /// Message headers: small, with gray field names.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 const HEADER_CSS: &str = r#"
 html { background: white; color: #1b1b1b; }
 body {
@@ -32,7 +32,7 @@ p { margin: 0; }
 "#;
 
 /// Plain-text bodies, set like the reader's.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 const TEXT_CSS: &str = r#"
 html { background: white; color: #1b1b1b; }
 body {
@@ -52,14 +52,14 @@ hr { border: none; border-top: 1px solid #c8c8c8; margin: 0.75em 0; }
 "#;
 
 /// A print job and what to stop once it is printed.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 struct MailPrint {
     job: filament_print::PrintJob,
     /// Stops each message's image loads that are still running.
     cancels: Vec<Arc<std::sync::atomic::AtomicBool>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 impl MailPrint {
     fn stop_loading(&self) {
         for cancel in &self.cancels {
@@ -122,7 +122,50 @@ impl MailApp {
             })
             .detach();
         }
-        #[cfg(not(target_os = "linux"))]
+        // Without the desktop's print portal (Windows), the mail opens as a PDF
+        // in the system's PDF viewer, which prints it.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            if self.printing {
+                return;
+            }
+            let Some(print) = self.mail_print(thread_id.as_deref(), message_id.as_deref()) else {
+                self.set_status("Open a conversation to print it");
+                cx.notify();
+                return;
+            };
+            self.printing = true;
+            self.set_status("Preparing to print…");
+            cx.notify();
+            let name = pdf_file_name(&print.job.title);
+            let job = run_blocking("print", move || -> Result<PathBuf, String> {
+                let page = filament_print::PageSetup::for_locale().with_margins(MARGIN_MM);
+                let pdf = filament_print::render_pdf(&print.job, &page);
+                print.stop_loading();
+                let pdf = pdf.map_err(|e| format!("{e:#}"))?;
+                let dir = std::env::temp_dir().join("filamentmail-print");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(name);
+                std::fs::write(&path, &pdf.bytes).map_err(|e| e.to_string())?;
+                context_menu::xdg_open(&path.to_string_lossy()).map_err(|e| e.to_string())?;
+                Ok(path)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = job.await.and_then(|r| r);
+                let _ = this.update(cx, |app, cx| {
+                    app.printing = false;
+                    match result {
+                        Ok(_) => app.set_status("Opened as a PDF: print it from there"),
+                        Err(err) => {
+                            app.set_error_in(ErrorScope::Reader, format!("Could not print: {err}"))
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_os = "android")]
         {
             let _ = (thread_id, message_id);
             self.set_status("Printing is not available here");
@@ -138,7 +181,7 @@ impl MailApp {
         message_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "android"))]
         {
             if self.printing {
                 return;
@@ -194,7 +237,7 @@ impl MailApp {
             })
             .detach();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "android")]
         {
             let _ = (thread_id, message_id);
             self.set_status("Saving as PDF is not available here");
@@ -204,7 +247,7 @@ impl MailApp {
 
     /// The print job for one message (`message_id`) or a whole conversation
     /// (`thread_id`, else the open one). `None` when there is nothing to print.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "android"))]
     fn mail_print(&self, thread_id: Option<&str>, message_id: Option<&str>) -> Option<MailPrint> {
         use crate::html_view::{HtmlPalette, email_ua_css, print_net_provider};
         use filament_print::{PrintJob, Section};
@@ -268,7 +311,7 @@ impl MailApp {
 }
 
 /// "1 page" / "3 pages".
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 fn pages_text(n: usize) -> String {
     if n == 1 {
         "1 page".to_string()
@@ -278,7 +321,7 @@ fn pages_text(n: usize) -> String {
 }
 
 /// A file name for the PDF of a message called `subject`.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 fn pdf_file_name(subject: &str) -> String {
     // One path component: separators and other awkward characters become
     // spaces, and runs of spaces one.
@@ -304,7 +347,7 @@ fn pdf_file_name(subject: &str) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -320,13 +363,13 @@ fn escape(text: &str) -> String {
 }
 
 /// 1 January 1980: earlier dates are not real ones.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 const DATED_AFTER: i64 = 315_532_800;
 
 /// A message's header: the subject (`heading`, above the first message),
 /// then who it is from and to, when, and what is attached. `next` draws a
 /// rule above it to set it apart from the message before.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 fn header_html(msg: &Message, heading: Option<&str>, next: bool) -> String {
     let mut html = String::from(if next {
         "<html class=\"next\"><body>"
@@ -376,7 +419,7 @@ fn header_html(msg: &Message, heading: Option<&str>, next: bool) -> String {
 }
 
 /// A plain-text body as HTML, block by block.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 fn text_html(msg: &Message) -> String {
     let mut html = String::from("<html><body>");
     for block in &msg.body_blocks {
@@ -401,7 +444,7 @@ fn text_html(msg: &Message) -> String {
     html
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
 

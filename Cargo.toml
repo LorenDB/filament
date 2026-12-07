@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/filament-dirs",
     "crates/filament-ui",
     "crates/mail-core",
     "crates/md-core",
@@ -45,6 +46,7 @@ fontique = { version = "0.13.0", features = ["fontconfig-dlopen"] }
 keyboard-types = "0.8"
 ureq = "3.5.2"
 rfd = "0.17"
+filament-dirs = { path = "crates/filament-dirs" }
 filament-ui = { path = "crates/filament-ui" }
 mail-core = { path = "crates/mail-core" }
 md-core = { path = "crates/md-core" }

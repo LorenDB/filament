@@ -44,7 +44,7 @@ pub fn is_skipped_dir_name(name: &OsStr) -> bool {
 /// match the ones the file watcher reports. Paths that do not exist yet (a new
 /// file named on the command line) resolve their parent and keep the name.
 pub fn normalize_path(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
+    if let Ok(canonical) = canonicalize(path) {
         return canonical;
     }
     let absolute = if path.is_absolute() {
@@ -56,11 +56,18 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     };
     let cleaned = lexically_clean(&absolute);
     match (cleaned.parent(), cleaned.file_name()) {
-        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+        (Some(parent), Some(name)) => canonicalize(parent)
             .map(|p| p.join(name))
             .unwrap_or(cleaned),
         _ => cleaned,
     }
+}
+
+/// `std::fs::canonicalize`, except that on Windows the path keeps its usual
+/// spelling (`C:\notes`) instead of the verbatim `\\?\C:\notes`, so it reads
+/// as people write it and matches paths from dialogs and the file watcher.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
 }
 
 fn lexically_clean(path: &Path) -> PathBuf {
@@ -338,7 +345,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            Self(std::fs::canonicalize(&dir).unwrap())
+            Self(canonicalize(&dir).unwrap())
         }
 
         fn file(&self, rel: &str) -> PathBuf {
@@ -366,6 +373,7 @@ mod tests {
             .iter()
             .map(|e| {
                 let rel = e.path.strip_prefix(root).unwrap().display().to_string();
+                let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
                 format!(
                     "{}{}{}",
                     "  ".repeat(e.depth),

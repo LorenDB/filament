@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+filament-dirs.workspace = true
 getrandom = "0.2"
 imap-proto = "0.16"
 jiff = "0.2.43"
@@ -25,6 +26,11 @@ imap.workspace = true
 keyring.workspace = true
 lettre.workspace = true
 native-tls = "0.2"
+
+# Opening links and files through the shell (`ShellExecuteW`); gpui builds it
+# on Linux.
+[target.'cfg(windows)'.dependencies]
+open = "5.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 imap = { version = "3.0.0-alpha.15", default-features = false }

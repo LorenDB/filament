@@ -9,8 +9,8 @@ mod workspace;
 use app::{EditApp, MIN_WINDOW_SIZE};
 use futures::StreamExt;
 use gpui::{
-    App, Application, TitlebarOptions, WindowBackgroundAppearance, WindowDecorations,
-    WindowOptions, prelude::*, px, size,
+    App, Application, WindowBackgroundAppearance, WindowDecorations, WindowOptions, prelude::*, px,
+    size,
 };
 use instance::{APP_ID, Claim, Launch};
 use shell::AppShell;
@@ -42,10 +42,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(MIN_WINDOW_SIZE.0), px(MIN_WINDOW_SIZE.1))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Filament Edit".into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(filament_ui::fl_titlebar_options("Filament Edit")),
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
                 focus: true,

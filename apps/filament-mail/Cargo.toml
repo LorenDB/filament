@@ -23,6 +23,7 @@ blitz-dom.workspace = true
 blitz-html.workspace = true
 blitz-paint.workspace = true
 blitz-traits.workspace = true
+filament-dirs.workspace = true
 filament-ui.workspace = true
 flume = "0.11"
 fontique.workspace = true
@@ -38,9 +39,11 @@ smallvec.workspace = true
 unicode-segmentation = "1"
 ureq.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
 # Printing and Save as PDF.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 filament-print.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Background mode on the Linux desktop (tray, notifications, autostart). All three
 # are already built for gpui with these features, so they add no crates.
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }

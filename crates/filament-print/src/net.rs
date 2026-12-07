@@ -237,8 +237,13 @@ mod tests {
 
     #[test]
     fn base_url_ends_in_a_slash() {
-        let url = file_base_url(Path::new("/tmp/some dir")).unwrap();
-        assert_eq!(url, "file:///tmp/some%20dir/");
+        if cfg!(windows) {
+            let url = file_base_url(Path::new(r"C:\tmp\some dir")).unwrap();
+            assert_eq!(url, "file:///C:/tmp/some%20dir/");
+        } else {
+            let url = file_base_url(Path::new("/tmp/some dir")).unwrap();
+            assert_eq!(url, "file:///tmp/some%20dir/");
+        }
         assert!(file_base_url(Path::new("relative")).is_none());
     }
 

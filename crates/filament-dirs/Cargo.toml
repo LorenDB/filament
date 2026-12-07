@@ -1,0 +1,8 @@
+[package]
+name = "filament-dirs"
+description = "Where the Filament apps keep their files: the XDG base directories, or Windows' AppData folders"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]

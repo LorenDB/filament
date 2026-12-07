@@ -16,6 +16,7 @@ use crate::tools::{Args, truncate};
 use chrono::{DateTime, Datelike, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -173,15 +174,7 @@ pub fn result_count(text: &str) -> Option<u64> {
 /// then nothing is logged, rather than writing into whatever folder the MCP
 /// client started the server in.
 pub fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/state"))
-        })
-        .filter(|base| base.is_absolute())?;
+    let base = filament_dirs::state_home().filter(|base| base.is_absolute())?;
     Some(base.join("filamentmcp").join("activity.jsonl"))
 }
 
@@ -203,10 +196,11 @@ pub fn append(path: &Path, entry: &Entry) {
 
 fn try_append(path: &Path, entry: &Entry) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(dir)?;
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() >= ROTATE_AT) {
         // Atomic, and a server that appends next simply reopens the path.
@@ -214,11 +208,11 @@ fn try_append(path: &Path, entry: &Entry) -> std::io::Result<()> {
     }
     let mut line = entry.to_line();
     line.push('\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
     // One write of one line: appends to a file opened for it do not mix.
     file.write_all(line.as_bytes())
 }
@@ -233,7 +227,7 @@ pub fn read(paths: &[PathBuf], max: usize) -> Vec<Entry> {
     for path in paths {
         let key = path
             .parent()
-            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .and_then(|dir| md_core::files::canonicalize(dir).ok())
             .map(|dir| dir.join(path.file_name().unwrap_or_default()))
             .unwrap_or_else(|| path.clone());
         if seen.contains(&key) {
@@ -407,13 +401,16 @@ mod tests {
 
     #[test]
     fn appends_with_private_permissions_and_rotates_at_the_limit() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("rotate");
         let path = dir.join("filamentmcp/activity.jsonl");
         append(&path, &entry(1, "first"));
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
         assert!(!rotated(&path).exists());
 
         // Grow the file to the limit, then one more call rotates it.
