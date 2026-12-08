@@ -41,9 +41,32 @@ pub fn data_dir() -> PathBuf {
 
 /// The pictures folder, where the save dialog starts the first time.
 pub fn pictures_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = known_pictures_folder().filter(|d| d.is_dir()) {
+        return Some(dir);
+    }
     let home = filament_dirs::home()?;
     let pictures = home.join("Pictures");
     Some(if pictures.is_dir() { pictures } else { home })
+}
+
+/// Windows' Pictures folder, wherever it is: OneDrive's folder backup moves
+/// it out of `%USERPROFILE%`, and so can the folder's own Location tab.
+#[cfg(windows)]
+fn known_pictures_folder() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    // SAFETY: on success the path is a NUL-terminated string the shell
+    // allocated; it is copied, then freed once with `CoTaskMemFree`.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0 as *const _));
+        Some(dir)
+    }
 }
 
 impl Config {
