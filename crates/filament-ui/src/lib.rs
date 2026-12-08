@@ -2,6 +2,7 @@ pub mod braille;
 pub mod components;
 pub mod console;
 pub mod control;
+pub mod dialog;
 pub mod fonts;
 pub mod icons;
 pub mod input;
@@ -32,6 +33,7 @@ pub use control::{
     fl_focus_ring_box, fl_focus_root_now, fl_focus_step, fl_inert_scope, fl_route_control_key,
     is_press_key, tab_direction,
 };
+pub use dialog::file_dialog;
 pub use fonts::{BUNDLED_FONTS, register_bundled_fonts};
 pub use icons::{ICON_SIZE, Icon, fl_icon};
 pub use input::{InputKeyOutcome, SelectUnit, TextBuffer, canonical_key, caret_bounds};

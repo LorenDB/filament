@@ -2038,19 +2038,17 @@ impl EditApp {
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
         let start_dir = self.dialog_start_dir();
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dlg = rfd::FileDialog::new().add_filter(
-                        "Markdown",
-                        &["md", "markdown", "mdown", "mkd", "mdx", "txt"],
-                    );
-                    if let Some(dir) = start_dir {
-                        dlg = dlg.set_directory(dir);
-                    }
-                    dlg.pick_files()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dlg = rfd::FileDialog::new().add_filter(
+                    "Markdown",
+                    &["md", "markdown", "mdown", "mkd", "mdx", "txt"],
+                );
+                if let Some(dir) = start_dir {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.pick_files()
+            })
+            .await;
             if let Some(paths) = picked {
                 let _ = this.update(cx, |this, cx| {
                     for path in paths {
@@ -2071,16 +2069,14 @@ impl EditApp {
             .and_then(|r| r.path.parent().map(Path::to_path_buf))
             .or_else(|| self.dialog_start_dir());
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dlg = rfd::FileDialog::new();
-                    if let Some(dir) = start_dir {
-                        dlg = dlg.set_directory(dir);
-                    }
-                    dlg.pick_folders()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(dir) = start_dir {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.pick_folders()
+            })
+            .await;
             if let Some(dirs) = picked {
                 let _ = this.update(cx, |this, cx| {
                     for dir in dirs {
@@ -2098,18 +2094,16 @@ impl EditApp {
         let start_dir = self.dialog_start_dir();
         let suggested = self.doc.file_name();
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dlg = rfd::FileDialog::new()
-                        .set_file_name(&suggested)
-                        .add_filter("Markdown", &["md", "markdown", "txt"]);
-                    if let Some(dir) = start_dir {
-                        dlg = dlg.set_directory(dir);
-                    }
-                    dlg.save_file()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_file_name(&suggested)
+                    .add_filter("Markdown", &["md", "markdown", "txt"]);
+                if let Some(dir) = start_dir {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.save_file()
+            })
+            .await;
             if let Some(path) = picked {
                 let _ = this.update(cx, |this, cx| {
                     if this.write_doc(id, path, cx) {
@@ -2215,18 +2209,16 @@ impl EditApp {
         let start_dir = self.dialog_start_dir();
         let suggested = crate::print::pdf_file_name(&self.doc.file_name());
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dlg = rfd::FileDialog::new()
-                        .set_file_name(&suggested)
-                        .add_filter("PDF", &["pdf"]);
-                    if let Some(dir) = start_dir {
-                        dlg = dlg.set_directory(dir);
-                    }
-                    dlg.save_file()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_file_name(&suggested)
+                    .add_filter("PDF", &["pdf"]);
+                if let Some(dir) = start_dir {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.save_file()
+            })
+            .await;
             let Some(path) = picked else {
                 return;
             };

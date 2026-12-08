@@ -1052,19 +1052,17 @@ impl WallpapersApp {
         let start = self.start_dir();
         let recipe = self.recipe.clone();
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title("Save wallpaper")
-                        .set_file_name(&name)
-                        .add_filter("PNG image", &["png"]);
-                    if let Some(dir) = start {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    dialog.save_file()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save wallpaper")
+                    .set_file_name(&name)
+                    .add_filter("PNG image", &["png"]);
+                if let Some(dir) = start {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.save_file()
+            })
+            .await;
             let Some(mut path) = picked else {
                 return;
             };
@@ -1104,17 +1102,15 @@ impl WallpapersApp {
             sizes.insert(0, self.size());
         }
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dialog =
-                        rfd::FileDialog::new().set_title("Save the wallpaper at every size");
-                    if let Some(dir) = start {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    dialog.pick_folder()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dialog =
+                    rfd::FileDialog::new().set_title("Save the wallpaper at every size");
+                if let Some(dir) = start {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_folder()
+            })
+            .await;
             let Some(dir) = picked else {
                 return;
             };
@@ -1151,19 +1147,17 @@ impl WallpapersApp {
         let start = self.start_dir();
         let recipe = self.recipe.clone();
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title("Save recipe")
-                        .set_file_name(&name)
-                        .add_filter("Wallpaper recipe", &["toml"]);
-                    if let Some(dir) = start {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    dialog.save_file()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save recipe")
+                    .set_file_name(&name)
+                    .add_filter("Wallpaper recipe", &["toml"]);
+                if let Some(dir) = start {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.save_file()
+            })
+            .await;
             let Some(mut path) = picked else {
                 return;
             };
@@ -1185,18 +1179,16 @@ impl WallpapersApp {
     pub fn open_recipe_dialog(&mut self, cx: &mut Context<Self>) {
         let start = self.start_dir();
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title("Open recipe")
-                        .add_filter("Wallpaper recipe", &["toml"]);
-                    if let Some(dir) = start {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    dialog.pick_file()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Open recipe")
+                    .add_filter("Wallpaper recipe", &["toml"]);
+                if let Some(dir) = start {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_file()
+            })
+            .await;
             let Some(path) = picked else {
                 return;
             };

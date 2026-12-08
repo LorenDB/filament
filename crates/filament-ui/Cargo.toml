@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+futures = "0.3"
 gpui.workspace = true
 image.workspace = true
 md-core.workspace = true
@@ -13,7 +14,6 @@ smallvec.workspace = true
 # The settings portal, for the desktop's reduced-motion preference (`motion.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
-futures = "0.3"
 
 # A console for command-line modes (`console.rs`); the version and features gpui builds.
 [target.'cfg(windows)'.dependencies]

@@ -48,18 +48,16 @@ impl EditApp {
         let suggested = html_file_name(&name);
         let start_dir = self.dialog_start_dir();
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dlg = rfd::FileDialog::new()
-                        .set_file_name(&suggested)
-                        .add_filter("Web page", &["html", "htm"]);
-                    if let Some(dir) = start_dir {
-                        dlg = dlg.set_directory(dir);
-                    }
-                    dlg.save_file()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_file_name(&suggested)
+                    .add_filter("Web page", &["html", "htm"]);
+                if let Some(dir) = start_dir {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.save_file()
+            })
+            .await;
             let Some(path) = picked else {
                 return;
             };

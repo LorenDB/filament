@@ -398,16 +398,14 @@ impl McpApp {
             .and_then(|p| p.parent().map(PathBuf::from))
             .or_else(filament_dirs::home);
         cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dialog = rfd::FileDialog::new().set_title("Share folders with agents");
-                    if let Some(dir) = start {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    dialog.pick_folders()
-                })
-                .await;
+            let picked = filament_ui::file_dialog(move || {
+                let mut dialog = rfd::FileDialog::new().set_title("Share folders with agents");
+                if let Some(dir) = start {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_folders()
+            })
+            .await;
             if let Some(dirs) = picked {
                 let _ = this.update(cx, |this, cx| {
                     this.change(cx, |c| {
